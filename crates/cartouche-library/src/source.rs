@@ -1,0 +1,105 @@
+use std::fmt;
+use std::io::Read;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Console, Error, Format, Key, SaveKey, Sha1};
+
+/// Whatever brings games: what the app needs of it, and no more. Every call may wait for a network:
+/// none is made from the thread of the interface.
+pub trait Source: Send + Sync {
+    /// The GBA and DS games it has.
+    fn list(&self) -> Result<Listing, Error>;
+
+    /// The game's file, from this byte on, or from its start when the source cannot do that.
+    fn game(&self, game: &Key, from: u64) -> Result<Body, Error>;
+
+    /// The game's cover, whole. What it holds is checked by who asks.
+    fn cover(&self, game: &Key) -> Result<Vec<u8>, Error>;
+
+    /// The saves it has of this game, in any order.
+    fn saves(&self, game: &Key) -> Result<Vec<Save>, Error>;
+
+    /// The bytes of one of them, whole.
+    fn save(&self, game: &Key, save: &SaveKey) -> Result<Vec<u8>, Error>;
+
+    /// Adds a save, and never takes the place of another. One that is already there is not added
+    /// again: it is the one returned. [`Error::Conflict`] when the server holds something newer.
+    fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, Error>;
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub games: Vec<Listed>,
+    pub refused: Vec<Refused>,
+}
+
+/// A game a source has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub key: Key,
+    pub title: String,
+    pub console: Console,
+    pub format: Format,
+    /// The size of the file, a zip's own when it is one.
+    pub size: u64,
+    /// Of the game itself. Without it a cut download starts again, and only its size is checked.
+    pub sha1: Option<Sha1>,
+    /// Changes when the cover does. `None`: it has no cover.
+    pub cover: Option<Key>,
+}
+
+/// A file that Cartouche does not play.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// To be shown, never a path.
+    pub name: String,
+    pub why: Error,
+}
+
+/// A game's file on its way.
+pub struct Body {
+    /// The place of its first byte in the file: what was asked, or 0.
+    pub from: u64,
+    pub bytes: Box<dyn Read + Send>,
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Body")
+            .field("from", &self.from)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A save a source has: the game's own memory, not a state of an emulator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Save {
+    pub key: SaveKey,
+    pub made: SystemTime,
+    pub size: u64,
+    /// The device it comes from, by the name its player gave it.
+    pub origin: Option<String>,
+    /// The emulator that wrote it, when the source says so.
+    pub emulator: Option<String>,
+    /// The name of its file: its end tells how it is made. Never a path.
+    pub file_name: String,
+}
+
+/// A save to add to a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewSave<'a> {
+    pub bytes: &'a [u8],
+    pub made: SystemTime,
+}
+
+/// A text that comes from outside, fit to be shown on one line.
+pub fn plain_text(text: &str) -> String {
+    // The marks that turn the direction of the text around could disguise the end of a name.
+    let is_shown = |c: &char| {
+        !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    };
+    let shown: String = text.chars().filter(is_shown).take(200).collect();
+    shown.trim().to_owned()
+}

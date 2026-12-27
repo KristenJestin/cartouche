@@ -1,0 +1,113 @@
+//! What RomM 5.5 writes, as its source says it (`backend/endpoints/responses`), limited to what is
+//! read here. These types stay in this crate.
+
+use serde::Deserialize;
+
+/// `GET /api/heartbeat`. No other server answers this.
+#[derive(Deserialize)]
+pub struct Heartbeat {
+    #[serde(rename = "SYSTEM")]
+    pub _system: System,
+}
+
+#[derive(Deserialize)]
+pub struct System {
+    #[serde(rename = "VERSION")]
+    pub _version: String,
+}
+
+/// `POST /api/auth/device/init`.
+#[derive(Deserialize)]
+pub struct Started {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_path_complete: String,
+    /// In seconds.
+    pub expires_in: u64,
+    /// In seconds.
+    pub interval: u64,
+}
+
+/// `POST /api/auth/device/token`, once the player said yes.
+#[derive(Deserialize)]
+pub struct Token {
+    pub access_token: String,
+    pub device_id: String,
+}
+
+/// Every refusal.
+#[derive(Deserialize)]
+pub struct Detail {
+    pub detail: String,
+}
+
+/// One of `GET /api/platforms`.
+#[derive(Deserialize)]
+pub struct Platform {
+    pub id: u64,
+    pub slug: String,
+}
+
+/// `GET /api/roms`.
+#[derive(Deserialize)]
+pub struct Page {
+    pub items: Vec<Rom>,
+}
+
+#[derive(Deserialize)]
+pub struct Rom {
+    pub id: u64,
+    pub name: Option<String>,
+    pub fs_name: String,
+    pub fs_name_no_ext: String,
+    pub path_cover_large: Option<String>,
+    #[serde(default)]
+    pub missing_from_fs: bool,
+    #[serde(default)]
+    pub is_physical: bool,
+    #[serde(default)]
+    pub files: Vec<File>,
+}
+
+#[derive(Deserialize)]
+pub struct File {
+    pub id: u64,
+    pub file_name: String,
+    pub full_path: String,
+    pub file_size_bytes: u64,
+    pub sha1_hash: Option<String>,
+    /// What an archive holds, when RomM could read it.
+    pub archive_members: Option<Vec<Member>>,
+    pub category: Option<String>,
+    #[serde(default)]
+    pub missing_from_fs: bool,
+}
+
+#[derive(Deserialize)]
+pub struct Member {
+    pub name: String,
+    pub sha1_hash: Option<String>,
+}
+
+/// One of `GET /api/saves`.
+#[derive(Deserialize)]
+pub struct Save {
+    pub id: u64,
+    pub file_name: String,
+    pub file_size_bytes: u64,
+    pub updated_at: String,
+    #[serde(default)]
+    pub missing_from_fs: bool,
+    /// The md5 of its bytes, or something else when it is a zip.
+    pub content_hash: Option<String>,
+    pub emulator: Option<String>,
+    pub origin_device_id: Option<String>,
+    #[serde(default)]
+    pub device_syncs: Vec<DeviceSync>,
+}
+
+#[derive(Deserialize)]
+pub struct DeviceSync {
+    pub device_id: String,
+    pub device_name: Option<String>,
+}

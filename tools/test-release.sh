@@ -454,6 +454,89 @@ EOF
   fi
 }
 
+# --- the APK of phones --------------------------------------------------------------------------
+
+phone_apk() { "$root/tools/android-phone-apk.sh" "$@"; }
+# fake_apk <apk> <processor>...: a zip with a library for each processor.
+fake_apk() {
+  local out=$1 abi tree
+  shift
+  tree=$(mktemp -d "$work/tree.XXXXXX")
+  for abi in "$@"; do
+    mkdir -p "$tree/lib/$abi"
+    echo made-up >"$tree/lib/$abi/libmade_up.so"
+  done
+  (cd "$tree" && zip -q -0 -r "$out" lib)
+}
+
+an_apk_with_another_processor_is_refused() {
+  dir=$(mktemp -d "$work/abi.XXXXXX")
+  fake_apk "$dir/phone.apk" arm64-v8a
+  phone_apk --check "$dir/phone.apk" >/dev/null 2>&1 || fail "an APK for phones is refused"
+  local other out status
+  for other in x86_64 x86 armeabi-v7a; do
+    fake_apk "$dir/$other.apk" arm64-v8a "$other"
+    status=0
+    out=$(phone_apk --check "$dir/$other.apk" 2>&1) || status=$?
+    expect "with $other it fails" 1 "$status"
+    expect_in "it names $other" "lib/$other/" "$out"
+  done
+  fake_apk "$dir/none.apk" x86_64
+  if phone_apk --check "$dir/none.apk" >/dev/null 2>&1; then fail "an APK without arm64-v8a is accepted"; fi
+}
+
+# On a real APK, signed with a throwaway debug key where the packager keeps its own.
+the_published_apk_is_for_phones_only() {
+  local sdk=${ANDROID_HOME:-} tools platform
+  if [ ! -d "$sdk/build-tools" ] || ! command -v keytool >/dev/null; then
+    [ -z "${CI:-}" ] || fail "no Android SDK on this runner"
+    echo "skipped, it needs ANDROID_HOME and keytool: $current"
+    return
+  fi
+  tools=$sdk/build-tools/$(ls "$sdk/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -n 1)
+  platform=$(ls -d "$sdk"/platforms/android-*/android.jar | sort -V | tail -n 1)
+  dir=$(mktemp -d "$work/phone.XXXXXX")
+  cd "$dir" || exit 1
+  export CARGO_TARGET_DIR=$dir/target
+  mkdir -p target/android
+  keytool -genkeypair -keystore target/android/debug.keystore -storepass android -keypass android \
+    -alias androiddebugkey -keyalg RSA -keysize 2048 -dname CN=test >/dev/null 2>&1
+  cat >AndroidManifest.xml <<'EOF'
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.empty"
+  android:versionCode="3001" android:versionName="0.1.0">
+  <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+</manifest>
+EOF
+  "$tools/aapt2" link -o both.apk --manifest AndroidManifest.xml -I "$platform" || fail "no APK to start from"
+  fake_apk "$dir/both.apk" arm64-v8a x86_64
+  local out
+  out=$(phone_apk both.apk phone/app.apk "$tools" 2>&1) || fail "no APK for phones: $out"
+  expect "only the library of phones" "lib/arm64-v8a/libmade_up.so" "$(unzip -Z1 phone/app.apk 'lib/*' | grep -v '/$')"
+  expect_in "it prints the size" "phone/app.apk: $(du -h phone/app.apk | cut -f1)" "$out"
+  "$tools/apksigner" verify phone/app.apk >/dev/null 2>&1 || fail "it is not signed"
+  "$tools/zipalign" -c -P 16 4 phone/app.apk >/dev/null || fail "it is not aligned"
+  # What a phone compares before it takes an update: the name and the version's code.
+  expect "the same app, the same version" "$("$tools/aapt2" dump badging both.apk | grep '^package:')" \
+    "$("$tools/aapt2" dump badging phone/app.apk | grep '^package:')"
+  expect "the APK for the emulators keeps both" 2 "$(unzip -Z1 both.apk 'lib/*.so' | wc -l)"
+}
+
+# uploaded <name>: the path the android job gives to the artifact of this name.
+uploaded() {
+  job_of android | awk -v name="name: $1" '
+    { sub(/^ +/, "") }
+    $0 == name { on = 1; next }
+    on && /^path: / { print $2; exit }'
+}
+
+android_sign_is_given_the_apk_of_phones_and_nothing_else() {
+  expect "what is signed" "target/apk/phone/*.apk" "$(uploaded cartouche-debug-key-apk)"
+  expect_in "it takes that artifact" $'name: cartouche-debug-key-apk\n' "$(job_of android-sign)"
+  expect "the APK for both processors stays, for emulators" "target/apk/*.apk" \
+    "$(uploaded cartouche-debug-key-apk-emulator)"
+  grep -q '^tools/android-phone-apk.sh ' "$root/tools/android-build.sh" || fail "the build makes no APK for phones"
+}
+
 scenarios=(
   version_counts_feat_and_fix_since_the_last_tag
   a_breaking_change_moves_the_major_from_1_0
@@ -474,6 +557,9 @@ scenarios=(
   each_version_keeps_its_last_ten_betas
   the_signing_job_runs_nothing_of_ours_nor_of_a_stranger
   a_wrong_certificate_stops_the_publication
+  an_apk_with_another_processor_is_refused
+  the_published_apk_is_for_phones_only
+  android_sign_is_given_the_apk_of_phones_and_nothing_else
 )
 if [ $# -gt 0 ]; then scenarios=("$@"); fi
 for current in "${scenarios[@]}"; do

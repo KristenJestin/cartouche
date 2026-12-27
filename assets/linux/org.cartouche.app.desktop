@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cartouche
+GenericName=Game player
+Comment=Play Game Boy Advance and Nintendo DS games
+# install.sh writes here the full path of the program it installed.
+Exec=cartouche
+Icon=org.cartouche.app
+Terminal=false
+Categories=Game;Emulator;
+StartupWMClass=org.cartouche.app

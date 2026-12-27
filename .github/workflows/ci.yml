@@ -115,7 +115,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       # The gamepads, on Linux.
-      - run: tools/apt-install.sh libudev-dev
+      - run: tools/apt-install.sh libudev-dev desktop-file-utils
+      # install.sh, with shellcheck and desktop-file-validate.
+      - run: tools/test-install.sh
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
 

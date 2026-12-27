@@ -80,8 +80,13 @@ for both processors (`target/apk`): the emulator is x86_64.
 ## On a computer
 
 One archive per system: unpack it where you like and start `cartouche` from its folder. The `cores`
-folder must stay beside the program. There is no installer, and no update by itself: a new version is
-a new archive.
+folder must stay beside the program. No build updates by itself: a new version is a new archive.
+
+On Linux, `install.sh` does it (README). It takes the Linux archive of a release, checks it against
+the SHA-256 GitHub gives for that file, and replaces `~/.local/lib/cartouche` as a whole. The Linux
+archive carries the menu entry and the icon (`share/`, from `assets/linux`); for a release made
+before it did, the script takes them from `dev`. `tools/test-install.sh` tries it against a fake
+server.
 
 | System | Needs | At first launch |
 |---|---|---|

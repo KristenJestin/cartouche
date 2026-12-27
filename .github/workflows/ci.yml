@@ -1,0 +1,174 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    # A branch has no push run: its pull request's run judges it.
+    branches: [main, dev]
+  workflow_dispatch:
+
+# A push makes the run of the older one useless. Not on dev and main, whose runs always finish.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+# Caches are written by dev only (`save-if`, `if`): a pull request reads dev's, and its own would
+# push them out of the repository's 10 GB.
+jobs:
+  commit-messages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A run started by hand has nothing to compare with, and a pull request into main brings
+      # commits already judged.
+      - name: Check the commits
+        if: github.event_name != 'workflow_dispatch' && github.base_ref != 'main' && github.ref != 'refs/heads/main'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: tools/commit-message.sh --range "$BASE..$HEAD"
+      # A pull request is squashed: its title becomes the commit's subject.
+      - name: Check the title of the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          printf '%s\n' "$TITLE" > "$RUNNER_TEMP/title"
+          tools/commit-message.sh "$RUNNER_TEMP/title"
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo nextest run --locked --profile ci
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: |
+          report=target/nextest/ci/junit.xml
+          if [ -f "$report" ]; then .github/scripts/flaky-report.sh "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+      # A compositor without a screen, and Vulkan in software: the runner has no graphics card.
+      - run: tools/apt-install.sh weston mesa-vulkan-drivers libvulkan1
+      - name: The window opens
+        run: |
+          cargo build --locked -p cartouche-app --example window_opens
+          export XDG_RUNTIME_DIR=$RUNNER_TEMP/runtime
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          weston --backend=headless --socket=cartouche --idle-time=0 > "$RUNNER_TEMP/weston.log" 2>&1 &
+          for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/cartouche" ] && break; sleep 0.2; done
+          WAYLAND_DISPLAY=cartouche target/debug/examples/window_opens || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      # Rune's packager, built once per Rune commit.
+      - uses: actions/cache/restore@v4
+        id: packager
+        with:
+          path: target/rune-cli
+          key: rune-cli-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml') }}
+      - run: tools/android-build.sh
+      - uses: actions/cache/save@v4
+        if: github.ref == 'refs/heads/dev' && steps.packager.outputs.cache-hit != 'true'
+        with:
+          path: target/rune-cli
+          key: ${{ steps.packager.outputs.cache-primary-key }}
+      # A debug key, made for this run: an APK to look at, not a version to install over another.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cartouche-debug-key-apk
+          path: target/apk/*.apk
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 5
+
+  # While the repository is private its minutes are counted, twice on Windows and ten times on
+  # macOS: these two run on dev and by hand. On a public repository they run everywhere.
+  desktop:
+    name: ${{ matrix.system }}
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            runner: windows-2025
+          - system: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - run: cargo build --locked --bins --examples
+      - run: cargo nextest run --locked --profile ci
+      - name: The window opens
+        run: target/debug/examples/window_opens
+
+  # The one required check. It always runs, so that a skipped or failed job never leaves the pull
+  # request waiting: `desktop` may be skipped, the others may not.
+  verify:
+    if: always()
+    needs: [commit-messages, check, test, android, desktop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'to_entries | all(.value.result == "success" or (.key == "desktop" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null

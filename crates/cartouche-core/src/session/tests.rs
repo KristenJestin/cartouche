@@ -1324,3 +1324,38 @@ fn a_game_that_cannot_start_again_was_left_where_the_player_was() {
     let kept = all.iter().find(|e| e.cause == Cause::BeforeGoingBack);
     assert_eq!(left(&timeline), moment(&timeline, &kept.unwrap().id));
 }
+
+#[test]
+fn what_was_chosen_last_is_known_with_all_that_was_there_then() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let chosen = |timeline: &Timeline| {
+        let chosen = timeline.last_chosen()?;
+        Some((chosen.id, chosen.after))
+    };
+    let newest = |timeline: &Timeline| entries(timeline)[0].order;
+    let brought = timeline.import(&save(3)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    assert_eq!(chosen(&timeline), None, "its own save is no choice");
+    let moment = session.snapshot().unwrap();
+    session.go_back(&brought).unwrap();
+    assert_eq!(
+        chosen(&timeline),
+        Some((brought.clone(), newest(&timeline)))
+    );
+    session.go_back(&moment).unwrap();
+    assert_eq!(chosen(&timeline), Some((moment.clone(), newest(&timeline))));
+    let before = newest(&timeline);
+    session.leave().unwrap();
+    assert_eq!(chosen(&timeline), Some((moment, before)));
+    drop(timeline);
+    // After a restart too, and a start is a choice as well.
+    let timeline = device.open();
+    let session = device.start(&timeline, Some(&brought)).unwrap();
+    assert_eq!(chosen(&timeline).unwrap().0, brought);
+    session.leave().unwrap();
+}

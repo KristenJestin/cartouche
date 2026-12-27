@@ -3,11 +3,13 @@
 //! The "game" is text, one `key=value` per line:
 //!
 //! - `save=N`: N bytes of save memory, 0xFF at first;
+//! - `room=N`: until the first frame, or a state, says how much that is, the save memory is N bytes,
+//!   as mGBA's is before it knows the game;
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
-//! - `state=without-save`: a state leaves the save memory alone. libretro allows it, but neither
-//!   pinned core does it: both bring back the save memory of the state's time;
+//! - `state=without-save`: a state leaves the save memory alone. mGBA does so until
+//!   the game writes, then brings the whole save of the state's time; melonDS DS does it at once;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.
@@ -33,6 +35,8 @@ struct Fake {
     input: Option<InputState>,
     log: Option<PathBuf>,
     save: Vec<u8>,
+    /// The size of the save, while the memory is still larger.
+    real_size: Option<usize>,
     write: std::ops::Range<u32>,
     ds: bool,
     wide: bool,
@@ -59,6 +63,12 @@ impl Fake {
         let mut options = std::fs::OpenOptions::new();
         let mut file = options.create(true).append(true).open(path).unwrap();
         writeln!(file, "{line}").unwrap();
+    }
+
+    fn know_the_size(&mut self) {
+        if let Some(size) = self.real_size.take() {
+            self.save.truncate(size);
+        }
     }
 
     unsafe fn folder(&self, command: c_uint) -> PathBuf {
@@ -128,6 +138,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         input: None,
         log: None,
         save: Vec::new(),
+        real_size: None,
         write: 0..0,
         ds: false,
         wide: false,
@@ -181,6 +192,10 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
         for line in script.lines() {
             match line.split_once('=').unwrap_or((line, "")) {
                 ("save", n) => fake.save = vec![0xff; n.parse().unwrap()],
+                ("room", n) => {
+                    fake.real_size = Some(fake.save.len());
+                    fake.save.resize(n.parse().unwrap(), 0xff);
+                }
                 ("write", range) => {
                     let (from, to) = range.split_once('-').unwrap();
                     fake.write = from.parse().unwrap()..to.parse().unwrap();
@@ -222,6 +237,7 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_run() {
     with(|fake| unsafe {
+        fake.know_the_size();
         if fake.write.contains(&fake.frame) {
             let at = (fake.frame - fake.write.start) as usize % fake.save.len();
             fake.save[at] = 0x5a;
@@ -337,6 +353,7 @@ pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
 pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool {
     with(|fake| {
         let data = unsafe { std::slice::from_raw_parts(data, size) };
+        fake.know_the_size();
         if size != 4 + fake.save.len() {
             // Refused halfway, as an emulator that finds the damage while it loads.
             fake.save.fill(0xbd);

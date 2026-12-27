@@ -12,6 +12,12 @@ Cartouche ships no game, BIOS or firmware, and does not help find them.
 
 Work in progress: see the issues. Agents read `AGENTS.md`.
 
+## Installing
+
+The [releases](https://github.com/KristenJestin/cartouche/releases) have an APK for Android 9 and newer,
+which then updates itself, and an archive for Linux, Windows and macOS. `docs/releases.md` says what
+each system needs and how a version is made.
+
 ## Building
 
 `cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APK,

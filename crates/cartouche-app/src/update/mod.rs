@@ -1,0 +1,343 @@
+//! The updates of the Android app: it looks for a newer version by itself, says so, and installs it
+//! when the player asks. Everything here but the installation itself (`Installer`) is common to the
+//! systems; only Android's starts it, a computer's version is replaced by hand.
+//!
+//! It writes in two places of its own, `Place`, and never where the games and the saves are.
+
+mod releases;
+mod version;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rune::Waker;
+use serde::{Deserialize, Serialize};
+
+pub use releases::Release;
+pub use version::Version;
+
+/// GitHub's list of releases, the newest first.
+pub const RELEASES: &str =
+    "https://api.github.com/repos/KristenJestin/cartouche/releases?per_page=50";
+
+/// Between two looks, however often the app is opened.
+const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
+/// How often an app left open, or without network, wonders whether it is time to look.
+const WONDER_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// Hands an APK to the system, which asks the player before it installs anything.
+pub trait Installer: Send + Sync {
+    /// Returns once the system has the file. `Updates::not_installed` follows if the player
+    /// refuses; when they accept, the system stops the app.
+    fn install(&self, apk: &Path) -> Result<(), String>;
+}
+
+/// Where the updates keep what they need.
+pub struct Place {
+    /// The file that remembers the switch, the last look and what it found.
+    pub memory: PathBuf,
+    /// The folder of the APK, emptied when it is no longer of use.
+    pub download: PathBuf,
+}
+
+/// What the player is told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    UpToDate,
+    Offered(Version),
+    /// With its percentage.
+    Downloading(Version, u8),
+    /// The system has it, or is about to: it asks the player.
+    Installing(Version),
+    Failed(Version),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Memory {
+    /// The "Get the betas" switch, once the player touched it.
+    betas: Option<bool>,
+    /// The last look that had an answer, in seconds since 1970.
+    looked: u64,
+    offer: Option<Release>,
+}
+
+struct State {
+    memory: Memory,
+    step: Step,
+    playing: bool,
+    /// The APK is there, and waits for the end of the game.
+    ready: bool,
+    changed: bool,
+    waker: Option<Waker>,
+}
+
+struct Shared {
+    installed: Version,
+    releases: String,
+    place: Place,
+    installer: Box<dyn Installer>,
+    agent: ureq::Agent,
+    state: Mutex<State>,
+}
+
+/// The updates of the running app. A clone is another handle on the same ones.
+#[derive(Clone)]
+pub struct Updates(Arc<Shared>);
+
+impl Updates {
+    /// Reads what was remembered; `start` begins to look.
+    pub fn new(
+        installed: Version,
+        releases: impl Into<String>,
+        place: Place,
+        installer: impl Installer + 'static,
+    ) -> Self {
+        let mut memory: Memory = fs::read(&place.memory)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        // The version offered last time may be the one that runs now.
+        memory.offer = memory.offer.filter(|offer| offer.version > installed);
+        if memory.offer.is_none() {
+            let _ = fs::remove_dir_all(&place.download);
+        }
+        let releases = releases.into();
+        let updates = Self(Arc::new(Shared {
+            installed,
+            place,
+            installer: Box::new(installer),
+            agent: releases::agent(&releases),
+            releases,
+            state: Mutex::new(State {
+                memory,
+                step: Step::UpToDate,
+                playing: false,
+                ready: false,
+                changed: false,
+                waker: None,
+            }),
+        }));
+        updates.offer(&mut updates.state());
+        updates
+    }
+
+    /// Looks now if it is time to, then for as long as the app runs.
+    pub fn start(&self) {
+        let updates = self.clone();
+        thread::spawn(move || {
+            loop {
+                if updates.is_due() {
+                    updates.look();
+                }
+                thread::sleep(WONDER_EVERY);
+            }
+        });
+    }
+
+    /// What wakes the interface when something changes.
+    pub fn set_waker(&self, waker: Waker) {
+        self.state().waker = Some(waker);
+    }
+
+    /// Whether something changed since the last call.
+    pub fn take_changed(&self) -> bool {
+        std::mem::take(&mut self.state().changed)
+    }
+
+    /// What to show, nothing while a game is played: an update waits for its end.
+    pub fn step(&self) -> Step {
+        let state = self.state();
+        if state.playing {
+            Step::UpToDate
+        } else {
+            state.step.clone()
+        }
+    }
+
+    /// Says that a game starts or ends.
+    pub fn set_playing(&self, playing: bool) {
+        let ready = {
+            let mut state = self.state();
+            state.playing = playing;
+            self.tell(&mut state);
+            !playing && std::mem::take(&mut state.ready)
+        };
+        if ready {
+            let updates = self.clone();
+            thread::spawn(move || updates.hand_over());
+        }
+    }
+
+    pub fn betas(&self) -> bool {
+        self.wants_betas(&self.state().memory)
+    }
+
+    pub fn set_betas(&self, betas: bool) {
+        {
+            let mut state = self.state();
+            state.memory.betas = Some(betas);
+            state.memory.offer = None;
+            // What is already on its way goes on: the player asked for it.
+            if !matches!(state.step, Step::Downloading(..) | Step::Installing(_)) {
+                self.offer(&mut state);
+            }
+            self.remember(&state.memory);
+            self.tell(&mut state);
+        }
+        let updates = self.clone();
+        thread::spawn(move || updates.look());
+    }
+
+    /// The player wants the version offered: downloads it, then hands it to the system.
+    pub fn install(&self) {
+        let release = {
+            let mut state = self.state();
+            if !matches!(state.step, Step::Offered(_) | Step::Failed(_)) {
+                return;
+            }
+            let Some(release) = state.memory.offer.clone() else {
+                return;
+            };
+            state.step = Step::Downloading(release.version, 0);
+            self.tell(&mut state);
+            release
+        };
+        let updates = self.clone();
+        thread::spawn(move || {
+            if let Err(error) = updates.fetch(&release) {
+                eprintln!("the update could not be downloaded: {error}");
+                updates.set_step(Step::Failed(release.version));
+                return;
+            }
+            {
+                let mut state = updates.state();
+                state.step = Step::Installing(release.version);
+                state.ready = state.playing;
+                updates.tell(&mut state);
+                if state.playing {
+                    return;
+                }
+            }
+            updates.hand_over();
+        });
+    }
+
+    /// The system did not install the version handed to it: the player refused, or it failed.
+    pub fn not_installed(&self, failed: bool) {
+        let mut state = self.state();
+        let Step::Installing(version) = state.step else {
+            return;
+        };
+        self.offer(&mut state);
+        if failed && state.step != Step::UpToDate {
+            state.step = Step::Failed(version);
+        }
+        self.tell(&mut state);
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wants_betas(&self, memory: &Memory) -> bool {
+        // Who installed a beta gets the next ones until they say otherwise.
+        memory.betas.unwrap_or(self.0.installed.is_beta())
+    }
+
+    fn is_due(&self) -> bool {
+        let (now, looked) = (now(), self.state().memory.looked);
+        // A clock set back must not stop the looks.
+        now < looked || now - looked >= CHECK_EVERY.as_secs()
+    }
+
+    /// Asks GitHub for its releases. Without an answer nothing is said, and it is asked again later.
+    fn look(&self) {
+        let betas = self.betas();
+        let shared = &self.0;
+        let found = releases::list(&shared.agent, &shared.releases)
+            .and_then(|list| releases::newest(shared.installed, betas, &list));
+        let Ok(found) = found else {
+            return;
+        };
+        let mut state = self.state();
+        // The switch moved meanwhile, and its own look is on its way.
+        if self.wants_betas(&state.memory) != betas {
+            return;
+        }
+        state.memory.looked = now();
+        state.memory.offer = found;
+        if !matches!(state.step, Step::Downloading(..) | Step::Installing(_)) {
+            self.offer(&mut state);
+            self.tell(&mut state);
+        }
+        self.remember(&state.memory);
+    }
+
+    fn offer(&self, state: &mut State) {
+        state.step = match &state.memory.offer {
+            Some(release) => Step::Offered(release.version),
+            None => Step::UpToDate,
+        };
+    }
+
+    fn apk(&self) -> PathBuf {
+        self.0.place.download.join("cartouche.apk")
+    }
+
+    fn fetch(&self, release: &Release) -> Result<(), String> {
+        let apk = self.apk();
+        // Downloaded already, when the player had refused at the last moment.
+        if releases::is_whole(release, &apk) {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.0.place.download).map_err(|error| error.to_string())?;
+        let mut shown = 0;
+        releases::download(&self.0.agent, release, &apk, |percent| {
+            if percent != shown {
+                shown = percent;
+                self.set_step(Step::Downloading(release.version, percent));
+            }
+        })
+    }
+
+    fn hand_over(&self) {
+        if let Err(error) = self.0.installer.install(&self.apk()) {
+            eprintln!("the update could not be handed to the system: {error}");
+            self.not_installed(true);
+        }
+    }
+
+    fn set_step(&self, step: Step) {
+        let mut state = self.state();
+        state.step = step;
+        self.tell(&mut state);
+    }
+
+    fn tell(&self, state: &mut State) {
+        state.changed = true;
+        if let Some(waker) = &state.waker {
+            waker();
+        }
+    }
+
+    /// Lost at worst, which costs one more look: a failure here is not worth a word.
+    fn remember(&self, memory: &Memory) {
+        let file = &self.0.place.memory;
+        let part = file.with_extension("part");
+        let _ = file.parent().map(fs::create_dir_all);
+        if let Ok(bytes) = serde_json::to_vec(memory)
+            && fs::write(&part, bytes).is_ok()
+        {
+            let _ = fs::rename(&part, file);
+        }
+    }
+}
+
+fn now() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |since| since.as_secs())
+}

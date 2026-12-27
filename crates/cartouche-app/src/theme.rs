@@ -114,6 +114,12 @@ pub(crate) mod size {
     /// Two lines.
     pub(crate) const COVER_NAME: f32 = 32.0;
 
+    /// Between a button and the end of the line it is in.
+    pub(crate) const PILL_EDGE: f32 = 2.0;
+    pub(crate) const SWITCH_WIDTH: f32 = 44.0;
+    pub(crate) const SWITCH_HEIGHT: f32 = 26.0;
+    pub(crate) const SWITCH_KNOB: f32 = 18.0;
+
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;
     pub(crate) const RING_OFFSET: f32 = 3.0;

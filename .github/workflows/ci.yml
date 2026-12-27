@@ -8,8 +8,10 @@ on:
   workflow_dispatch:
 
 # A push makes the run of the older one useless. Not on dev and main, whose runs always finish.
+# There each commit has a group of its own: of the runs waiting in one group GitHub keeps only the
+# last, and every green merge publishes.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.sha || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/dev' && github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -46,6 +48,60 @@ jobs:
         run: |
           printf '%s\n' "$TITLE" > "$RUNNER_TEMP/title"
           tools/commit-message.sh "$RUNNER_TEMP/title"
+
+  # What this run builds: on dev a beta, on main a release, elsewhere a build that is not published
+  # and says so (`0.0.0-local`). `channel` is empty when nothing is to be published.
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # tools/changelog.sh reads the notes of the merged pull requests.
+      pull-requests: read
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: tools/test-release.sh
+      - name: The version and its notes
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/dev) channel=beta ;;
+            refs/heads/main) channel=stable ;;
+            *) channel= ;;
+          esac
+          version=0.0.0-local
+          if [ "$channel" = stable ] && ! git merge-base --is-ancestor HEAD origin/dev; then
+            echo "::error::This commit is not on dev: main is released by the release workflow only."
+            exit 1
+          fi
+          if [ -n "$channel" ]; then
+            status=0
+            computed=$(tools/version.sh "$channel") || status=$?
+            case "$status" in
+              0) version=$computed ;;
+              # Nothing was committed since the last release: it is that one, run again.
+              3) channel= ;;
+              *) exit "$status" ;;
+            esac
+          fi
+          if [ -n "$channel" ]; then tools/changelog.sh > "$RUNNER_TEMP/changelog.md"; fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "::notice::$version"
+      - if: steps.version.outputs.channel != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: changelog
+          path: ${{ runner.temp }}/changelog.md
+          retention-days: 1
 
   check:
     runs-on: ubuntu-24.04
@@ -94,7 +150,9 @@ jobs:
           for _ in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/cartouche" ] && break; sleep 0.2; done
           WAYLAND_DISPLAY=cartouche target/debug/examples/window_opens || { cat "$RUNNER_TEMP/weston.log"; exit 1; }
 
+  # Holds no secret: it runs the code of the branch. `android-sign` signs what it leaves.
   android:
+    needs: [version]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -118,12 +176,14 @@ jobs:
       # The app does not use these crates yet: built here, or nothing would say they break on Android.
       - run: cargo check --locked -p cartouche-emu -p cartouche-core --target aarch64-linux-android --target x86_64-linux-android
       - run: tools/android-build.sh
+        env:
+          CARTOUCHE_VERSION: ${{ needs.version.outputs.version }}
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/dev' && steps.packager.outputs.cache-hit != 'true'
         with:
           path: target/rune-cli
           key: ${{ steps.packager.outputs.cache-primary-key }}
-      # A debug key, made for this run: an APK to look at, not a version to install over another.
+      # Signed with a debug key made for this run: an APK to look at, which installs over no other.
       - uses: actions/upload-artifact@v4
         with:
           name: cartouche-debug-key-apk
@@ -167,11 +227,51 @@ jobs:
       - name: The window opens
         run: target/debug/examples/window_opens
 
+  # The desktop builds. Linux on the oldest Ubuntu GitHub offers, so that older systems run it.
+  archive:
+    name: archive-${{ matrix.system }}
+    needs: [version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: linux
+            runner: ubuntu-22.04
+          - system: windows
+            runner: windows-2025
+          - system: macos
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' }}
+      - uses: ./.github/actions/cores
+      - run: tools/desktop-archive.sh "$VERSION"
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.system }}
+          path: target/archive/*
+          if-no-files-found: error
+          # Already compressed.
+          compression-level: 0
+          retention-days: 5
+
   # The one required check. It always runs, so that a skipped or failed job never leaves the pull
   # request waiting: `desktop` may be skipped, the others may not.
   verify:
     if: always()
-    needs: [commit-messages, check, test, android, desktop]
+    needs: [version, commit-messages, check, test, android, desktop, archive]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -180,3 +280,111 @@ jobs:
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
           jq -e 'to_entries | all(.value.result == "success" or (.key == "desktop" and .value.result == "skipped"))' <<< "$NEEDS" > /dev/null
+
+  # The release key signs here and nowhere else, in the environment `android-sign`, which only dev
+  # and main may use. This job checks nothing out, runs no script of the repository and no action
+  # but GitHub's own: one step sees the key, and it runs the runner's own Android tools.
+  android-sign:
+    needs: [version, verify]
+    if: needs.version.outputs.channel != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: android-sign
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cartouche-debug-key-apk
+          path: debug
+      - name: Sign the APK
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          # The certificate of the release key, public: every published APK carries it, and a phone
+          # installs no update signed with another.
+          CERTIFICATE_SHA256: 2865af5eab8042d123b199beb257a0f857017c8835a61c136812155a38cb22ed
+        run: |
+          for secret in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!secret}" ] || { echo "::error::ANDROID_$secret is not in the environment android-sign."; exit 1; }
+          done
+          umask 077
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          base64 -d <<< "$KEYSTORE_BASE64" > "$keystore"
+          tools=$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | grep -E '^[0-9.]+$' | sort -V | tail -n 1)
+          signed=$(mktemp -d)/cartouche-$VERSION.apk
+          # The debug signature goes: this one replaces it.
+          "$tools/apksigner" sign --v4-signing-enabled false --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD --out "$signed" debug/*.apk
+          certificates=$("$tools/apksigner" verify --print-certs "$signed" | grep -oE 'certificate SHA-256 digest: [0-9a-f]+' | sort -u)
+          if [ "$certificates" != "certificate SHA-256 digest: $CERTIFICATE_SHA256" ]; then
+            echo "::error::The APK is not signed with the key of the apps already installed: no phone could update to it."
+            exit 1
+          fi
+          "$tools/zipalign" -c -P 16 4 "$signed"
+          mkdir signed
+          mv "$signed" signed/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-signed
+          path: signed/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  # Alone may write releases and tags. It runs `gh` and one script already merged, given no token.
+  publish:
+    needs: [version, verify, android-sign]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      BRANCH: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - run: .github/scripts/release-tag.sh "$BRANCH" "$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-signed
+          path: files
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: files
+      - uses: actions/download-artifact@v4
+        with:
+          name: changelog
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v$VERSION
+          for file in .apk -linux-x86_64.tar.gz -windows-x86_64.zip -macos-arm64.tar.gz; do
+            [ -f "files/cartouche-$VERSION$file" ] || { echo "::error::cartouche-$VERSION$file is missing: nothing is published."; exit 1; }
+          done
+          # A version already published stays as it is; what a failed upload left is made again.
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2> /dev/null); then
+            if [ "$draft" = false ]; then echo "::notice::$tag is already published."; exit 0; fi
+            gh release delete "$tag" --yes
+          fi
+          docs=https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/releases.md
+          {
+            echo "Android 9 or newer: \`cartouche-$VERSION.apk\`. Linux, Windows and macOS: [what each needs, and what it says at first launch]($docs#on-a-computer)."
+            echo
+            cat changelog.md
+          } > notes.md
+          kind=(--prerelease --latest=false)
+          if [ "$BRANCH" = main ]; then kind=(--latest); fi
+          # The files go with the release in this one call: it is public only once they are all there.
+          gh release create "$tag" files/* --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${kind[@]}"

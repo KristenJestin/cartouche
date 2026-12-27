@@ -17,6 +17,7 @@ use cartouche_library::{
 };
 use rune::{FileHandle, Waker};
 
+use crate::accounts::Accounts;
 use crate::library::{Console, Game, Library, Place};
 use crate::play::Folders;
 use crate::server::{self, Accepted, Attempt, Signed};
@@ -73,6 +74,7 @@ pub(crate) struct State {
     pub source: Option<Arc<dyn Source>>,
     /// Of `source`.
     pub account: Option<String>,
+    pub accounts: Accounts,
     pub look: Look,
     /// `None`: this app cannot play.
     pub folders: Option<Folders>,
@@ -332,11 +334,12 @@ impl Games {
         self.change(|state| state.look.not_kept = false);
     }
 
-    fn has(&self, signed: Signed) {
+    pub(crate) fn has(&self, signed: Signed) {
+        self.turn_to(&signed.account);
         self.change(|state| {
-            if state.account.as_ref() != Some(&signed.account) {
-                // What was shared with another says nothing of this one.
-                state.shared.clear();
+            let is_another = state.account.as_ref() != Some(&signed.account);
+            for one in state.shared.values_mut() {
+                one.has_new_source(is_another);
             }
             state.account = Some(signed.account);
             state.source = Some(signed.source);

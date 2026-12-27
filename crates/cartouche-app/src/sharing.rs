@@ -7,14 +7,18 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use cartouche_core::{Entry, EntryId};
 use cartouche_library::{self as kept, Error, Key, Source};
 use cartouche_sync::{Doing, Error as SyncError, Newer, Status, Sync};
 
+use crate::accounts::Accounts;
 use crate::games::{Games, Server, State, lock};
 use crate::play::{Folders, Lent, lend, open_folder};
 
 /// Where the games of the server and their saves are on this device.
 const SHARED: &str = "shared";
+/// In there: whose the saves made here are.
+const ACCOUNTS: &str = "accounts.json";
 
 /// What is known of the saves of one game.
 #[derive(Default)]
@@ -27,12 +31,23 @@ pub(crate) struct One {
     status: Option<Status>,
     /// What the server has that is newer, once it is on the device.
     offer: Option<Newer>,
+    /// The server has a save to offer, which is on its way.
+    is_coming: bool,
     /// Held while the offer is looked for or answered: an old one never comes back.
     deciding: Arc<Mutex<()>>,
 }
 
-#[cfg(test)]
 impl One {
+    /// The run that goes on, if any, was for the source before: another follows.
+    pub(crate) fn has_new_source(&mut self, is_another: bool) {
+        self.again |= self.is_running;
+        if is_another {
+            // What was shared with another says nothing of this one.
+            (self.status, self.offer, self.is_coming) = (None, None, false);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn rests(&self) -> bool {
         !self.is_running
     }
@@ -44,6 +59,8 @@ pub(crate) struct Unshared {
     pub waiting: usize,
     /// Why, for each save the server did not take.
     pub refused: Vec<String>,
+    /// Why, for each game whose newest save on the server cannot be read.
+    pub unread: Vec<String>,
     pub unfinished: usize,
     pub only_here: usize,
 }
@@ -59,6 +76,8 @@ impl Unshared {
             }
             sum.refused
                 .extend(status.refused.iter().map(|unsent| unsent.why.clone()));
+            sum.unread
+                .extend(status.unread.iter().map(|unread| unread.why.clone()));
             sum.unfinished += status.unfinished;
             sum.only_here += status.only_here;
         }
@@ -103,18 +122,44 @@ impl Share {
         self.games.state().shared.get(&self.key)?.offer.clone()
     }
 
+    /// Whether a save to offer is known to be on its way.
+    pub fn is_coming(&self) -> bool {
+        let state = self.games.state();
+        state.shared.get(&self.key).is_some_and(|one| one.is_coming)
+    }
+
+    /// Whether the player ever said from where this game goes on, here or on the server.
+    pub fn is_answered(&self, lent: &Lent) -> bool {
+        let found = self.games.sync(&self.key, lent);
+        found.is_none_or(|(sync, ..)| sync.is_answered())
+    }
+
+    /// The game was started from this entry, or went back to it: that may be an answer, after which
+    /// what was held back leaves.
+    pub fn played_from(&self, lent: &Arc<Lent>, id: &EntryId) {
+        if let Some((sync, ..)) = self.games.sync(&self.key, lent)
+            && !sync.is_answered()
+        {
+            // Should the disk refuse it, it is asked another day.
+            let _ = sync.played_from(id);
+            if sync.is_answered() {
+                self.go(lent);
+            }
+        }
+    }
+
     /// Looks for what to offer again, in what is known without the network: the game starts from
     /// another save.
     pub fn look_again(&self, lent: &Lent) {
-        if let Some((sync, ..)) = self.games.sync(&self.key, lent) {
-            self.games.decide(&self.key, &sync);
+        if let Some((sync, source, _)) = self.games.sync(&self.key, lent) {
+            self.games.decide(&self.key, &sync, &source);
         }
     }
 
     /// The player goes on from what is here.
-    pub fn stay(&self, lent: &Lent, offered: &Newer) {
+    pub fn stay(&self, lent: &Arc<Lent>, offered: &Newer) {
         let deciding = self.games.deciding(&self.key);
-        let _deciding = lock(&deciding);
+        let deciding = lock(&deciding);
         if let Some((sync, ..)) = self.games.sync(&self.key, lent) {
             // Should the disk refuse it, the same save is offered another day.
             let _ = sync.stay(offered);
@@ -122,6 +167,9 @@ impl Share {
         self.games.change(|state| {
             state.shared.entry(self.key).or_default().offer = None;
         });
+        drop(deciding);
+        // What waited for the answer.
+        self.go(lent);
     }
 }
 
@@ -138,18 +186,42 @@ impl Games {
             let state = self.state();
             (state.library.clone()?, state.source.clone()?)
         };
-        let games = library.games();
-        Some((source, games.iter().find(|game| game.key == *key)?.listed?))
+        Some((source, listed_in(&library, key)?))
+    }
+
+    /// Notes whose the saves made here are, before anything is shared with this account.
+    pub(crate) fn turn_to(&self, account: &str) {
+        let Some(folders) = self.state().folders.clone() else {
+            return;
+        };
+        let file = folders.data.join(SHARED).join(ACCOUNTS);
+        let mut accounts = Accounts::read(&file);
+        if accounts.turn_to(account, &folders.saves()) {
+            // Should the disk refuse it, this is done again at the next launch: what is made until
+            // then stays here, and nothing goes to the wrong one.
+            let _ = accounts.write(&file);
+        }
+        self.state().accounts = accounts;
     }
 
     fn sync(&self, key: &Key, lent: &Lent) -> Option<Found> {
-        let (source, listed) = self.listed(key)?;
-        let folder = {
+        // Together: what is of one account never goes to the server of another.
+        let (library, source, account, data) = {
             let state = self.state();
-            let data = &state.folders.as_ref()?.data;
-            data.join(SHARED).join(state.account.as_ref()?)
+            (
+                state.library.clone()?,
+                state.source.clone()?,
+                state.account.clone()?,
+                state.folders.as_ref()?.data.clone(),
+            )
         };
-        let sync = Sync::open(&lent.timeline, &folder.join(lent.game()));
+        let listed = listed_in(&library, key)?;
+        let folder = data.join(SHARED).join(&account).join(lent.game());
+        let (games, game) = (self.clone(), lent.game().to_string_lossy().into_owned());
+        // Asked at each save: the player may sign in to another account during a run.
+        let is_theirs =
+            move |entry: &Entry| games.state().accounts.is_of(&account, &game, entry.order);
+        let sync = Sync::open(&lent.timeline, &folder).sending(is_theirs);
         Some((sync, source, listed))
     }
 
@@ -158,22 +230,27 @@ impl Games {
         state.shared.entry(*key).or_default().deciding.clone()
     }
 
-    fn decide(&self, key: &Key, sync: &Sync) {
+    fn decide(&self, key: &Key, sync: &Sync, source: &Arc<dyn Source>) {
         let deciding = self.deciding(key);
         let _deciding = lock(&deciding);
         let newer = sync.newer().ok().flatten();
+        let is_coming = newer.as_ref().is_some_and(|newer| newer.entry.is_none());
         // Nobody can play from one that is still on its way.
         let offer = newer.filter(|newer| newer.entry.is_some());
-        self.tell(key, |one| {
+        self.tell(key, source, |one| {
             let changes = one.offer != offer;
-            one.offer = offer;
+            (one.offer, one.is_coming) = (offer, is_coming);
             changes
         });
     }
 
-    /// Wakes the interface only for what it does not know.
-    fn tell(&self, key: &Key, tell: impl FnOnce(&mut One) -> bool) {
-        let changes = tell(self.state().shared.entry(*key).or_default());
+    /// Wakes the interface only for what it does not know. What a source before this one still has
+    /// to say is for nobody.
+    fn tell(&self, key: &Key, source: &Arc<dyn Source>, tell: impl FnOnce(&mut One) -> bool) {
+        let changes = {
+            let mut state = self.state();
+            state.is_from(source) && tell(state.shared.entry(*key).or_default())
+        };
         if changes {
             self.change(|_| ());
         }
@@ -216,7 +293,7 @@ impl Games {
         };
         let see = || {
             let status = Some(sync.status());
-            self.tell(key, |one| {
+            self.tell(key, &source, |one| {
                 let changes = one.status != status;
                 one.status = status;
                 changes
@@ -224,18 +301,18 @@ impl Games {
         };
         // What is known already does not wait for the network.
         see();
-        self.decide(key, &sync);
+        self.decide(key, &sync, &source);
         if !asks {
             return;
         }
         let done = sync.run(&*source, &listed, &|| {
             see();
-            // All that came is here: what leaves now may take its time.
-            if matches!(sync.status().doing, Doing::Sending(_)) {
-                self.decide(key, &sync);
+            // The newest comes first: what follows, and what leaves then, may take its time.
+            if matches!(sync.status().doing, Doing::Receiving(_) | Doing::Sending(_)) {
+                self.decide(key, &sync, &source);
             }
         });
-        self.decide(key, &sync);
+        self.decide(key, &sync, &source);
         self.change(|state| {
             if !state.is_from(&source) {
                 return;
@@ -333,6 +410,12 @@ impl Games {
         }
         true
     }
+}
+
+/// What the server calls the game, if it has it.
+fn listed_in(library: &kept::Library, key: &Key) -> Option<Key> {
+    let games = library.games();
+    games.iter().find(|game| game.key == *key)?.listed
 }
 
 fn folder_of(game: &kept::Game, folders: &Folders) -> Option<std::path::PathBuf> {

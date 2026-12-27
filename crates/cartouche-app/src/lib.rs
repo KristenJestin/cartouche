@@ -1,5 +1,6 @@
 //! Cartouche's interface, drawn with Rune: the same screens on Android, Linux, Windows and macOS.
 
+mod accounts;
 mod add;
 mod controls;
 pub mod covers;

@@ -82,7 +82,7 @@ impl Device {
     fn opens(&self, game: (&str, &str)) -> Phone {
         let vault = Some(self.vault.clone());
         let mut phone = Phone::launch(self.folder.clone(), game, PORTRAIT, true, vault);
-        phone.until("the home", |phone| phone.shows("GBA"));
+        phone.until("the home", |phone| phone.shows("GBA") || phone.shows("DS"));
         phone.until("the server was asked", |phone| {
             phone.server() != crate::games::Server::Silent
         });
@@ -113,8 +113,13 @@ impl Phone {
     /// A tap on the game, whatever it does.
     fn opens_the_game(&mut self) {
         let library = self.screen.state.library.clone().unwrap();
-        let key = library.games()[0].key.unwrap();
-        self.screen.click(&format!("GBA/line/{key}"));
+        let game = &library.games()[0];
+        let console = match game.console {
+            crate::library::Console::Gba => "GBA",
+            crate::library::Console::Ds => "DS",
+        };
+        self.screen
+            .click(&format!("{console}/line/{}", game.key.unwrap()));
         self.frame();
     }
 
@@ -149,9 +154,8 @@ impl Phone {
         self.rests();
     }
 
-    /// Every entry, the newest first, while the game runs or not.
-    fn list(&self) -> Vec<Entry> {
-        let timeline = match self.play().and_then(Play::timeline) {
+    fn timeline_here(&self) -> Timeline {
+        match self.play().and_then(Play::timeline) {
             Some(timeline) => timeline,
             None => {
                 let library = self.screen.state.library.clone().unwrap();
@@ -161,8 +165,12 @@ impl Phone {
                 let machine = self.screen.state.machine.as_ref().unwrap();
                 open_saves(file, &machine.folders).unwrap().1
             }
-        };
-        let list = timeline.list().into_iter();
+        }
+    }
+
+    /// Every entry, the newest first, while the game runs or not.
+    fn list(&self) -> Vec<Entry> {
+        let list = self.timeline_here().list().into_iter();
         list.map(|listed| match listed {
             Listed::Entry(entry) => entry,
             Listed::Unreadable { why, .. } => panic!("{why}"),
@@ -174,8 +182,42 @@ impl Phone {
         self.list().iter().map(|entry| entry.cause).collect()
     }
 
+    /// As if the game had written it before the program was killed.
+    fn leaves_another_save(&self, byte: u8) {
+        let games = std::fs::read_dir(self.folder.path().join("data/saves")).unwrap();
+        let game = games.flatten().next().unwrap().path();
+        std::fs::write(game.join("game.sav"), there(byte)).unwrap();
+    }
+
     fn line(&self) -> String {
         strings::unshared(&self.games().look().saves)
+    }
+
+    /// The program dies here: what is on the disk now is all there is.
+    fn is_killed(self, server: &FakeRomm) -> Device {
+        let after = Device::of(server, "phone");
+        copy_all(self.folder.path(), after.folder.path());
+        after
+    }
+
+    /// What the last start of the game went back to, if to any snapshot.
+    fn last_start(&self) -> Option<String> {
+        let log = self.log();
+        let (_, start) = log.rsplit_once("load ").unwrap();
+        let back = start.split("back to frame ").nth(1)?;
+        back.lines().next().map(str::to_owned)
+    }
+
+    /// The first bytes of the saves that came from the server, in the order of the list, the oldest
+    /// first.
+    fn brought(&self) -> Vec<u8> {
+        let list = self.list();
+        let brought = list.iter().rev().filter(|entry| entry.from.is_some());
+        let of = |entry: &Entry| entry.time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let times: Vec<u64> = brought.map(of).collect();
+        let newest = *times.iter().max().unwrap();
+        let days = |time: &u64| ((newest - time) / 86_400) as u8;
+        times.iter().map(|time| days(time)).collect()
     }
 
     fn until_saved_here(&mut self) {
@@ -220,6 +262,36 @@ impl Gate {
 impl Drop for Gate {
     fn drop(&mut self) {
         self.opens();
+    }
+}
+
+/// Weeks of saves, one a day, the last of them an hour ago.
+fn has_weeks(server: &FakeRomm, count: u8) {
+    for n in 1..=count {
+        let ago = u64::from(count - n) * 86_400 + 3600;
+        has_made_at(server, 100 + u64::from(n), now() - ago, &there(n));
+    }
+}
+
+/// Each save takes this long to come.
+fn is_slow(server: &FakeRomm, time: Duration) {
+    server.instead(move |request| {
+        if request.path.contains("/saves/") && request.path.contains("/content") {
+            std::thread::sleep(time);
+        }
+        None
+    });
+}
+
+fn copy_all(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for file in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(file.file_name());
+        if file.path().is_dir() {
+            copy_all(&file.path(), &to);
+        } else {
+            std::fs::copy(file.path(), to).unwrap();
+        }
     }
 }
 
@@ -344,12 +416,13 @@ fn a_server_that_does_not_answer_is_waited_for_a_few_seconds_and_no_more() {
 }
 
 #[test]
-fn a_game_already_opened_here_never_waits_for_the_server() {
-    let server = server_with(QUIET);
+fn a_game_with_its_own_save_here_never_waits_for_the_server() {
+    let server = server_with(SAVES_SOON);
     let device = Device::of(&server, "phone");
-    let mut phone = device.opens(QUIET);
+    let mut phone = device.opens(SAVES_SOON);
     phone.opens_the_game();
     phone.until_it_plays();
+    phone.until_saved_here();
     phone.leaves();
     let _gate = Gate::on(&server);
     let start = Instant::now();
@@ -374,6 +447,394 @@ fn leaving_before_the_game_starts_goes_back_to_the_home_and_answers_nothing() {
     assert!(!phone.shows("resume"), "it was not played");
     phone.opens_the_game();
     phone.is_offered();
+}
+
+/// Weeks of saves, on a server that takes its time for each.
+#[test]
+fn the_newest_save_is_fetched_first_and_offered_before_the_others_are_here() {
+    for game in [QUIET, SAVES_SOON] {
+        let server = server_with(game);
+        has_weeks(&server, 40);
+        is_slow(&server, Duration::from_millis(200));
+        let device = Device::of(&server, "phone");
+        let mut phone = device.opens(game);
+        let start = Instant::now();
+        phone.opens_the_game();
+        phone.is_offered();
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert!(!phone.play().unwrap().has_started(), "before the game");
+        phone.answers(TAKE);
+        phone.until_it_plays();
+        assert_eq!(phone.save().map(|save| save[100]), Some(40));
+        is_back(&server);
+        phone.rests();
+        let expected: Vec<u8> = (0..40).rev().collect();
+        assert_eq!(phone.brought(), expected, "in the order of their time");
+        assert!(!phone.shows(TAKE));
+    }
+}
+
+#[test]
+fn a_save_known_to_be_on_its_way_is_waited_for_longer() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    is_slow(&server, Duration::from_secs(7));
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    let start = Instant::now();
+    phone.opens_the_game();
+    phone.until("it says that it looks", |phone| phone.shows(WITHOUT));
+    phone.is_offered();
+    assert!(!phone.play().unwrap().has_started());
+    assert!(start.elapsed() > Duration::from_secs(6));
+}
+
+#[test]
+fn a_game_that_saved_by_itself_before_any_answer_hides_and_sends_nothing() {
+    let server = server_with(SAVES_SOON);
+    let device = Device::of(&server, "phone");
+    drop(device.opens(SAVES_SOON));
+    is_down(&server);
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+    drop(phone);
+
+    // Every one of them is older than what the game wrote here.
+    has_weeks(&server, 3);
+    is_back(&server);
+    let mut phone = device.opens(SAVES_SOON);
+    assert_eq!(kept(&server), [1, 2, 3], "a fresh start is not sent");
+    assert_eq!(phone.line(), "1 save not sent yet");
+    phone.screen.click("resume");
+    phone.is_offered();
+    // Away and back is no answer.
+    phone.back();
+    phone.until("the home", |phone| phone.play().is_none());
+    phone.rests();
+    assert_eq!(kept(&server), [1, 2, 3]);
+    phone.screen.click("resume");
+    phone.is_offered();
+    phone.answers(STAY);
+    phone.until("it leaves after the answer", |_| {
+        kept(&server) == [1, 2, 3, 0x5a]
+    });
+    phone.until_it_plays();
+    phone.leaves();
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "asked once");
+    assert_eq!(phone.line(), "");
+}
+
+/// Until the game saves again, what was made before would be the newest for the other devices.
+#[test]
+fn a_fresh_start_the_player_went_away_from_does_not_pass_for_the_newest() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    drop(device.opens(QUIET));
+    is_down(&server);
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    phone.leaves_another_save(0x5a);
+    drop(phone);
+    has_weeks(&server, 3);
+    is_back(&server);
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.leaves();
+    assert_eq!(phone.save(), Some(there(3)));
+    assert_eq!(kept(&server), [1, 2, 3]);
+    assert_eq!(phone.line(), "1 save not sent yet");
+    phone.leaves_another_save(0x66);
+    drop(phone);
+    drop(device.opens(QUIET));
+    assert_eq!(kept(&server), [1, 2, 3, 0x5a, 0x66], "in order");
+}
+
+#[test]
+fn a_server_with_no_save_that_can_be_read_keeps_nothing_from_leaving() {
+    let server = server_with(SAVES_SOON);
+    has_made_at(&server, 6, now() - 1000, BROKEN);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+    assert_eq!(kept(&server), [b'P', 0x5a]);
+    // What was made here since is newer, and can be read.
+    assert_eq!(phone.line(), "");
+}
+
+const BROKEN: &[u8] = b"PK\x03\x04 not a zip";
+
+#[test]
+fn a_newest_save_that_cannot_be_read_is_said_until_a_newer_one_is() {
+    let server = server_with(QUIET);
+    has_made_at(&server, 5, now() - 90_000, &there(3));
+    has_made_at(&server, 6, now() - 1000, BROKEN);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows("unread-save"), "the offer says it");
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert_eq!(phone.save(), Some(there(3)));
+    phone.leaves();
+    let line = phone.line();
+    let said = "1 save of your server cannot be read: ";
+    assert!(line.starts_with(said) && line.len() > said.len(), "{line}");
+    assert!(phone.shows("unshared-saves"));
+
+    has_made_at(&server, 7, now() - 10, &there(4));
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(!phone.shows("unread-save"));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.leaves();
+    assert_eq!(phone.line(), "");
+}
+
+/// The home was only just there: the saves are still on their way.
+#[test]
+fn a_game_with_only_snapshots_waits_for_the_save_of_the_server() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    drop(phone);
+    has_weeks(&server, 40);
+    is_slow(&server, Duration::from_millis(1000));
+    let vault = Some(device.vault.clone());
+    let mut phone = Phone::launch(device.folder.clone(), QUIET, PORTRAIT, true, vault);
+    phone.until("resume", |phone| phone.shows("resume"));
+    phone.settle();
+    phone.screen.click("resume");
+    phone.is_offered();
+    assert!(!phone.play().unwrap().has_started(), "it did not resume");
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert_eq!(phone.save(), Some(there(40)));
+    assert_eq!(phone.last_start(), None, "from the save");
+    is_back(&server);
+}
+
+// A program that dies.
+
+#[test]
+fn a_save_that_was_accepted_is_where_the_game_starts_after_a_crash() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    drop(phone);
+    // Long before the game was left here.
+    has_weeks(&server, 5);
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.rests();
+    let device = phone.is_killed(&server);
+
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert_eq!(phone.last_start(), None, "not from the old snapshot");
+    assert_eq!(phone.save(), Some(there(5)));
+    assert!(!phone.shows(TAKE));
+    // From there on, where the player leaves it.
+    phone.leaves();
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    assert!(phone.last_start().is_some());
+}
+
+#[test]
+fn a_save_accepted_over_the_game_is_where_it_starts_after_a_crash() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    has_weeks(&server, 2);
+    phone.seen(false);
+    phone.seen(true);
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until("it is there", |phone| phone.save() == Some(there(2)));
+    phone.until_it_plays();
+    phone.rests();
+    let device = phone.is_killed(&server);
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    assert_eq!(phone.last_start(), None);
+    assert_eq!(phone.save(), Some(there(2)));
+}
+
+/// As it was found on a real first use: weeks of play in another app, and a DS game opened here from
+/// nothing a few times.
+#[test]
+fn weeks_of_play_elsewhere_are_found_again_from_resume_and_after_a_crash() {
+    let game = ("Comet Drift.nds", "save=512\nscreen=ds");
+    let server = server_with(game);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(game);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.back();
+    for _ in 0..4 {
+        let before = phone.list().len();
+        phone.screen.click("snapshot");
+        phone.until("it is kept", |phone| phone.list().len() > before);
+        phone.settle();
+    }
+    phone.leaves();
+    assert_eq!(phone.list().len(), 5);
+    drop(phone);
+
+    for n in 1..=30 {
+        server.has_save(n, 7, "Comet Drift.sav", &there(n as u8));
+        // As another app sends them: the server alone says when.
+        let date = format!("2026-01-{n:02}T03:04:05.123456+00:00");
+        server.state().saves.last_mut().unwrap().0["updated_at"] = json!(date);
+    }
+    is_slow(&server, Duration::from_millis(200));
+    let vault = Some(device.vault.clone());
+    let mut phone = Phone::launch(device.folder.clone(), game, PORTRAIT, true, vault);
+    phone.until("resume", |phone| phone.shows("resume"));
+    phone.settle();
+    phone.screen.click("resume");
+    phone.is_offered();
+    assert!(!phone.play().unwrap().has_started());
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert_eq!(phone.save(), Some(there(30)));
+    is_back(&server);
+    phone.rests();
+    let device = phone.is_killed(&server);
+
+    let mut phone = device.opens(game);
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE));
+    assert_eq!((phone.save(), phone.last_start()), (Some(there(30)), None));
+    let list = phone.list();
+    let snapshots = list.iter().filter(|e| e.kind == Kind::Snapshot).count();
+    assert_eq!((snapshots, list.len()), (5, 35), "nothing is gone");
+}
+
+/// Killed later, after the game saved: that save is where it goes on.
+#[test]
+fn a_save_made_after_the_accepted_one_is_where_the_game_starts_after_a_crash() {
+    let server = server_with(SAVES_SOON);
+    let device = Device::of(&server, "phone");
+    has_weeks(&server, 2);
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.rests();
+    let device = phone.is_killed(&server);
+    let mut phone = device.opens(SAVES_SOON);
+    // It was never left: the home has nothing to resume.
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE));
+    assert_eq!(phone.last_start(), None);
+    let save = phone.save().unwrap();
+    assert_eq!((save[0], save[100]), (0x5a, 2));
+}
+
+// Another account.
+
+#[test]
+fn what_was_made_for_an_account_is_not_sent_to_another() {
+    let (first, second) = (server_with(SAVES_SOON), server_with(SAVES_SOON));
+    let mut device = Device::of(&first, "phone");
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+    assert_eq!(kept(&first), [0x5a]);
+    drop(phone);
+
+    device.vault = signed_in(&second, "someone-else");
+    let phone = device.opens(SAVES_SOON);
+    assert!(kept(&second).is_empty());
+    assert_eq!(phone.line(), "1 save kept only here");
+    assert_eq!(
+        phone
+            .causes()
+            .iter()
+            .filter(|c| **c == Cause::Saved)
+            .count(),
+        1
+    );
+    // What is made from now on is for this one.
+    phone.leaves_another_save(0x66);
+    drop(phone);
+    let phone = device.opens(SAVES_SOON);
+    assert_eq!(kept(&second), [0x66]);
+    drop(phone);
+
+    // Back to the first.
+    device.vault = signed_in(&first, "phone");
+    let phone = device.opens(SAVES_SOON);
+    assert_eq!(kept(&first), [0x5a]);
+    assert_eq!(phone.line(), "1 save kept only here");
+}
+
+#[test]
+fn a_run_for_the_account_before_says_and_sends_nothing_to_the_next() {
+    let (first, second) = (server_with(QUIET), server_with(QUIET));
+    first.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let device = Device::of(&first, "phone");
+    let mut phone = device.opens(QUIET);
+    let gate = Gate::on(&first);
+    phone.opens_the_game();
+    phone.until("it says that it looks", |phone| phone.shows(WITHOUT));
+    phone.answers(WITHOUT);
+    phone.until_it_plays();
+    let next = crate::server::open(&signed_in(&second, "someone-else"));
+    phone.games().has(next.unwrap().unwrap());
+    let is_running = |phone: &Phone| {
+        let games = phone.games();
+        let state = games.state();
+        state.shared.values().any(|one| !one.rests())
+    };
+    assert!(is_running(&phone), "the first run still is the only one");
+    gate.opens();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "the save of the account before");
+    let asked = |server: &FakeRomm| {
+        let state = server.state();
+        state.requests.iter().any(|r| r.path.contains("/saves"))
+    };
+    assert!(asked(&second), "then one for the next");
 }
 
 // The answer.
@@ -556,7 +1017,14 @@ fn two_devices_without_network_keep_both_saves_and_share_them_once_it_is_back() 
     assert!(!phone.shows("server-line"));
     phone.has_network(false);
     drop(phone);
-    let phone = second.opens(SAVES_SOON);
+    let mut phone = second.opens(SAVES_SOON);
+    // It never said anything of what is there.
+    assert_eq!(kept(&server), [0x5a]);
+    phone.screen.click("resume");
+    phone.is_offered();
+    phone.answers(STAY);
+    phone.until_it_plays();
+    phone.leaves();
     assert!(kept(&server).contains(&0x77), "{:?}", kept(&server));
     assert_eq!(phone.line(), "");
     drop(phone);
@@ -698,10 +1166,23 @@ fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
     let server = server_with(SAVES_SOON);
     server.has_save(3, 7, "Comet Drift.srm", &there(1));
     server.has_save(4, 7, "Comet Drift.state", b"not a save");
+    has_made_at(&server, 5, now() - 1000, BROKEN);
+    let mut device = Device::of(&server, "phone");
+
+    // A first start without network, which saves by itself.
+    drop(device.opens(SAVES_SOON));
+    is_down(&server);
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+    drop(phone);
+    is_back(&server);
     let before = server.state().saves.clone();
-    let device = Device::of(&server, "phone");
 
     let mut phone = device.opens(SAVES_SOON);
+    assert_eq!(server.state().uploads, 0, "it waits for the answer");
     phone.opens_the_game();
     phone.is_offered();
     phone.answers(TAKE);
@@ -744,6 +1225,11 @@ fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
     phone.rests();
     drop(phone);
     drop(device.opens(SAVES_SOON));
+    // Someone else, on the same device.
+    let second = server_with(SAVES_SOON);
+    device.vault = signed_in(&second, "someone-else");
+    drop(device.opens(SAVES_SOON));
+    assert!(kept(&second).is_empty());
 
     let state = server.state();
     let kinds: BTreeSet<String> = state.requests.iter().map(kind_of).collect();

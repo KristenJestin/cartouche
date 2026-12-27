@@ -71,7 +71,7 @@ pub(crate) enum Mode {
     AskingReset,
     Measuring(Measure),
     Measured(Vec<Figures>),
-    /// Nothing is here to play from: the save of the server is looked for.
+    /// The game has no save of its own here: the one of the server is looked for.
     Looking,
     Offered(Offer),
     /// The save is being written.

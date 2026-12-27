@@ -349,6 +349,11 @@ pub fn made_there(day: &str, time: &str, from: &str) -> String {
     format!("{day} at {time}, from {}.", plain_text(from))
 }
 
+/// The newest save of the server is not the one that is offered.
+pub fn unread_there(why: &str) -> String {
+    format!("A more recent one cannot be read. {}", sentence(why))
+}
+
 /// What of the saves is not on the player's server, on one line of the home. Empty when all is.
 pub(crate) fn unshared(saves: &Unshared) -> String {
     let mut parts = Vec::new();
@@ -363,13 +368,15 @@ pub(crate) fn unshared(saves: &Unshared) -> String {
             parts.push(format!("{count} {noun}{words}"));
         }
     };
-    let mut reasons: Vec<&str> = saves.refused.iter().map(String::as_str).collect();
-    reasons.sort_unstable();
-    reasons.dedup();
-    let refused = format!(
-        "not taken by your server: {}",
-        plain_text(&reasons.join(", "))
-    );
+    let because = |words: &str, reasons: &[String]| {
+        let mut reasons: Vec<&str> = reasons.iter().map(String::as_str).collect();
+        reasons.sort_unstable();
+        reasons.dedup();
+        format!("{words}: {}", plain_text(&reasons.join(", ")))
+    };
+    let unread = because("of your server cannot be read", &saves.unread);
+    part(saves.unread.len(), &unread);
+    let refused = because("not taken by your server", &saves.refused);
     part(saves.refused.len(), &refused);
     part(saves.waiting, "not sent yet");
     part(saves.unfinished, "maybe not finished by the game");
@@ -632,6 +639,12 @@ mod tests {
         assert_eq!(
             unshared(&saves),
             "2 saves not taken by your server: it is too large"
+        );
+        saves.unread = vec!["it is damaged".into()];
+        saves.refused.clear();
+        assert_eq!(
+            unshared(&saves),
+            "1 save of your server cannot be read: it is damaged"
         );
     }
 

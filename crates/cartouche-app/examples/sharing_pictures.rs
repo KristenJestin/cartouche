@@ -148,12 +148,26 @@ fn main() {
     is_open.store(true, Ordering::SeqCst);
     screen.until("play-from-it");
     screen.draw("first-offer");
+    // Away without an answer. Meanwhile something that is no save arrives there.
+    let runtime = screen.stepper.runtime_mut();
+    runtime.back_gesture(BackGestureEvent::Committed);
+    screen.until(&cover);
+    server.has_save(9, 7, "Mist Lanterns 9.sav", b"PK\x03\x04 not a zip");
+    server.state().saves.last_mut().unwrap().0["updated_at"] = "2026-01-05T03:04:05+00:00".into();
+    screen.click(&cover);
+    screen.until("unread-save");
+    screen.draw("first-offer-unread");
     // What the game saves from here on cannot leave.
     let busy = || Some(Answer::detail(503, "Busy"));
     server.instead(move |_| busy());
     screen.click("play-from-it");
     screen.until("top-screen");
     screen.rest(2000);
+    screen.leave();
+    screen.rest(500);
+    screen.draw("home-unread");
+    screen.click("resume");
+    screen.until("top-screen");
 
     // Another device plays meanwhile, and says it later than anything here.
     server.has_save(4, 7, "Mist Lanterns 2.sav", &[2; 8192]);

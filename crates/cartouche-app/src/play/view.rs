@@ -533,25 +533,25 @@ fn looking(width: f32) -> El {
 
 /// The save of the server, before the game goes on.
 fn offered(play: &Play, offer: &Offer, width: f32) -> El {
-    let (title, words, stay) = if offer.is_first {
-        (
-            strings::FIRST_SAVE,
-            strings::FIRST_SAVE_TEXT,
-            strings::START_WITHOUT,
-        )
+    let title = if offer.newer.is_first {
+        strings::FIRST_SAVE
     } else {
-        (
-            strings::NEWER_SAVE,
-            strings::NEWER_SAVE_TEXT,
-            strings::STAY_HERE,
-        )
+        strings::NEWER_SAVE
+    };
+    let (words, stay) = if offer.is_first {
+        (strings::FIRST_SAVE_TEXT, strings::START_WITHOUT)
+    } else {
+        (strings::NEWER_SAVE_TEXT, strings::STAY_HERE)
     };
     let (day, time) = moment(offer.newer.made);
     let goes = play.asked().is_some();
     let made = strings::made_there(&day, &time, &offer.newer.from);
-    question(width, "offered", title, made)
-        .transition(motion::rise())
-        .child(text(words).font(type_::BODY).color(colour::dim()).wrap())
+    let mut card = question(width, "offered", title, made).transition(motion::rise());
+    if let Some(unread) = &offer.newer.unread {
+        let words = text(strings::unread_there(&unread.why)).key("unread-save");
+        card = card.child(words.font(type_::BODY).wrap());
+    }
+    card.child(text(words).font(type_::BODY).color(colour::dim()).wrap())
         .child(
             wide_button(
                 TAKE,

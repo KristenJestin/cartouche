@@ -10,7 +10,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cartouche_core::layout::Console;
-use cartouche_core::{Cause, EntryId, Error, Kind, Listed, News, Place, Session, Timeline};
+use cartouche_core::{
+    Cause, Entry, EntryId, Error, Kind, Listed, MadeBy, News, Place, Session, Timeline,
+};
 use cartouche_emu::{Buttons, System, identify};
 use cartouche_sync::Newer;
 use rune::Waker;
@@ -31,7 +33,12 @@ pub struct Folders {
 impl Folders {
     /// Where the saves of a game are, by its sha256.
     pub(crate) fn saves_of(&self, game: &str) -> PathBuf {
-        self.data.join("saves").join(game)
+        self.saves().join(game)
+    }
+
+    /// One folder for each game.
+    pub(crate) fn saves(&self) -> PathBuf {
+        self.data.join("saves")
     }
 }
 
@@ -96,7 +103,7 @@ pub type Answer = (Asked, Result<(), String>);
 pub enum Step {
     #[default]
     Starting,
-    /// Nothing is here to play from: the save of the server is looked for, for a few seconds.
+    /// The game has no save of its own here: the one of the server is looked for, for a few seconds.
     Looking,
     /// The server has a newer save than this device: the game waits for the player's answer.
     Offering {
@@ -189,6 +196,7 @@ impl Game {
                 let Some((from, is_paused)) = opened.before(&inbox, say) else {
                     return say(Step::Over);
                 };
+                let chosen = from.clone();
                 let news = {
                     let (share, lent) = (opened.share.clone(), opened.lent.clone());
                     move |what: News| {
@@ -206,6 +214,9 @@ impl Game {
                             not_saved(error);
                         }
                         if let Some(share) = &opened.share {
+                            if let Some(chosen) = &chosen {
+                                share.played_from(&opened.lent, chosen);
+                            }
                             share.look_again(&opened.lent);
                         }
                         theirs.elsewhere.store(elsewhere, Ordering::Release);
@@ -434,8 +445,10 @@ fn open(what: Start, folders: &Folders) -> Result<Opened, Error> {
     })
 }
 
-/// How long the server is waited for where there is nothing to play from.
+/// How long the server is waited for where the game has no save of its own.
 const LOOKING: Duration = Duration::from_secs(5);
+/// The same, once it is known that the server has a save, which is on its way.
+const COMING: Duration = Duration::from_secs(20);
 /// A quick answer makes no screen flash by.
 const AT_ONCE: Duration = Duration::from_millis(250);
 /// How often it is looked at whether the server answered.
@@ -455,7 +468,14 @@ impl Opened {
         };
         share.look_again(&self.lent);
         let before = share.ended();
-        let is_first = self.lent.timeline.list().is_empty();
+        let list = self.lent.timeline.list();
+        let mut made_here = list.iter().filter_map(|listed| match listed {
+            Listed::Entry(entry) if entry.from.is_none() => Some(entry),
+            _ => None,
+        });
+        let is_first = made_here.clone().next().is_none();
+        let is_game_save = |entry: &Entry| entry.cause.made_by() == MadeBy::Game;
+        let may_wait = !made_here.any(is_game_save) && !share.is_answered(&self.lent);
         let is_shared = share.go(&self.lent);
         // The player chose where to go: what is newer is said once they are there.
         if self.from.is_some() {
@@ -463,10 +483,11 @@ impl Opened {
         }
         let start = Instant::now();
         let (mut is_paused, mut is_said) = (false, false);
-        let mut waits = is_shared && is_first;
+        let mut waits = is_shared && may_wait;
         loop {
             // In this order: an offer comes before the end of the run that found it.
-            waits &= share.ended() == before && start.elapsed() < LOOKING;
+            let limit = if share.is_coming() { COMING } else { LOOKING };
+            waits &= share.ended() == before && start.elapsed() < limit;
             if share.offer().is_some() || !waits {
                 break;
             }
@@ -549,8 +570,9 @@ fn start(
 /// A save this much newer than where the game was left was made by leaving it.
 const LEAVING: Duration = Duration::from_secs(10);
 
-/// Where the player left the game, unless the game saved since: the program was then killed, and
-/// its save is what is newest.
+/// Where the player is in the game: where they left it, or what they chose after that, if the
+/// program was killed before they left again. `None`: at the game's save, because it is what they
+/// chose, or because the game saved since.
 pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
     let entries: Vec<_> = timeline
         .list()
@@ -562,12 +584,27 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
         .collect();
     let left = entries
         .iter()
-        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving)?;
+        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving);
+    if let Some(chosen) = timeline.last_chosen()
+        && left.is_none_or(|left| left.order <= chosen.after)
+        && let Some(entry) = entries.iter().find(|entry| entry.id == chosen.id)
+    {
+        // No date is asked: a save made elsewhere has that of another clock.
+        let has_saved = entries.iter().any(|entry| {
+            let is_ours = entry.from.is_none() && entry.cause.made_by() == MadeBy::Game;
+            is_ours && entry.order > chosen.after
+        });
+        let is_there = entry.kind == Kind::Snapshot && !has_saved;
+        return is_there.then(|| entry.id.clone());
+    }
+    let left = left?;
     let save = timeline.current_save().ok()?;
     let save = entries
         .iter()
         .find(|entry| Some(&entry.id) == save.as_ref());
-    let is_newer = save.is_some_and(|save| save.time > left.time + LEAVING);
+    // One that was there before the game was left is not newer, whatever the clock it comes from.
+    let is_newer =
+        save.is_some_and(|save| save.order > left.order && save.time > left.time + LEAVING);
     (!is_newer).then(|| left.id.clone())
 }
 
@@ -595,6 +632,9 @@ fn obey(
             Order::GoBack(to) => {
                 let done = session.go_back(to);
                 if let Some(share) = &opened.share {
+                    if done.is_ok() {
+                        share.played_from(&opened.lent, to);
+                    }
                     share.look_again(&opened.lent);
                 }
                 done

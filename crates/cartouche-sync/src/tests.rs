@@ -237,8 +237,22 @@ impl Source for Way<'_> {
 struct Device(tempfile::TempDir);
 
 impl Device {
+    /// On which the player already said from where the game goes on.
     fn new() -> Self {
+        let device = Device::fresh();
+        device.has_answered();
+        device
+    }
+
+    fn fresh() -> Self {
         Device(tempfile::tempdir().unwrap())
+    }
+
+    fn has_answered(&self) {
+        let folder = self.0.path().join("sync");
+        std::fs::create_dir_all(&folder).unwrap();
+        let answers = br#"{"stayed":[],"first":"Stayed"}"#;
+        std::fs::write(folder.join("answers.json"), answers).unwrap();
     }
 
     fn timeline(&self) -> Timeline {
@@ -295,6 +309,7 @@ impl Device {
 
     fn forgets_what_was_done(&self) {
         std::fs::remove_dir_all(self.0.path().join("sync")).unwrap();
+        self.has_answered();
     }
 }
 
@@ -453,7 +468,7 @@ fn an_import_that_is_cut_goes_on_in_order() {
     }
     server.inner().fails = Some(Box::new(|b| (b[0] == 2).then_some(SourceError::Cut)));
     assert_eq!(device.run(&server), Err(SourceError::Cut.into()));
-    assert_eq!(device.contents(), [1]);
+    assert_eq!(device.contents(), [1, 3], "the newest came first");
     server.inner().fails = None;
     device.shares(&server);
     assert_eq!(device.contents(), [1, 2, 3]);
@@ -867,6 +882,119 @@ fn the_newest_save_of_the_server_is_offered_when_it_is_later() {
     assert_eq!(newer(&device), None);
 }
 
+// The first use.
+
+/// Weeks of play elsewhere, and a game that wrote a save by itself when it was opened here.
+#[test]
+fn the_newest_save_there_is_offered_until_the_first_answer_and_nothing_leaves_before() {
+    let (server, device) = (Server::default(), Device::fresh());
+    device.plays(1000, &save(9));
+    for n in 1..=5 {
+        server.has(&format!("{n}.sav"), u64::from(n), &save(n));
+    }
+    let sync = device.sync();
+    let offers = Mutex::new(Vec::new());
+    let look = || {
+        let newer = sync.newer().unwrap();
+        let mut offers = offers.lock().unwrap();
+        offers.push(newer.map(|newer| (newer.made, newer.entry.is_some())));
+    };
+    sync.run(&server, &game(), &look).unwrap();
+    let offers = offers.into_inner().unwrap();
+    assert_eq!(offers[1..3], [Some((at(5), false)), Some((at(5), true))]);
+    assert_eq!(server.contents(), [1, 2, 3, 4, 5]);
+    assert_eq!(sync.status().waiting, 1);
+    drop(sync);
+    assert_eq!(device.contents(), [9, 1, 2, 3, 4, 5], "by their dates");
+
+    // It saves again, and it is still no answer.
+    device.plays(2000, &save(8));
+    assert_eq!(device.shares(&server).sent, 0);
+    let sync = device.sync();
+    let newer = sync.newer().unwrap().unwrap();
+    assert_eq!((newer.made, newer.is_first), (at(5), true));
+    sync.stay(&newer).unwrap();
+    assert_eq!(sync.newer().unwrap(), None);
+    drop(sync);
+    assert_eq!(device.shares(&server).sent, 2);
+    assert_eq!(server.contents(), [1, 2, 3, 4, 5, 9, 8]);
+}
+
+#[test]
+fn a_fresh_start_the_player_went_away_from_leaves_with_the_next_save() {
+    let (server, device) = (Server::default(), Device::fresh());
+    device.plays(1000, &save(9));
+    server.has("weeks.sav", 5, &save(5));
+    device.shares(&server);
+    let timeline = device.timeline();
+    let sync = Sync::open(&timeline, &device.0.path().join("sync"));
+    let newer = sync.newer().unwrap().unwrap();
+    // What was made here is no answer.
+    sync.played_from(&made_here(&timeline, 9)).unwrap();
+    assert!(!sync.is_answered());
+    sync.played_from(&newer.entry.unwrap()).unwrap();
+    assert!(sync.is_answered());
+    assert_eq!(sync.run(&server, &game(), &|| ()).unwrap().sent, 0);
+    drop((sync, timeline));
+    device.plays(2000, &save(6));
+    assert_eq!(device.shares(&server).sent, 2);
+    assert_eq!(server.contents(), [5, 9, 6]);
+}
+
+fn made_here(timeline: &Timeline, byte: u8) -> EntryId {
+    let mut list = timeline.list().into_iter();
+    let found = list.find_map(|line| match line {
+        Line::Entry(entry) if timeline.export(&entry.id).unwrap()[0] == byte => Some(entry.id),
+        _ => None,
+    });
+    found.unwrap()
+}
+
+#[test]
+fn a_server_without_a_save_that_can_be_read_holds_nothing_back() {
+    let (server, device) = (Server::default(), Device::fresh());
+    device.plays(1000, &save(9));
+    server.has("page.sav", 5, b"<html>");
+    server.has("gone.sav", 6, &save(6));
+    server.inner().fails = Some(Box::new(|b| (b[0] == 6).then_some(SourceError::NotFound)));
+    assert_eq!(device.shares(&server).sent, 1);
+}
+
+#[test]
+fn a_newest_save_that_cannot_be_read_is_said_until_a_newer_one_can() {
+    let (server, device) = (Server::default(), Device::fresh());
+    server.has("1.sav", 10, &save(1));
+    server.has("2.sav", 20, &save(2));
+    server.has("page.sav", 30, b"<html>");
+    device.shares(&server);
+    let sync = device.sync();
+    let newer = sync.newer().unwrap().unwrap();
+    assert_eq!(newer.made, at(20), "the newest that can be read");
+    assert_eq!(newer.unread.unwrap().name, "page.sav");
+    assert_eq!(sync.status().unread.unwrap().made, at(30));
+    drop(sync);
+    server.has("3.sav", 40, &save(3));
+    device.shares(&server);
+    let sync = device.sync();
+    assert_eq!(sync.newer().unwrap().unwrap().unread, None);
+    let status = sync.status();
+    assert_eq!((status.unread, status.passed_over.len()), (None, 1));
+}
+
+#[test]
+fn what_was_made_for_another_player_stays_and_is_counted() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    let theirs = device.entries()[0].order;
+    device.plays(20, &save(2));
+    let sync = device.sync().sending(move |entry| entry.order > theirs);
+    assert_eq!(sync.status().waiting, 1);
+    sync.run(&server, &game(), &|| ()).unwrap();
+    assert_eq!(server.contents(), [2]);
+    let status = sync.status();
+    assert_eq!((status.waiting, status.only_here), (0, 1));
+}
+
 struct Silent;
 
 impl Output for Silent {
@@ -905,7 +1033,7 @@ fn plays_without_saving(device: &Device, snapshots: usize) {
 
 #[test]
 fn the_save_of_the_server_is_offered_where_the_game_was_never_opened() {
-    let (server, device) = (Server::default(), Device::new());
+    let (server, device) = (Server::default(), Device::fresh());
     server.has("weeks.sav", 1000, &save(7));
     device.shares(&server);
     let newer = device.sync().newer().unwrap().unwrap();
@@ -919,7 +1047,7 @@ fn the_save_of_the_server_is_offered_where_the_game_was_never_opened() {
 /// The game was opened here from nothing, and left: the later snapshots hide nothing.
 #[test]
 fn the_save_of_the_server_is_offered_where_there_are_only_snapshots() {
-    let (server, device) = (Server::default(), Device::new());
+    let (server, device) = (Server::default(), Device::fresh());
     plays_without_saving(&device, 5);
     let entries = device.entries();
     assert_eq!(entries.len(), 5);
@@ -1046,8 +1174,8 @@ fn a_newer_save_that_is_not_here_yet_is_said_too() {
     let newer = device.sync().newer().unwrap().unwrap();
     assert_eq!(
         (newer.made, newer.entry),
-        (at(30), None),
-        "not known to be no save yet"
+        (at(20), None),
+        "the newest came first, and was no save"
     );
     server.inner().fails = None;
     device.shares(&server);

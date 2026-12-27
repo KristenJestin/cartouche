@@ -95,13 +95,25 @@ impl State {
     }
 }
 
-/// The saves of the server the player stayed away from, with the time each had then.
-#[derive(Default, Serialize, Deserialize)]
-pub struct Stayed(pub BTreeSet<(SaveKey, u64)>);
+/// What the player answered.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Answers {
+    /// The saves of the server they stayed away from, with the time each had then.
+    pub stayed: BTreeSet<(SaveKey, u64)>,
+    /// `None` until the first answer.
+    pub first: Option<First>,
+}
 
-impl Stayed {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum First {
+    Stayed,
+    /// Played from a save of the server, and the place of the newest entry here then.
+    Took(u64),
+}
+
+impl Answers {
     /// Empty when it cannot be read: a save is then offered once more.
-    pub fn read(file: &Path) -> Stayed {
+    pub fn read(file: &Path) -> Answers {
         let bytes = std::fs::read(file).unwrap_or_default();
         serde_json::from_slice(&bytes).unwrap_or_default()
     }

@@ -11,7 +11,13 @@
 //!   save would pass for the newest on every other device. Once the player goes back to it and the
 //!   game saves, that save leaves;
 //! - snapshots: they load in one version of one emulator only;
-//! - what came from another device: it is there already.
+//! - what came from another device: it is there already;
+//! - what was made for another player or another server ([`Sync::sending`]).
+//!
+//! **Before the first answer** nothing leaves while the server has a save that can be offered: a
+//! game opened here from nothing may have saved by itself, and would pass for the newest on the
+//! other devices. It leaves once the player stays with it; once they went to the save of the server
+//! instead, it leaves with the next save the game makes.
 //!
 //! **What waits** is not a list of its own, which could be lost: it is every such entry of the
 //! timeline that was not sent yet. The file kept beside only remembers what was done. Without it
@@ -20,7 +26,10 @@
 //! **What the server no longer has** is not sent again: the player may have removed it. Except the
 //! save the game starts from, once. [`Status::only_here`] counts all that will not leave.
 //!
-//! **What is offered** ([`Sync::newer`]) starts nothing by itself. Once the player stays with what
+//! **What comes** is the newest first, to be offered at once, then the others from the oldest.
+//!
+//! **What is offered** ([`Sync::newer`]) starts nothing by itself. Until the player answered once,
+//! it is the newest save of the server, whatever was made here. Once the player stays with what
 //! they have ([`Sync::stay`]), that save is not offered again: it is only in the list.
 //!
 //! **The id of an entry** travels with the save when the source keeps it. A save without one, made

@@ -33,3 +33,20 @@ fn the_android_app_follows_the_rotation_without_restarting() {
         assert!(handled.contains(&change), "{change} restarts the app");
     }
 }
+
+#[test]
+fn the_android_app_may_fetch_an_update_and_hand_it_to_the_system() {
+    for permission in ["INTERNET", "REQUEST_INSTALL_PACKAGES"] {
+        let line = format!("<uses-permission android:name=\"android.permission.{permission}\" />");
+        assert!(MANIFEST.contains(&line), "no {permission}");
+    }
+    // Our activity and not Rune's own: it is the one that starts the updates.
+    assert!(MANIFEST.contains("android:name=\".CartoucheActivity\""));
+}
+
+/// What a build that is not published says: the app then looks for no update.
+#[test]
+fn the_committed_manifest_is_a_local_build() {
+    assert_eq!(attribute("android:versionName"), "0.0.0-local");
+    assert_eq!(attribute("android:versionCode"), "1");
+}

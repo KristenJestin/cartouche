@@ -1,5 +1,7 @@
 //! Every text the player reads.
 
+use crate::update::Version;
+
 pub const APP_NAME: &str = "Cartouche";
 
 pub const RESUME: &str = "Resume";
@@ -85,6 +87,23 @@ pub fn milliseconds(ms: f64) -> String {
 
 pub fn percent_of(count: u32, percent: f64) -> String {
     format!("{count} ({percent:.1} %)")
+}
+
+pub const GET_THE_BETAS: &str = "Get the betas";
+pub const UPDATE_INSTALL: &str = "Install";
+pub const UPDATE_RETRY: &str = "Try again";
+pub const UPDATE_FAILED: &str = "The update did not install.";
+
+pub fn update_offered(version: Version) -> String {
+    format!("Cartouche {version} is out.")
+}
+
+pub fn update_downloading(percent: u8) -> String {
+    format!("Downloading the update, {percent}%")
+}
+
+pub fn update_installing(version: Version) -> String {
+    format!("Installing Cartouche {version}…")
 }
 
 #[cfg(test)]

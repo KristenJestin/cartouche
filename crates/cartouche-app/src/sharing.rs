@@ -4,6 +4,7 @@
 //! A game has one run at a time, on a thread that waits for the network in everyone's place. What
 //! is asked meanwhile makes it go round once more. Nothing here keeps anyone from playing.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,6 +15,7 @@ use cartouche_sync::{Doing, Error as SyncError, Newer, Status, Sync};
 use crate::accounts::Accounts;
 use crate::games::{Games, Server, State, lock};
 use crate::play::{Folders, Lent, lend, open_folder};
+use crate::server::Signed;
 
 /// Where the games of the server and their saves are on this device.
 const SHARED: &str = "shared";
@@ -190,13 +192,19 @@ impl Games {
     }
 
     /// Notes whose the saves made here are, before anything is shared with this account.
-    pub(crate) fn turn_to(&self, account: &str) {
+    pub(crate) fn turn_to(&self, signed: &Signed) {
         let Some(folders) = self.state().folders.clone() else {
             return;
         };
-        let file = folders.data.join(SHARED).join(ACCOUNTS);
+        let shared = folders.data.join(SHARED);
+        let file = shared.join(ACCOUNTS);
         let mut accounts = Accounts::read(&file);
-        if accounts.turn_to(account, &folders.saves()) {
+        let other = signed.other_name();
+        let account = signed.account().unwrap_or_else(|| other.clone());
+        // What was noted before the server said who the player is.
+        let has_new_name = accounts.rename(&other, &account);
+        move_folders(&shared.join(&other), &shared.join(&account));
+        if accounts.turn_to(&account, &folders.saves()) || has_new_name {
             // Should the disk refuse it, this is done again at the next launch: what is made until
             // then stays here, and nothing goes to the wrong one.
             let _ = accounts.write(&file);
@@ -412,6 +420,23 @@ impl Games {
     }
 }
 
+/// Moves each folder of `from` that `to` does not have. Done again at each launch, so that one that
+/// was cut short goes on.
+fn move_folders(from: &Path, to: &Path) {
+    let folders = match std::fs::read_dir(from) {
+        Ok(folders) if from != to => folders,
+        _ => return,
+    };
+    // One that stays only makes the server be read again, and the question be asked again.
+    let _ = std::fs::create_dir_all(to);
+    for folder in folders.flatten() {
+        let to = to.join(folder.file_name());
+        if !to.exists() {
+            let _ = std::fs::rename(folder.path(), to);
+        }
+    }
+}
+
 /// What the server calls the game, if it has it.
 fn listed_in(library: &kept::Library, key: &Key) -> Option<Key> {
     let games = library.games();
@@ -426,7 +451,7 @@ fn folder_of(game: &kept::Game, folders: &Folders) -> Option<std::path::PathBuf>
 }
 
 impl State {
-    fn is_from(&self, source: &Arc<dyn Source>) -> bool {
+    pub(crate) fn is_from(&self, source: &Arc<dyn Source>) -> bool {
         let is_it = |now: &Arc<dyn Source>| Arc::ptr_eq(now, source);
         self.source.as_ref().is_some_and(is_it)
     }

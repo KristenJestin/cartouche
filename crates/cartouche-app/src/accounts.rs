@@ -28,7 +28,8 @@ struct Ended {
 }
 
 impl Accounts {
-    /// One that cannot be read says nothing of what was made before: it belongs to nobody.
+    /// One that cannot be read says nothing of what was made before: it belongs to nobody. Nor does
+    /// one that is gone while the folders of the accounts, beside it, are there.
     pub(crate) fn read(file: &Path) -> Accounts {
         let nobody = || Accounts {
             now: Some(String::new()),
@@ -36,7 +37,9 @@ impl Accounts {
         };
         match std::fs::read(file) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| nobody()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Accounts::default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !has_folders(file) => {
+                Accounts::default()
+            }
             Err(_) => nobody(),
         }
     }
@@ -70,6 +73,19 @@ impl Accounts {
         true
     }
 
+    /// The two are the same player: the first name is not used any more. Returns whether anything
+    /// changed.
+    pub(crate) fn rename(&mut self, old: &str, new: &str) -> bool {
+        let names = self.now.iter_mut();
+        let names = names.chain(self.before.iter_mut().map(|ended| &mut ended.account));
+        let mut changes = false;
+        for name in names.filter(|name| *name == old && old != new) {
+            new.clone_into(name);
+            changes = true;
+        }
+        changes
+    }
+
     /// Whether the entry at this place of a game was made for this account.
     pub(crate) fn is_of(&self, account: &str, game: &str, place: u64) -> bool {
         let was_there = |ended: &&Ended| ended.until.get(game).is_some_and(|end| place <= *end);
@@ -77,6 +93,14 @@ impl Accounts {
             Some(ended) => ended.account == account,
             None => self.now.as_deref() == Some(account),
         }
+    }
+}
+
+fn has_folders(file: &Path) -> bool {
+    match file.parent().map(std::fs::read_dir) {
+        Some(Ok(mut beside)) => beside.any(|it| it.is_ok_and(|it| it.path().is_dir())),
+        Some(Err(error)) => error.kind() != io::ErrorKind::NotFound,
+        None => false,
     }
 }
 
@@ -125,6 +149,36 @@ mod tests {
             (whose("new", 1), whose("new", 2)),
             (vec!["second"], vec!["first"])
         );
+    }
+
+    #[test]
+    fn a_player_who_gets_another_name_keeps_all_that_is_theirs() {
+        let folder = tempfile::tempdir().unwrap();
+        let saves = folder.path().join("saves");
+        has_entries(&saves, "game", 1);
+        let mut accounts = Accounts::default();
+        accounts.turn_to("player", &saves);
+        accounts.turn_to("device", &saves);
+        has_entries(&saves, "game", 2);
+        accounts.turn_to("other", &saves);
+        has_entries(&saves, "game", 3);
+        assert!(accounts.rename("device", "player"));
+        assert!(!accounts.rename("device", "player"), "only once");
+        let is_theirs = |place| accounts.is_of("player", "game", place);
+        assert_eq!([1, 2, 3].map(is_theirs), [true, true, false]);
+        assert!(accounts.is_of("other", "game", 3));
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_a_first_use_only_without_any_account_beside_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let shared = folder.path().join("shared");
+        let file = shared.join("accounts.json");
+        assert_eq!(Accounts::read(&file), Accounts::default());
+        std::fs::create_dir(&shared).unwrap();
+        assert_eq!(Accounts::read(&file), Accounts::default());
+        std::fs::create_dir(shared.join("someone")).unwrap();
+        assert_eq!(Accounts::read(&file).now.as_deref(), Some(""));
     }
 
     #[test]

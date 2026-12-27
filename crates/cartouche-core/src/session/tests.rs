@@ -1359,3 +1359,33 @@ fn what_was_chosen_last_is_known_with_all_that_was_there_then() {
     assert_eq!(chosen(&timeline).unwrap().0, brought);
     session.leave().unwrap();
 }
+
+#[test]
+fn what_going_back_puts_aside_is_there_before_the_choice_is_noted() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    // There is always an unfinished save, and the writer is always late.
+    device.game("save=512\nwrite=2-1000000\nscreen=ds");
+    let timeline = device.open();
+    let is_late = |_| std::thread::sleep(Duration::from_millis(300));
+    let output = App(device.seen.clone());
+    let session = Session::start(&timeline, device.place(), None, output, is_late).unwrap();
+    device.play();
+    let moment = session.snapshot().unwrap();
+    device.play();
+    // The writer is still busy with the first when the second comes.
+    session.go_back(&moment).unwrap();
+    device.play();
+    session.go_back(&moment).unwrap();
+    let after = timeline.last_chosen().unwrap().after;
+    session.drain();
+    let list = entries(&timeline);
+    let aside = list.iter().filter(|e| e.cause == Cause::Unfinished);
+    let orders: Vec<u64> = aside.map(|e| e.order).collect();
+    assert_eq!(orders.len(), 2);
+    // One that comes after would be a save the game made since, and a program killed now would
+    // start from it.
+    assert!(orders[0] <= after, "{orders:?} after {after}");
+    session.leave().unwrap();
+}

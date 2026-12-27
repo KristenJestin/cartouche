@@ -15,7 +15,7 @@ use ureq::http::{HeaderValue, Method, StatusCode};
 
 use crate::address::Address;
 use crate::http::{Http, Send, read, read_json, status};
-use crate::kept::Kept;
+use crate::kept::{Kept, Who};
 use crate::{time, wire};
 
 /// How many games are asked for at once: RomM gives a thousand at most.
@@ -34,6 +34,7 @@ const LONGEST_STEM: usize = 36;
 pub struct Romm {
     http: Http,
     device: String,
+    who: Mutex<Who>,
     /// What the keys given outside stand for. A key that is not there makes the server be asked
     /// again: after a launch, or once its ids changed.
     games: Mutex<HashMap<Key, Vec<Place>>>,
@@ -78,10 +79,52 @@ impl Romm {
         self.http.address().as_text()
     }
 
-    /// Names this server and the player signed in to it, the same at each sign-in, and tells nothing
-    /// of either: what was shared with one of them is kept apart from what was with another.
-    pub fn account(&self) -> String {
-        Key::of_place(&["account", &self.address(), &self.device]).to_string()
+    /// Names the player on their server, the same by any address and from any install, and tells
+    /// nothing of either: what was shared with one of them is kept apart from what was with another.
+    /// `None` while the server did not say who they are: see [`Romm::ask_account`].
+    ///
+    /// A sign-in that may not ask is named after its device: it never passes for another player, but
+    /// is only known again by the same device.
+    pub fn account(&self) -> Option<String> {
+        match &*lock(&self.who) {
+            Who::Untold => Some(self.device_account()),
+            Who::ToAsk => None,
+            Who::Told(account) => Some(account.clone()),
+        }
+    }
+
+    /// Another name of the same player, there before [`Romm::account`] is known: what goes by it is
+    /// theirs too.
+    pub fn device_account(&self) -> String {
+        // The server draws the id of a device at random, for one player.
+        Key::of_place(&["device", &self.device]).to_string()
+    }
+
+    /// Asks the server who the player is, if that is not known yet.
+    pub fn ask_account(&self) -> Result<(), Error> {
+        if *lock(&self.who) != Who::ToAsk {
+            return Ok(());
+        }
+        let user: wire::User = self.http.json("/api/users/me")?;
+        let since = time::parse(&user.created_at);
+        let since = since.ok_or(Error::Nonsense("a player without a date"))?;
+        // Every server has a player 1: the date is what tells them apart.
+        let since = seconds(since).to_string();
+        let account = Key::of_place(&["player", &user.id.to_string(), &since]);
+        *lock(&self.who) = Who::Told(account.to_string());
+        Ok(())
+    }
+
+    /// Keeps what [`Romm::ask_account`] learned for the next launches, unless another sign-in took
+    /// the place of this one. Nobody else writes in the vault meanwhile.
+    pub fn keep_account(&self, vault: &Arc<dyn Vault>) -> Result<(), Error> {
+        match Kept::read(vault)? {
+            Some(mut kept) if kept.device == self.device => {
+                kept.who = lock(&self.who).clone();
+                kept.write(vault)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Whether the connection is encrypted.
@@ -94,6 +137,7 @@ impl Romm {
         Ok(Romm {
             http: Http::new(address, Some(Secret::new(kept.token))),
             device: kept.device,
+            who: Mutex::new(kept.who),
             games: Mutex::default(),
             saves: Mutex::default(),
         })

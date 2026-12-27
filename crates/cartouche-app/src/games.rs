@@ -72,8 +72,10 @@ pub(crate) struct Look {
 pub(crate) struct State {
     pub library: Option<kept::Library>,
     pub source: Option<Arc<dyn Source>>,
-    /// Of `source`.
+    /// Of `source`. `None` until it is known: nothing is shared before.
     pub account: Option<String>,
+    /// The sign-in to `source`, while its account is not known.
+    unnamed: Option<Signed>,
     pub accounts: Accounts,
     pub look: Look,
     /// `None`: this app cannot play.
@@ -99,6 +101,8 @@ struct Shared {
     /// Where a file that has no path is copied before the library takes it.
     scratch: PathBuf,
     vault: Arc<dyn Vault>,
+    /// Held to change who is signed in, or what the vault holds of it.
+    signing: Mutex<()>,
     state: Mutex<State>,
     pages: Arc<Pages>,
 }
@@ -208,6 +212,7 @@ impl Games {
             folder,
             scratch: scratch.join("adding"),
             vault,
+            signing: Mutex::default(),
             state: Mutex::default(),
             pages: Arc::default(),
         }))
@@ -323,7 +328,10 @@ impl Games {
         let games = self.clone();
         self.change(|state| state.look.server = Server::Silent);
         thread::spawn(move || {
-            let not_kept = games.0.vault.write(&accepted.secret).is_err();
+            let not_kept = {
+                let _signing = lock(&games.0.signing);
+                games.0.vault.write(&accepted.secret).is_err()
+            };
             games.change(|state| state.look.not_kept = not_kept);
             games.has(accepted.signed);
         });
@@ -335,17 +343,44 @@ impl Games {
     }
 
     pub(crate) fn has(&self, signed: Signed) {
-        self.turn_to(&signed.account);
+        {
+            let _signing = lock(&self.0.signing);
+            self.takes(signed);
+        }
+        self.refresh();
+    }
+
+    fn takes(&self, signed: Signed) {
+        self.turn_to(&signed);
         self.change(|state| {
-            let is_another = state.account.as_ref() != Some(&signed.account);
+            let account = signed.account();
+            let is_another = state.account != account;
             for one in state.shared.values_mut() {
                 one.has_new_source(is_another);
             }
-            state.account = Some(signed.account);
-            state.source = Some(signed.source);
-            state.look.address = Some(signed.address);
+            state.source = Some(signed.source.clone());
+            state.look.address = Some(signed.address.clone());
+            state.unnamed = account.is_none().then_some(signed);
+            state.account = account;
         });
-        self.refresh();
+    }
+
+    /// Asks the server whose the account is, when that is not known yet. Without an answer it is
+    /// asked again at the next refresh.
+    fn ask_account(&self) {
+        let Some(signed) = self.state().unnamed.clone() else {
+            return;
+        };
+        if signed.ask_account().is_err() {
+            return;
+        }
+        let _signing = lock(&self.0.signing);
+        // The player may have signed in elsewhere meanwhile.
+        if self.state().is_from(&signed.source) {
+            // Should the vault refuse it, it is asked again at the next launch.
+            let _ = signed.keep_account(&self.0.vault);
+            self.takes(signed);
+        }
     }
 
     /// Asks the server for its games. What it says is only for the home: without an answer
@@ -378,6 +413,7 @@ impl Games {
             };
             (library.clone(), source.clone())
         };
+        self.ask_account();
         let refreshed = library.refresh(&*source);
         let again = self.change(|state| {
             let is_current = |now: &Arc<dyn Source>| Arc::ptr_eq(now, &source);
@@ -409,7 +445,7 @@ impl Games {
                 Server::Unreachable => true,
                 // Asking again would only say it again.
                 Server::SignedOut => return,
-                _ => state.asked.is_none_or(long_ago),
+                _ => state.unnamed.is_some() || state.asked.is_none_or(long_ago),
             }
         };
         if is_due {

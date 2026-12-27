@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -80,6 +81,12 @@ type Instead = Box<dyn Fn(&Request) -> Option<Answer> + Send>;
 pub struct State {
     pub player: Player,
     pub token_is_good: bool,
+    /// The player who is signed in: of the first of this server, unless a test says another.
+    pub user: Value,
+    /// What the server calls the device that signs in.
+    pub device: String,
+    /// Whether the token may ask who the player is.
+    pub may_ask_who: bool,
     pub roms: Vec<Value>,
     pub files: HashMap<u64, Vec<u8>>,
     pub saves: Vec<(Value, Vec<u8>)>,
@@ -105,6 +112,9 @@ impl FakeRomm {
         let state = Arc::new(Mutex::new(State {
             player: Player::Thinks,
             token_is_good: true,
+            user: user(1, SERVERS.fetch_add(1, Ordering::Relaxed)),
+            device: DEVICE.to_owned(),
+            may_ask_who: true,
             roms: Vec::new(),
             files: HashMap::new(),
             saves: Vec::new(),
@@ -132,7 +142,8 @@ impl FakeRomm {
         self.state().instead = Some(Box::new(answer));
     }
 
-    /// A vault that already holds a sign-in to this server.
+    /// A vault that already holds a sign-in to this server, from before the app asked who the
+    /// player is.
     pub fn signed_in(&self) -> Arc<dyn Vault> {
         let kept = json!({
             "address": self.address, "token": TOKEN, "device": DEVICE, "install": "made-up",
@@ -176,6 +187,19 @@ impl FakeRomm {
         let save = save(id, rom, name, bytes, Some("other-device"));
         self.state().saves.push((save, bytes.to_vec()));
     }
+}
+
+/// How many servers there were: no two were set up at the same time.
+static SERVERS: AtomicU64 = AtomicU64::new(0);
+
+/// A player who came to the server this many seconds after a day long ago. They all have the same
+/// name.
+pub fn user(id: u64, after: u64) -> Value {
+    let (minutes, seconds) = (after / 60, after % 60);
+    json!({
+        "id": id, "username": "player", "role": "viewer", "last_active": null,
+        "created_at": format!("2025-01-02T03:{minutes:02}:{seconds:02}.123456+00:00"),
+    })
 }
 
 pub fn rom(id: u64, platform: u64, name: &str, size: usize) -> Value {
@@ -280,7 +304,7 @@ fn answer(request: &Request, state: &mut State) -> Answer {
             });
             return Answer::json(201, &started);
         }
-        "/api/auth/device/token" => return token(request, state.player),
+        "/api/auth/device/token" => return token(request, state),
         path if path.starts_with("/assets/romm/resources/") => return Answer::new(200, COVER),
         _ => {}
     }
@@ -294,6 +318,8 @@ fn answer(request: &Request, state: &mut State) -> Answer {
             200,
             &json!([{ "id": 1, "slug": "gba" }, { "id": 2, "slug": "nds" }, { "id": 3, "slug": "snes" }]),
         ),
+        ("GET", ["users", "me"]) if state.may_ask_who => Answer::json(200, &state.user),
+        ("GET", ["users", "me"]) => Answer::detail(403, "Forbidden"),
         ("GET", ["roms"]) => {
             let number = |name| request.query(name).unwrap().parse::<usize>().unwrap();
             let platform = number("platform_ids");
@@ -334,16 +360,21 @@ fn answer(request: &Request, state: &mut State) -> Answer {
     }
 }
 
-fn token(request: &Request, player: Player) -> Answer {
+fn token(request: &Request, state: &State) -> Answer {
     let sent: Value = serde_json::from_slice(&request.body).unwrap();
     assert_eq!(sent["device_code"], DEVICE_CODE);
-    match player {
+    let who = if state.may_ask_who {
+        "me.read"
+    } else {
+        "roms.read"
+    };
+    match state.player {
         Player::Thinks => Answer::detail(400, "authorization_pending"),
         Player::Denies => Answer::detail(400, "access_denied"),
         Player::Forgets => Answer::detail(400, "expired_token"),
         Player::Accepts => Answer::json(
             200,
-            &json!({ "id": 9, "access_token": TOKEN, "device_id": DEVICE, "scopes": [], "expires_at": null }),
+            &json!({ "id": 9, "access_token": TOKEN, "device_id": state.device, "scopes": ["assets.read", who], "expires_at": null }),
         ),
     }
 }

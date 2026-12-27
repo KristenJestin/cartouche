@@ -453,6 +453,9 @@ impl Session {
                 }
                 *lock(&self.live.screens) = pictures_of(&self.timeline, id);
                 self.timeline.loaded(id);
+                // What was put aside is of before the choice: an entry after it would be a save the
+                // game made since.
+                self.drain();
                 self.timeline.chose(id);
             }
         }

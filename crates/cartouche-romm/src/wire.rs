@@ -33,6 +33,16 @@ pub struct Started {
 pub struct Token {
     pub access_token: String,
     pub device_id: String,
+    /// The player may have taken some out.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// `GET /api/users/me`. Only what never changes: a player may take another name.
+#[derive(Deserialize)]
+pub struct User {
+    pub id: u64,
+    pub created_at: String,
 }
 
 /// Every refusal.

@@ -13,6 +13,20 @@ pub struct Kept {
     pub device: String,
     /// Our name for it, so that signing in again is not one more device on the server.
     pub install: String,
+    #[serde(default)]
+    pub who: Who,
+}
+
+/// Who the player is on the server, as far as is known.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Who {
+    /// The token may not ask: it is from before the app did, or the player took that out.
+    #[default]
+    Untold,
+    /// The server could not be asked yet.
+    ToAsk,
+    /// The digest of what the server said.
+    Told(String),
 }
 
 impl Kept {

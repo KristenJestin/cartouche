@@ -59,8 +59,12 @@ fn has_made_at(server: &FakeRomm, id: u64, seconds: u64, bytes: &[u8]) {
 
 /// The sign-in of a device the server calls so.
 fn signed_in(server: &FakeRomm, device: &str) -> Arc<dyn Vault> {
+    signed_in_at(&server.address, device)
+}
+
+fn signed_in_at(address: &str, device: &str) -> Arc<dyn Vault> {
     let kept = json!({
-        "address": server.address, "token": TOKEN, "device": device, "install": device,
+        "address": address, "token": TOKEN, "device": device, "install": device, "who": "ToAsk",
     });
     Arc::new(Memory(Mutex::new(Some(Secret::new(kept.to_string())))))
 }
@@ -808,6 +812,201 @@ fn what_was_made_for_an_account_is_not_sent_to_another() {
     assert_eq!(phone.line(), "1 save kept only here");
 }
 
+/// The same server under the other name of this machine.
+fn elsewhere(server: &FakeRomm) -> String {
+    server.address.replace("127.0.0.1", "localhost")
+}
+
+/// Everything works but saying who the player is.
+fn says_not_who(server: &FakeRomm) {
+    server.instead(|request| {
+        let is_it = request.path == "/api/users/me";
+        is_it.then(|| Answer::detail(503, "Busy"))
+    });
+}
+
+/// Without the server, the game saves once.
+fn has_one_waiting(server: &FakeRomm) -> Device {
+    let device = Device::of(server, "phone");
+    drop(device.opens(SAVES_SOON));
+    is_down(server);
+    plays_until_saved(&device);
+    is_back(server);
+    device
+}
+
+fn plays_until_saved(device: &Device) {
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+}
+
+#[test]
+fn the_same_player_signing_in_again_finds_what_waited_and_what_they_answered() {
+    for by_address in [true, false] {
+        let server = server_with(SAVES_SOON);
+        let again = || match by_address {
+            true => signed_in_at(&elsewhere(&server), "phone"),
+            false => signed_in(&server, "phone-again"),
+        };
+        let mut device = has_one_waiting(&server);
+        device.vault = again();
+        let phone = device.opens(SAVES_SOON);
+        assert_eq!(kept(&server), [0x5a], "by address: {by_address}");
+        assert_eq!(phone.line(), "");
+        drop(phone);
+
+        let server = server_with(QUIET);
+        server.has_save(3, 7, "Comet Drift.srm", &there(1));
+        let mut device = Device::of(&server, "phone");
+        let mut phone = device.opens(QUIET);
+        phone.opens_the_game();
+        phone.is_offered();
+        phone.answers(STAY);
+        phone.until_it_plays();
+        phone.leaves();
+        drop(phone);
+        device.vault = match by_address {
+            true => signed_in_at(&elsewhere(&server), "phone"),
+            false => signed_in(&server, "phone-again"),
+        };
+        let mut phone = device.opens(QUIET);
+        phone.screen.click("resume");
+        phone.until_it_plays();
+        phone.rests();
+        assert!(!phone.shows(TAKE), "by address: {by_address}");
+    }
+}
+
+#[test]
+fn two_players_of_one_server_are_two_accounts() {
+    let server = server_with(SAVES_SOON);
+    let mut device = has_one_waiting(&server);
+    let first = std::mem::replace(&mut server.state().user, fake::user(2, 3000));
+    device.vault = signed_in(&server, "phone-of-two");
+    let phone = device.opens(SAVES_SOON);
+    assert!(kept(&server).is_empty());
+    assert_eq!(phone.line(), "1 save kept only here");
+    drop(phone);
+    server.state().user = first;
+    device.vault = signed_in(&server, "phone");
+    drop(device.opens(SAVES_SOON));
+    assert_eq!(kept(&server), [0x5a]);
+}
+
+#[test]
+fn nothing_leaves_and_nothing_is_lost_until_the_server_says_who_the_player_is() {
+    let server = server_with(SAVES_SOON);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let mut device = Device::of(&server, "phone");
+    says_not_who(&server);
+    plays_until_saved(&device);
+    assert_eq!(kept(&server), [1]);
+    // Known during a session: the first question is asked, and then only it all leaves.
+    let mut phone = device.opens(SAVES_SOON);
+    assert_eq!(phone.server(), crate::games::Server::Reached);
+    is_back(&server);
+    phone.has_network(false);
+    phone.has_network(true);
+    phone.rests();
+    phone.screen.click("resume");
+    phone.is_offered();
+    assert_eq!(kept(&server), [1]);
+    phone.answers(STAY);
+    phone.until_it_plays();
+    phone.rests();
+    assert_eq!(kept(&server), [1, 0x5a]);
+    phone.leaves();
+    drop(phone);
+
+    // Another install, whose player is not known at once: they are the same in the end.
+    says_not_who(&server);
+    device.vault = signed_in(&server, "phone-again");
+    let phone = device.opens(SAVES_SOON);
+    phone.leaves_another_save(0x66);
+    drop(phone);
+    drop(device.opens(SAVES_SOON));
+    assert_eq!(kept(&server), [1, 0x5a]);
+    is_back(&server);
+    let phone = device.opens(SAVES_SOON);
+    assert_eq!(kept(&server), [1, 0x5a, 0x66]);
+    assert_eq!(phone.line(), "");
+    drop(phone);
+
+    // Once known, it is known without the server.
+    is_down(&server);
+    let phone = device.opens(SAVES_SOON);
+    assert!(phone.games().state().account.is_some());
+}
+
+#[test]
+fn what_was_made_before_a_player_is_known_is_theirs_alone() {
+    let (first, second) = (server_with(SAVES_SOON), server_with(SAVES_SOON));
+    let mut device = has_one_waiting(&first);
+    says_not_who(&second);
+    device.vault = signed_in(&second, "someone-else");
+    let phone = device.opens(SAVES_SOON);
+    phone.leaves_another_save(0x66);
+    drop(phone);
+    drop(device.opens(SAVES_SOON));
+    assert!(kept(&second).is_empty());
+    is_back(&second);
+    drop(device.opens(SAVES_SOON));
+    assert_eq!(kept(&second), [0x66]);
+    device.vault = signed_in(&first, "phone");
+    drop(device.opens(SAVES_SOON));
+    assert_eq!(kept(&first), [0x5a]);
+}
+
+#[test]
+fn a_sign_in_of_a_beta_shares_at_once_and_stays_the_same_player_at_the_next() {
+    let server = server_with(SAVES_SOON);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    server.state().may_ask_who = false;
+    let mut device = Device::of(&server, "phone");
+    // The device is the one the next sign-in finds again.
+    device.vault = server.signed_in();
+    let mut phone = device.opens(SAVES_SOON);
+    phone.opens_the_game();
+    phone.is_offered();
+    phone.answers(STAY);
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.leaves();
+    assert_eq!(kept(&server), [1, 0x5a]);
+    is_down(&server);
+    phone.leaves_another_save(0x66);
+    drop(phone);
+    drop(device.opens(SAVES_SOON));
+    is_back(&server);
+
+    server.state().may_ask_who = true;
+    device.vault = signed_in_at(&elsewhere(&server), fake::DEVICE);
+    let mut phone = device.opens(SAVES_SOON);
+    assert_eq!(kept(&server), [1, 0x5a, 0x66]);
+    assert_eq!(phone.line(), "");
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "answered already");
+}
+
+#[test]
+fn a_lost_list_of_accounts_gives_nothing_away() {
+    let (first, second) = (server_with(SAVES_SOON), server_with(SAVES_SOON));
+    let mut device = Device::of(&first, "phone");
+    plays_until_saved(&device);
+    assert_eq!(kept(&first), [0x5a]);
+    let file = device.folder.path().join("data/shared/accounts.json");
+    std::fs::remove_file(file).unwrap();
+    device.vault = signed_in(&second, "someone-else");
+    let phone = device.opens(SAVES_SOON);
+    assert!(kept(&second).is_empty());
+    assert_eq!(phone.line(), "1 save kept only here");
+}
+
 #[test]
 fn a_run_for_the_account_before_says_and_sends_nothing_to_the_next() {
     let (first, second) = (server_with(QUIET), server_with(QUIET));
@@ -846,6 +1045,29 @@ fn a_run_for_the_account_before_says_and_sends_nothing_to_the_next() {
         state.requests.iter().any(|r| r.path.contains("/saves"))
     };
     assert!(asked(&second), "then one for the next");
+}
+
+// Where the game goes on.
+
+#[test]
+fn the_same_save_come_again_later_does_not_skip_where_the_player_left() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.leaves();
+    drop(phone);
+    has_made_at(&server, 9, now() + 60, &there(1));
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "it is the save of the game already");
+    assert!(phone.last_start().is_some(), "where they left");
 }
 
 // The answer.
@@ -1249,6 +1471,7 @@ fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
         "GET /api/roms",
         "GET /api/saves",
         "GET /api/saves/N/content",
+        "GET /api/users/me",
         "GET /assets/romm/resources/roms/N/N/cover/big.png",
         "POST /api/saves",
     ];

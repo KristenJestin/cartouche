@@ -84,7 +84,7 @@ impl Controls {
                 Some(printed) => printed.clone(),
                 None => strings::keyboard_key(key),
             },
-            Of::Pad(_) => strings::control(Control::from_name(key)),
+            Of::Pad(_, letters) => strings::control(Control::from_name(key), *letters),
         }
     }
 
@@ -93,7 +93,7 @@ impl Controls {
     pub(crate) fn devices(&self) -> Vec<(Of, String)> {
         let mut all: Vec<(Of, String)> = Vec::new();
         for device in self.pads.devices() {
-            let of = Of::Pad(device.model());
+            let of = Of::pad(device);
             if all.iter().all(|(each, _)| *each != of) {
                 all.push((of, device.name.clone()));
             }
@@ -135,7 +135,7 @@ impl State {
             Change::Pressed(pad, control) => {
                 self.controls.by_pad = true;
                 let device = self.controls.pads.device(pad);
-                let of = Of::Pad(device.map(|device| device.model()).unwrap_or_default());
+                let of = Of::pad(device.unwrap_or(&Default::default()));
                 if self.is_awaiting_key() {
                     return self.give_key(&of, &control.name(), tx);
                 }
@@ -245,7 +245,7 @@ impl State {
 
     pub(crate) fn open_keys(&mut self, tx: &mut Tx) {
         let used = self.controls.pads.in_hands();
-        let of = used.map_or(Of::Keyboard, |device| Of::Pad(device.model()));
+        let of = used.map_or(Of::Keyboard, Of::pad);
         self.notice = None;
         self.controls.screen = Some(KeysScreen { of, awaited: None });
         tx.focus_when_shown(FIRST_KEY, self.controls.by_pad);

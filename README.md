@@ -39,8 +39,9 @@ x86_64 too for emulators; it says what it needs. `tools/fetch-cores.sh` fetches 
 `cargo run -- path/to/a-game.nds` plays a game at once, with the mouse as the stylus and these keys, by
 their place on a QWERTY keyboard: the arrows, X and Z for A and B, S and A for X and Y, Q and W for L
 and R, Enter for Start, Backspace or the right Shift for Select, Escape to pause. A gamepad plays too,
-with A on the right as on the console: its middle button, or Select and Start together, pauses, and on
-the DS its right stick moves the stylus, which touches while the stick is pressed. "Change the keys"
+each button doing what is written on it (without letters, what the console's button at the same place
+does): its middle button, or Select and Start together, pauses, and on the DS its right stick moves the
+stylus, which touches while the stick is pressed. "Change the keys"
 changes all of them.
 
 ## Licence

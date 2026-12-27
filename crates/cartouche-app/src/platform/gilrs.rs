@@ -1,7 +1,7 @@
 //! The gamepads of a computer.
 
-use cartouche_input::{Axis, Control, Device, Event, PadId, Way};
-use gilrs::{EventType, Gamepad, Gilrs, GilrsBuilder, MappingSource};
+use cartouche_input::{Axis, Control, Device, Event, Letters, PadId, Way};
+use gilrs::{Button, EventType, Gamepad, Gilrs, GilrsBuilder, MappingSource};
 
 /// Reads them on a thread of its own, which sleeps until one says something. `tell` is called at
 /// each event, in order.
@@ -41,9 +41,11 @@ fn read(mut reader: Gilrs, tell: impl Fn(Event)) {
             }
             EventType::Disconnected => Some(Event::Left(id)),
             EventType::ButtonPressed(button, code) => {
+                let button = placed_on(reader.gamepad(event.id), button);
                 Some(Event::Button(id, control(button, code), true))
             }
             EventType::ButtonReleased(button, code) => {
+                let button = placed_on(reader.gamepad(event.id), button);
                 Some(Event::Button(id, control(button, code), false))
             }
             EventType::AxisChanged(axis, value, _) => {
@@ -91,7 +93,26 @@ fn device(gamepad: &Gamepad<'_>) -> Device {
     }
 }
 
-fn control(button: gilrs::Button, code: gilrs::ev::Code) -> Control {
+fn placed_on(gamepad: Gamepad<'_>, button: Button) -> Button {
+    let source = gamepad.mapping_source();
+    placed(button, source, &device(&gamepad))
+}
+
+/// gilrs's "West" and "North" are places when SDL's list knows the model. Without it, they are
+/// Linux's `BTN_Y` and `BTN_X` under other names, which most drivers give by the letter: X, on
+/// the left, comes as "North". Sony's and Nintendo's drivers give them by place.
+fn placed(button: Button, source: MappingSource, device: &Device) -> Button {
+    let by_letter = cfg!(target_os = "linux")
+        && source == MappingSource::Driver
+        && device.letters() == Letters::Xbox;
+    match button {
+        Button::West if by_letter => Button::North,
+        Button::North if by_letter => Button::West,
+        other => other,
+    }
+}
+
+fn control(button: Button, code: gilrs::ev::Code) -> Control {
     use gilrs::Button::*;
     match button {
         South => Control::South,
@@ -113,5 +134,34 @@ fn control(button: gilrs::Button, code: gilrs::ev::Code) -> Control {
         DPadRight => Control::Dpad(Way::Right),
         // The system's kind of event comes first in the number, and says nothing here.
         C | Z | Unknown => Control::Other(code.into_u32() as u16),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn x_and_y_are_read_by_their_place_with_or_without_sdl_s_list() {
+        use Button::{North, South, West};
+        let of = |vendor| Device {
+            vendor,
+            ..Device::default()
+        };
+        let driver = MappingSource::Driver;
+        // An Xbox gamepad whose identity was lost: its X, on the left, comes as "North".
+        for vendor in [0, 0x045e, 0x1234] {
+            assert_eq!(placed(North, driver, &of(vendor)), West);
+            assert_eq!(placed(West, driver, &of(vendor)), North);
+            assert_eq!(placed(South, driver, &of(vendor)), South);
+            let listed = MappingSource::SdlMappings;
+            assert_eq!(placed(North, listed, &of(vendor)), North);
+            assert_eq!(placed(West, listed, &of(vendor)), West);
+        }
+        for vendor in [0x054c, 0x057e] {
+            assert_eq!(placed(North, driver, &of(vendor)), North);
+            assert_eq!(placed(West, driver, &of(vendor)), West);
+        }
     }
 }

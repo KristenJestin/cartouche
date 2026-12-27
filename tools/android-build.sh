@@ -24,7 +24,7 @@ fi
 
 out=target/apk
 rm -rf "$out"
-# --strip symbols: the symbols stay in target/, and are half of the APK.
+# --strip symbols: the packaged libraries lose their symbols, the ones in target/ keep them.
 "$cli/bin/rune" android build --release -p cartouche-app --abi arm64-v8a,x86_64 --strip symbols \
   --ndk "$ANDROID_HOME/ndk/$NDK" --compile-sdk "$PLATFORM" --out-dir "$out"
 apk=$(ls "$out"/*.apk)

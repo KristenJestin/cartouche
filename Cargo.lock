@@ -98,7 +98,10 @@ dependencies = [
 name = "cartouche-romm"
 version = "0.1.0"
 dependencies = [
+ "cartouche-core",
+ "cartouche-emu",
  "cartouche-library",
+ "cartouche-sync",
  "log",
  "md-5",
  "rustls",
@@ -107,6 +110,20 @@ dependencies = [
  "sha1",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "cartouche-sync"
+version = "0.1.0"
+dependencies = [
+ "cartouche-core",
+ "cartouche-emu",
+ "cartouche-library",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

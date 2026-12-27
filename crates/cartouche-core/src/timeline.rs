@@ -301,7 +301,8 @@ impl Timeline {
         Timeline::open_on(folder, system, Box::new(RealDisk))
     }
 
-    pub(crate) fn open_on(
+    /// [`Timeline::open`] with another way to write files: a test stops it at any step.
+    pub fn open_on(
         folder: &Path,
         system: System,
         mut disk: Box<dyn Disk>,

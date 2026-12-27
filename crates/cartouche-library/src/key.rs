@@ -74,6 +74,10 @@ digest!(
     /// What a source calls a save. Other bytes make another key, even in the same place.
     SaveKey, 32
 );
+digest!(
+    /// Our own id of a save, the same on every device: the one its entry has where it was made.
+    SaveId, 16
+);
 
 impl GameId {
     pub(crate) fn new(hash: Sha256) -> Self {

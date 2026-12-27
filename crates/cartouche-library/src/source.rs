@@ -4,7 +4,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Console, Error, Format, Key, SaveKey, Sha1};
+use crate::{Console, Error, Format, Key, SaveId, SaveKey, Sha1};
 
 /// Whatever brings games: what the app needs of it, and no more. Every call may wait for a network:
 /// none is made from the thread of the interface.
@@ -80,6 +80,9 @@ impl fmt::Debug for Body {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Save {
     pub key: SaveKey,
+    /// The one it was sent with. `None` when another app made it, when the source does not keep
+    /// ids, or when its bytes may no longer be the ones that were sent.
+    pub id: Option<SaveId>,
     pub made: SystemTime,
     pub size: u64,
     /// The device it comes from, by the name its player gave it.
@@ -93,6 +96,7 @@ pub struct Save {
 /// A save to add to a source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewSave<'a> {
+    pub id: SaveId,
     pub bytes: &'a [u8],
     pub made: SystemTime,
 }

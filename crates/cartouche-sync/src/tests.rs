@@ -1,0 +1,912 @@
+//! Made-up saves, a made-up server, temporary folders. Every step of a test closes the app and opens
+//! it again, unless it says otherwise.
+
+use std::fs::File;
+use std::io::{self, Cursor, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cartouche_core::{Entry, EntryId, Kind, Listed as Line, Timeline};
+use cartouche_emu::{Disk, RealDisk, System};
+use cartouche_library::{
+    Body, Error as SourceError, Key, Listing, NewSave, Save, SaveId, SaveKey, Source,
+};
+
+use super::*;
+
+/// How many steps the app lives: from the last one on, nothing works.
+struct Life {
+    left: usize,
+    dead: bool,
+}
+
+#[derive(Clone)]
+struct Mortal(Arc<Mutex<Life>>);
+
+impl Mortal {
+    fn new(left: usize) -> Self {
+        Mortal(Arc::new(Mutex::new(Life { left, dead: false })))
+    }
+
+    fn step(&self) -> io::Result<()> {
+        let mut life = self.0.lock().unwrap();
+        life.dead |= life.left == 0;
+        if life.dead {
+            return Err(io::Error::other("stopped here"));
+        }
+        life.left -= 1;
+        Ok(())
+    }
+
+    fn is_dead(&self) -> bool {
+        self.0.lock().unwrap().dead
+    }
+}
+
+/// A write that is stopped has written half.
+impl Disk for Mortal {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let was_dead = self.is_dead();
+        if let Err(stopped) = self.step() {
+            if !was_dead {
+                std::fs::write(path, &bytes[..bytes.len() / 2])?;
+            }
+            return Err(stopped);
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.step()?;
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        self.step()?;
+        RealDisk.remove(path)
+    }
+}
+
+/// A disk with no space left.
+struct Full;
+
+impl Disk for Full {
+    fn write(&mut self, _: &Path, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+type Fails = Box<dyn Fn(&[u8]) -> Option<SourceError> + Send>;
+
+struct There {
+    save: Save,
+    bytes: Vec<u8>,
+}
+
+/// A server as the trait describes it.
+#[derive(Default)]
+struct Inner {
+    saves: Vec<There>,
+    forgets_ids: bool,
+    /// The whole server.
+    down: Option<SourceError>,
+    /// For the bytes sent, or fetched.
+    refuses: Option<Fails>,
+    fails: Option<Fails>,
+    /// Every upload that was tried, by its first byte.
+    uploads: Vec<u8>,
+    downloads: usize,
+}
+
+#[derive(Default)]
+struct Server(Mutex<Inner>);
+
+impl Server {
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.0.lock().unwrap()
+    }
+
+    /// A save another app put there.
+    fn has(&self, name: &str, seconds: u64, bytes: &[u8]) {
+        let mut inner = self.inner();
+        let key = SaveKey::of(&[&inner.saves.len().to_string(), name]);
+        inner.saves.push(There {
+            save: Save {
+                key,
+                id: None,
+                made: at(seconds),
+                size: bytes.len() as u64,
+                origin: Some("A handheld".into()),
+                emulator: Some("melonDS".into()),
+                file_name: name.into(),
+            },
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    /// The first byte of each save, in the order of arrival.
+    fn contents(&self) -> Vec<u8> {
+        self.inner()
+            .saves
+            .iter()
+            .map(|there| there.bytes[0])
+            .collect()
+    }
+}
+
+impl Source for Server {
+    fn list(&self) -> Result<Listing, SourceError> {
+        unreachable!("the saves of one game need no list of games")
+    }
+    fn game(&self, _: &Key, _: u64) -> Result<Body, SourceError> {
+        unreachable!()
+    }
+    fn cover(&self, _: &Key) -> Result<Vec<u8>, SourceError> {
+        unreachable!()
+    }
+
+    fn saves(&self, _: &Key) -> Result<Vec<Save>, SourceError> {
+        let inner = self.inner();
+        match &inner.down {
+            Some(error) => Err(error.clone()),
+            // In any order.
+            None => Ok(inner.saves.iter().rev().map(|t| t.save.clone()).collect()),
+        }
+    }
+
+    fn save(&self, _: &Key, key: &SaveKey) -> Result<Vec<u8>, SourceError> {
+        let mut inner = self.inner();
+        inner.downloads += 1;
+        let there = inner.saves.iter().find(|there| there.save.key == *key);
+        let bytes = there.ok_or(SourceError::NotFound)?.bytes.clone();
+        match inner.fails.as_ref().and_then(|fails| fails(&bytes)) {
+            Some(error) => Err(error),
+            None => Ok(bytes),
+        }
+    }
+
+    fn send_save(&self, _: &Key, new: &NewSave) -> Result<Save, SourceError> {
+        let mut inner = self.inner();
+        inner.uploads.push(new.bytes[0]);
+        if let Some(error) = inner.refuses.as_ref().and_then(|fails| fails(new.bytes)) {
+            return Err(error);
+        }
+        let made = at(new.made.duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let newest = inner.saves.iter().map(|there| there.save.made).max();
+        let same = inner.saves.iter().find(|there| {
+            there.bytes == new.bytes && (there.save.made == made || Some(there.save.made) == newest)
+        });
+        if let Some(there) = same {
+            return Ok(there.save.clone());
+        }
+        let save = Save {
+            key: SaveKey::of(&["sent", &new.id.to_string()]),
+            id: (!inner.forgets_ids).then_some(new.id),
+            made,
+            size: new.bytes.len() as u64,
+            origin: Some("Another Cartouche".into()),
+            emulator: None,
+            file_name: "sent.sav".into(),
+        };
+        inner.saves.push(There {
+            save: save.clone(),
+            bytes: new.bytes.to_vec(),
+        });
+        Ok(save)
+    }
+}
+
+/// The way to the server of an app that may be stopped: before a request, or before its answer.
+struct Way<'a>(&'a Server, Mortal);
+
+impl Way<'_> {
+    fn go<T>(&self, ask: impl FnOnce(&Server) -> Result<T, SourceError>) -> Result<T, SourceError> {
+        self.1.step().map_err(|_| SourceError::Cut)?;
+        let answer = ask(self.0);
+        self.1.step().map_err(|_| SourceError::Cut)?;
+        answer
+    }
+}
+
+impl Source for Way<'_> {
+    fn list(&self) -> Result<Listing, SourceError> {
+        self.0.list()
+    }
+    fn game(&self, game: &Key, from: u64) -> Result<Body, SourceError> {
+        self.0.game(game, from)
+    }
+    fn cover(&self, game: &Key) -> Result<Vec<u8>, SourceError> {
+        self.0.cover(game)
+    }
+    fn saves(&self, game: &Key) -> Result<Vec<Save>, SourceError> {
+        self.go(|server| server.saves(game))
+    }
+    fn save(&self, game: &Key, save: &SaveKey) -> Result<Vec<u8>, SourceError> {
+        self.go(|server| server.save(game, save))
+    }
+    fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, SourceError> {
+        self.go(|server| server.send_save(game, save))
+    }
+}
+
+struct Device(tempfile::TempDir);
+
+impl Device {
+    fn new() -> Self {
+        Device(tempfile::tempdir().unwrap())
+    }
+
+    fn timeline(&self) -> Timeline {
+        Timeline::open(&self.0.path().join("game"), System::Ds).unwrap()
+    }
+
+    fn sync(&self) -> Sync {
+        Sync::open(&self.timeline(), &self.0.path().join("sync"))
+    }
+
+    fn put(&self, name: &str, seconds: u64, bytes: &[u8]) {
+        let folder = self.0.path().join("game");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut file = File::create(folder.join(name)).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(at(seconds)).unwrap();
+    }
+
+    /// The game saves, and the app is left.
+    fn plays(&self, seconds: u64, bytes: &[u8]) {
+        self.put("game.sav", seconds, bytes);
+        self.timeline();
+    }
+
+    fn run(&self, server: &Server) -> Result<Done, Error> {
+        self.sync().run(server, &game(), &|| ())
+    }
+
+    /// What nothing stops.
+    fn shares(&self, server: &Server) -> Done {
+        self.run(server).unwrap()
+    }
+
+    /// The oldest first. Fails if one cannot be read.
+    fn entries(&self) -> Vec<Entry> {
+        let list = self.timeline().list().into_iter().rev();
+        list.map(|line| match line {
+            Line::Entry(entry) => entry,
+            Line::Unreadable { why, .. } => panic!("{why}"),
+        })
+        .collect()
+    }
+
+    fn contents(&self) -> Vec<u8> {
+        let timeline = self.timeline();
+        let entries = timeline.list().into_iter().rev();
+        entries
+            .map(|line| match line {
+                Line::Entry(entry) => timeline.export(&entry.id).unwrap()[0],
+                Line::Unreadable { why, .. } => panic!("{why}"),
+            })
+            .collect()
+    }
+
+    fn forgets_what_was_done(&self) {
+        std::fs::remove_dir_all(self.0.path().join("sync")).unwrap();
+    }
+}
+
+fn game() -> Key {
+    Key::of_place(&["a game"])
+}
+
+/// A made-up save of 512 bytes.
+fn save(n: u8) -> Vec<u8> {
+    vec![n; 512]
+}
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+fn zip_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, bytes) in files {
+        zip.start_file(*name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+const NOTHING: Done = Done {
+    received: 0,
+    sent: 0,
+};
+
+// What is there comes here.
+
+#[test]
+fn a_first_import_makes_an_entry_of_every_save_with_its_time_and_where_it_comes_from() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("Comet Drift.sav", 300, &save(3));
+    server.has("Comet Drift.srm", 100, &save(1));
+    server.has(
+        "Comet Drift.zip",
+        200,
+        &zip_of(&[("x/Comet Drift.sav", &save(2))]),
+    );
+    assert_eq!(device.shares(&server).received, 3);
+
+    let entries = device.entries();
+    let times: Vec<_> = entries.iter().map(|entry| entry.time).collect();
+    assert_eq!(times, [at(100), at(200), at(300)], "the oldest first");
+    assert_eq!(device.contents(), [1, 2, 3]);
+    for entry in &entries {
+        assert_eq!(entry.from.as_deref(), Some("A handheld (melonDS)"));
+    }
+    // The player picks: the game does not start from any of them by itself.
+    assert_eq!(device.timeline().current_save().unwrap(), None);
+    assert!(!device.0.path().join("game/game.sav").exists());
+    // Reading sent nothing, and the next time nothing is fetched again.
+    assert!(server.inner().uploads.is_empty());
+    assert_eq!(device.shares(&server), NOTHING);
+    assert_eq!(server.inner().downloads, 3);
+}
+
+#[test]
+fn a_save_that_is_not_one_is_passed_over_with_its_reason_and_stops_no_other() {
+    let (server, device) = (Server::default(), Device::new());
+    let mut damaged = zip_of(&[("a.sav", &save(9))]);
+    damaged.truncate(60);
+    for (n, (name, bytes)) in [
+        ("damaged.zip", damaged),
+        (
+            "two.zip",
+            zip_of(&[("a.sav", &save(1)), ("b.srm", &save(2))]),
+        ),
+        ("none.zip", zip_of(&[("folder/", b"")])),
+        ("huge.zip", zip_of(&[("a.sav", &vec![0; 9 << 20])])),
+        ("page.sav", b"<html>".to_vec()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        server.has(name, n as u64, &bytes);
+    }
+    server.has("good.sav", 50, &save(7));
+    assert_eq!(device.shares(&server).received, 1);
+    assert_eq!(device.contents(), [7]);
+
+    let status = device.sync().status();
+    assert_eq!((status.trouble, status.waiting), (None, 0));
+    let passed = status.passed_over;
+    let said: Vec<_> = passed
+        .iter()
+        .map(|p| (&*p.name, &*p.why, p.again))
+        .collect();
+    assert_eq!(
+        said[..4],
+        [
+            ("damaged.zip", "the zip cannot be read", false),
+            ("two.zip", "the zip holds several saves", false),
+            ("none.zip", "the zip holds no save", false),
+            ("huge.zip", "it is larger than any save", false),
+        ]
+    );
+    assert!(
+        said[4].1.contains("not a save of this game: it is 6 bytes"),
+        "{said:?}"
+    );
+    // They are not fetched each time.
+    let before = server.inner().downloads;
+    device.shares(&server);
+    assert_eq!(server.inner().downloads, before);
+}
+
+#[test]
+fn a_save_of_another_size_than_the_games_own_is_passed_over() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    server.has("other.sav", 5, &[2; 8192]);
+    server.has("same.sav", 6, &save(3));
+    device.shares(&server);
+    assert_eq!(device.contents(), [1, 3]);
+    let passed = &device.sync().status().passed_over[0];
+    assert!(passed.why.contains("it is 8 KB"), "{}", passed.why);
+}
+
+#[test]
+fn a_save_that_cannot_be_fetched_is_said_and_tried_again_after_the_others() {
+    let (server, device) = (Server::default(), Device::new());
+    for n in 1..=5 {
+        server.has(&format!("{n}.sav"), u64::from(n), &save(n));
+    }
+    device.plays(100, &save(9));
+    // The four oldest break the server.
+    server.inner().fails = Some(Box::new(|b| (b[0] < 5).then_some(SourceError::Unavailable)));
+    assert_eq!(device.run(&server), Err(SourceError::Unavailable.into()));
+    assert_eq!(
+        server.contents()[5..],
+        [9],
+        "this device's own leaves all the same"
+    );
+    device.run(&server).unwrap_err();
+    assert_eq!(device.contents(), [9, 5]);
+    let passed = device.sync().status().passed_over;
+    assert_eq!(passed.len(), 4);
+    assert!(passed.iter().all(|passed| passed.again));
+
+    server.inner().fails = None;
+    assert_eq!(device.shares(&server).received, 4);
+    assert_eq!(device.contents().len(), 6);
+    assert!(device.sync().status().passed_over.is_empty());
+}
+
+#[test]
+fn an_import_that_is_cut_goes_on_in_order() {
+    let (server, device) = (Server::default(), Device::new());
+    for n in 1..=3 {
+        server.has(&format!("{n}.sav"), u64::from(n), &save(n));
+    }
+    server.inner().fails = Some(Box::new(|b| (b[0] == 2).then_some(SourceError::Cut)));
+    assert_eq!(device.run(&server), Err(SourceError::Cut.into()));
+    assert_eq!(device.contents(), [1]);
+    server.inner().fails = None;
+    device.shares(&server);
+    assert_eq!(device.contents(), [1, 2, 3]);
+}
+
+#[test]
+fn an_entry_that_was_damaged_here_comes_back_from_the_server() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("1.sav", 1, &save(1));
+    device.shares(&server);
+    let folder = device.0.path().join("game/entries");
+    for file in std::fs::read_dir(folder).unwrap() {
+        std::fs::write(file.unwrap().path(), b"damaged").unwrap();
+    }
+    assert_eq!(device.shares(&server).received, 1);
+    let list = device.timeline().list();
+    assert_eq!(list.len(), 2, "the damaged one is left alone");
+    assert!(matches!(&list[0], Line::Entry(entry) if entry.time == at(1)));
+}
+
+// What is here goes there.
+
+#[test]
+fn what_this_device_sent_never_comes_back_as_a_second_entry() {
+    for forgets_ids in [false, true] {
+        let (server, device) = (Server::default(), Device::new());
+        server.inner().forgets_ids = forgets_ids;
+        device.plays(10, &save(1));
+        device.plays(20, &save(2));
+        assert_eq!(
+            device.shares(&server),
+            Done {
+                received: 0,
+                sent: 2
+            }
+        );
+        assert_eq!(server.contents(), [1, 2], "in order");
+        assert_eq!(server.inner().saves[1].save.made, at(20));
+        let before = device.entries();
+        assert_eq!(device.shares(&server), NOTHING);
+        // Even when what was done is forgotten.
+        device.forgets_what_was_done();
+        device.shares(&server);
+        assert_eq!(device.shares(&server), NOTHING);
+        assert_eq!(device.entries(), before);
+        assert_eq!(server.contents(), [1, 2]);
+        assert_eq!(device.sync().status().waiting, 0);
+    }
+}
+
+#[test]
+fn an_entry_has_the_same_id_on_every_device() {
+    let server = Server::default();
+    server.has("elsewhere.sav", 5, &save(5));
+    let (phone, computer) = (Device::new(), Device::new());
+    phone.plays(10, &save(1));
+    phone.shares(&server);
+    // The server read its files again: what it calls them is new.
+    for (n, there) in server.inner().saves.iter_mut().enumerate() {
+        there.save.key = SaveKey::of(&["new", &n.to_string()]);
+    }
+    computer.shares(&server);
+    phone.shares(&server);
+    let ids = |device: &Device| {
+        let mut ids: Vec<_> = device.entries().iter().map(|e| e.id.to_string()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&phone).len(), 2);
+    assert_eq!(ids(&phone), ids(&computer));
+}
+
+#[test]
+fn two_devices_that_played_apart_both_keep_both_saves() {
+    let server = Server::default();
+    let (phone, computer) = (Device::new(), Device::new());
+    phone.plays(10, &save(1));
+    computer.plays(20, &save(2));
+    phone.shares(&server);
+    computer.shares(&server);
+    phone.shares(&server);
+    assert_eq!(phone.contents(), [1, 2]);
+    assert_eq!(computer.contents(), [2, 1]);
+    assert_eq!(server.contents(), [1, 2]);
+    assert_eq!(
+        phone.entries()[1].from.as_deref(),
+        Some("Another Cartouche")
+    );
+    // Each game still starts from its own save.
+    for (device, n) in [(&phone, 1), (&computer, 2)] {
+        let timeline = device.timeline();
+        let current = timeline.current_save().unwrap().unwrap();
+        assert_eq!(timeline.export(&current).unwrap(), save(n));
+    }
+}
+
+#[test]
+fn two_devices_that_make_the_same_save_have_one_entry_each_and_one_on_the_server() {
+    let server = Server::default();
+    let (phone, computer) = (Device::new(), Device::new());
+    phone.plays(10, &save(1));
+    computer.plays(20, &save(1));
+    phone.shares(&server);
+    computer.shares(&server);
+    phone.shares(&server);
+    computer.shares(&server);
+    assert_eq!(server.contents(), [1]);
+    for device in [phone, computer] {
+        let entries = device.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].from, None);
+        assert_eq!(device.sync().status().waiting, 0);
+    }
+}
+
+#[test]
+fn a_save_gone_back_to_on_another_device_is_a_new_entry() {
+    let server = Server::default();
+    let (phone, computer) = (Device::new(), Device::new());
+    phone.plays(10, &save(1));
+    phone.shares(&server);
+    computer.plays(20, &save(2));
+    computer.shares(&server);
+    phone.plays(30, &save(3));
+    // The computer went back to the first one, and saved it again.
+    let id: SaveId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+    let bytes = save(1);
+    let new = NewSave {
+        id,
+        bytes: &bytes,
+        made: at(40),
+    };
+    server.send_save(&game(), &new).unwrap();
+    phone.shares(&server);
+    assert_eq!(phone.contents(), [1, 3, 2, 1]);
+    assert_eq!(phone.entries()[3].id.to_string(), id.to_string());
+}
+
+#[test]
+fn an_unfinished_save_an_imported_one_and_a_received_one_do_not_leave() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("theirs.sav", 5, &save(5));
+    device.put("game.sav.kept-1", 1, &save(1));
+    device.put("game.sav", 2, &save(2));
+    device.put("game.sav.unsettled", 3, &save(3));
+    device.timeline().import(&save(4)).unwrap();
+    assert_eq!(device.sync().status().waiting, 1);
+    device.shares(&server);
+    device.shares(&server);
+    assert_eq!(server.contents(), [5, 2]);
+    let mut contents = device.contents();
+    contents.sort();
+    assert_eq!(contents, [1, 2, 3, 4, 5], "all are still here");
+}
+
+#[test]
+fn what_waits_survives_days_without_network_and_leaves_in_order() {
+    let (server, device) = (Server::default(), Device::new());
+    for down in [
+        SourceError::Offline,
+        SourceError::Unavailable,
+        SourceError::SignedOut,
+    ] {
+        server.inner().down = Some(down.clone());
+        let n = device.entries().len() as u8 + 1;
+        // A clock that goes back changes nothing to the order.
+        device.plays(100 - u64::from(n), &save(n));
+        let sync = device.sync();
+        for _ in 0..5 {
+            assert_eq!(sync.run(&server, &game(), &|| ()), Err(down.clone().into()));
+        }
+        let status = sync.status();
+        assert_eq!(status.trouble, Some(Error::Source(down)));
+        assert_eq!((status.waiting, status.refused.len()), (usize::from(n), 0));
+    }
+    server.inner().down = None;
+    assert_eq!(device.shares(&server).sent, 3);
+    assert_eq!(server.contents(), [1, 2, 3]);
+}
+
+#[test]
+fn a_send_that_is_cut_is_tried_again_before_the_others() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    device.plays(20, &save(2));
+    server.inner().refuses = Some(Box::new(|_| Some(SourceError::Cut)));
+    device.run(&server).unwrap_err();
+    assert_eq!(server.inner().uploads, [1]);
+    server.inner().refuses = None;
+    device.shares(&server);
+    assert_eq!(server.contents(), [1, 2]);
+}
+
+#[test]
+fn a_save_refused_for_good_blocks_no_other_and_is_said() {
+    for why in [
+        SourceError::Refused,
+        SourceError::Conflict,
+        SourceError::TooLarge,
+    ] {
+        let (server, device) = (Server::default(), Device::new());
+        for n in 1..=3 {
+            device.plays(u64::from(n), &save(n));
+        }
+        let error = why.clone();
+        server.inner().refuses = Some(Box::new(move |b| (b[0] == 1).then(|| error.clone())));
+        assert_eq!(device.shares(&server).sent, 2);
+        assert_eq!(server.contents(), [2, 3]);
+        let status = device.sync().status();
+        assert_eq!((status.waiting, status.refused.len()), (0, 1));
+        assert_eq!(status.refused[0].entry, device.entries()[0].id);
+        assert_eq!(status.refused[0].why, why.to_string());
+        // The day the server takes it, it leaves.
+        server.inner().refuses = None;
+        device.shares(&server);
+        assert_eq!(server.contents(), [2, 3, 1]);
+        assert!(device.sync().status().refused.is_empty());
+    }
+}
+
+#[test]
+fn a_save_that_breaks_the_server_each_time_ends_up_after_the_others() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(1, &save(1));
+    device.plays(2, &save(2));
+    server.inner().refuses = Some(Box::new(|b| {
+        (b[0] == 1).then_some(SourceError::Unavailable)
+    }));
+    for _ in 0..2 {
+        device.run(&server).unwrap_err();
+        assert!(server.contents().is_empty());
+    }
+    device.shares(&server);
+    assert_eq!(server.contents(), [2]);
+}
+
+#[test]
+fn a_server_that_refuses_everything_is_left_alone_and_nothing_is_given_up() {
+    let (server, device) = (Server::default(), Device::new());
+    for n in 1..=7 {
+        device.plays(u64::from(n), &save(n));
+    }
+    server.inner().refuses = Some(Box::new(|_| Some(SourceError::Refused)));
+    for tries in 1..=4 {
+        assert_eq!(device.run(&server), Err(SourceError::Refused.into()));
+        assert_eq!(server.inner().uploads.len(), tries * 3, "three each time");
+    }
+    server.inner().refuses = None;
+    assert_eq!(device.shares(&server).sent, 7);
+    assert_eq!(device.sync().status().waiting, 0);
+}
+
+#[test]
+fn a_save_the_player_removed_from_the_server_is_not_sent_again() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    device.shares(&server);
+    server.inner().saves.clear();
+    assert_eq!(device.shares(&server), NOTHING);
+    assert!(server.contents().is_empty());
+    assert_eq!(device.contents(), [1], "and stays here");
+}
+
+// Saying it.
+
+#[test]
+fn the_newest_save_of_the_server_is_offered_when_it_is_later() {
+    let (server, device) = (Server::default(), Device::new());
+    let newer = |device: &Device| device.sync().newer().unwrap();
+    assert_eq!(newer(&device), None);
+    server.has("old.sav", 10, &save(1));
+    server.has("new.sav", 30, &save(3));
+    device.shares(&server);
+    // Nothing was ever played here.
+    let offered = newer(&device).unwrap();
+    assert_eq!(offered.made, at(30));
+    assert_eq!(offered.from, "A handheld (melonDS)");
+    assert_eq!(offered.entry, Some(device.entries()[1].id.clone()));
+
+    // The player took it: the game's save is the same.
+    device.plays(5, &save(3));
+    assert_eq!(newer(&device), None);
+    // They played on.
+    device.plays(40, &save(4));
+    device.shares(&server);
+    assert_eq!(newer(&device), None);
+    // Another device did, later, then one that was late.
+    server.has("later.sav", 50, &save(5));
+    server.has("late.sav", 35, &save(6));
+    device.shares(&server);
+    assert_eq!(newer(&device).unwrap().made, at(50));
+    // The game saved here since, with a clock that is behind: it is not offered for ever.
+    device.plays(45, &save(7));
+    assert_eq!(newer(&device), None);
+}
+
+#[test]
+fn what_this_device_already_has_is_not_offered() {
+    let (server, device) = (Server::default(), Device::new());
+    let newer = |device: &Device| device.sync().newer().unwrap();
+    // The very save the game starts from, that another app put there later.
+    device.plays(5, &save(1));
+    server.has("copy.sav", 30, &save(1));
+    device.shares(&server);
+    assert_eq!(newer(&device), None);
+    // The player went back to it on purpose: what this device made since is no news.
+    device.plays(40, &save(2));
+    device.shares(&server);
+    server.has("older.sav", 35, &save(3));
+    device.shares(&server);
+    device.plays(41, &save(1));
+    assert_eq!(
+        device.contents(),
+        [1, 2, 3],
+        "no entry of its own for a save gone back to"
+    );
+    assert_eq!(newer(&device), None);
+    server.inner().saves.retain(|there| there.bytes[0] != 2);
+    device.shares(&server);
+    assert_eq!(
+        newer(&device),
+        None,
+        "the newest there is older than the last one here"
+    );
+}
+
+#[test]
+fn a_newer_save_that_is_not_here_yet_is_said_too() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("1.sav", 10, &save(1));
+    server.has("2.sav", 20, &save(2));
+    server.has("page.sav", 30, b"<html>");
+    server.inner().fails = Some(Box::new(|b| (b[0] == 2).then_some(SourceError::Cut)));
+    device.run(&server).unwrap_err();
+    let newer = device.sync().newer().unwrap().unwrap();
+    assert_eq!(
+        (newer.made, newer.entry),
+        (at(30), None),
+        "not known to be no save yet"
+    );
+    server.inner().fails = None;
+    device.shares(&server);
+    let newer = device.sync().newer().unwrap().unwrap();
+    assert_eq!(newer.made, at(20), "what was passed over is no save");
+    assert!(newer.entry.is_some());
+}
+
+#[test]
+fn the_status_says_what_is_going_on() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("1.sav", 1, &save(1));
+    server.has("2.sav", 2, &save(2));
+    device.plays(10, &save(3));
+    let sync = device.sync();
+    let said = Mutex::new(Vec::new());
+    let on_change = || said.lock().unwrap().push(sync.status().doing);
+    assert_eq!(sync.status().waiting, 1);
+    sync.run(&server, &game(), &on_change).unwrap();
+    assert_eq!(
+        *said.lock().unwrap(),
+        [
+            Doing::Looking,
+            Doing::Receiving(2),
+            Doing::Receiving(1),
+            Doing::Sending(1),
+            Doing::Nothing,
+        ]
+    );
+    assert_eq!(sync.status().waiting, 0);
+}
+
+// What goes wrong on the device.
+
+#[test]
+fn a_full_disk_is_said_and_nothing_is_lost() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("1.sav", 1, &save(1));
+    device.plays(10, &save(2));
+    {
+        let sync = Sync::open_on(
+            &device.timeline(),
+            &device.0.path().join("sync"),
+            Box::new(Full),
+        );
+        let why = "there is no space left on this device".to_owned();
+        assert_eq!(sync.run(&server, &game(), &|| ()), Err(Error::Device(why)));
+    }
+    device.shares(&server);
+    assert_eq!(device.contents(), [2, 1]);
+    assert_eq!(server.contents(), [1, 2]);
+}
+
+#[test]
+fn a_damaged_file_of_what_was_done_doubles_nothing() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("1.sav", 1, &save(1));
+    device.plays(10, &save(2));
+    device.shares(&server);
+    std::fs::write(device.0.path().join("sync/sync.json"), b"{\"there\":").unwrap();
+    device.shares(&server);
+    assert_eq!(device.contents(), [2, 1]);
+    assert_eq!(server.contents(), [1, 2]);
+}
+
+#[test]
+fn the_app_stopped_at_any_step_loses_and_doubles_nothing() {
+    for forgets_ids in [false, true] {
+        let mut steps = 0;
+        for left in 0.. {
+            let (server, device) = (Server::default(), Device::new());
+            server.inner().forgets_ids = forgets_ids;
+            server.has("1.sav", 1, &save(1));
+            server.has("2.zip", 2, &zip_of(&[("2.sav", &save(2))]));
+            // Neither has an entry yet.
+            device.put("game.sav.previous", 10, &save(3));
+            device.put("game.sav", 20, &save(4));
+            let life = Mortal::new(left);
+            {
+                let (game_folder, folder) =
+                    (device.0.path().join("game"), device.0.path().join("sync"));
+                let disk = Box::new(life.clone());
+                let timeline = Timeline::open_on(&game_folder, System::Ds, disk).unwrap();
+                let sync = Sync::open_on(&timeline, &folder, Box::new(life.clone()));
+                let _ = sync.run(&Way(&server, life.clone()), &game(), &|| ());
+            }
+            let was_stopped = life.is_dead();
+            // The next launch.
+            device.shares(&server);
+            let mut contents = device.contents();
+            contents.sort();
+            assert_eq!(contents, [1, 2, 3, 4], "step {left}: here");
+            // The two of the game leave in order.
+            assert_eq!(server.contents()[2..], [3, 4], "step {left}: there");
+            assert_eq!(device.shares(&server), NOTHING, "step {left}");
+            assert!(
+                device
+                    .entries()
+                    .iter()
+                    .all(|entry| entry.kind == Kind::Save)
+            );
+            if !was_stopped {
+                break;
+            }
+            steps = left + 1;
+        }
+        // Four entries, five requests of two steps, and what is noted after each.
+        assert!(steps >= 4 * 2 + 5 * 2 + 5 * 2, "{steps}");
+    }
+}
+
+#[test]
+fn the_two_kinds_of_ids_are_the_same_digits() {
+    let text = "00112233445566778899aabbccddeeff";
+    let id: SaveId = text.parse().unwrap();
+    assert_eq!(EntryId::parse(&id.to_string()).unwrap().to_string(), text);
+}

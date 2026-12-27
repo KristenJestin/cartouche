@@ -84,6 +84,8 @@ pub struct State {
     pub files: HashMap<u64, Vec<u8>>,
     pub saves: Vec<(Value, Vec<u8>)>,
     pub cut_next_file: Option<usize>,
+    /// The next save sent is kept, and the answer that says so never arrives.
+    pub loses_next_answer: bool,
     pub requests: Vec<Request>,
     /// Answers first, when it has something to say.
     pub instead: Option<Instead>,
@@ -105,6 +107,7 @@ impl FakeRomm {
             files: HashMap::new(),
             saves: Vec::new(),
             cut_next_file: None,
+            loses_next_answer: false,
             requests: Vec::new(),
             instead: None,
         }));
@@ -356,7 +359,11 @@ fn add_save(request: &Request, state: &mut State) -> Answer {
         .saves
         .retain(|(old, _)| old["file_name"] != save["file_name"]);
     state.saves.push((save.clone(), bytes));
-    Answer::json(200, &save)
+    let mut answer = Answer::json(200, &save);
+    if std::mem::take(&mut state.loses_next_answer) {
+        answer.cut_after = Some(1);
+    }
+    answer
 }
 
 /// The system's secure storage, in memory.

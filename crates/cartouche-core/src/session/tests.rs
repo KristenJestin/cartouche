@@ -1164,6 +1164,67 @@ fn a_game_that_cannot_be_brought_back_ends_where_the_player_left_it() {
     }
 }
 
+#[test]
+fn a_game_whose_moment_cannot_be_taken_goes_on_after_the_app_was_away() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nwrite=held\nstate=refuse\nscreen=ds");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    session.input(Buttons::A, None);
+    device.play();
+    let refused = |done| matches!(done, Err(Error::Game(cartouche_emu::Error::State)));
+    assert!(refused(session.away()));
+    assert!(device.saves().join("game.sav.unsettled").exists());
+    session.resume().unwrap();
+    device.play();
+    assert!(refused(session.leave()));
+}
+
+/// A disk that refuses the first write it is asked for: the snapshot of leaving.
+struct RefusesOne(bool);
+
+impl Disk for RefusesOne {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if std::mem::replace(&mut self.0, false) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn a_game_that_cannot_be_brought_back_only_ends_if_its_moment_was_kept() {
+    let _one = one_at_a_time();
+    for away in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        device.game("save=512\nwrite=held\nload=refuse\nscreen=ds");
+        let disk = Box::new(RefusesOne(true));
+        let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+        let session = device.start(&timeline, None).unwrap();
+        session.input(Buttons::A, None);
+        device.play();
+        if away {
+            assert!(matches!(session.away(), Err(Error::Disk(_))));
+            assert_eq!(timeline.newest_left(), None);
+            session.resume().unwrap();
+            device.play();
+            session.leave().unwrap();
+            assert!(timeline.newest_left().is_some());
+        } else {
+            assert!(matches!(session.leave(), Err(Error::Disk(_))));
+        }
+    }
+}
+
 /// Where the player really is, as the timeline says it: the newest `Leaving`.
 fn left(timeline: &Timeline) -> (u32, Vec<u8>) {
     let all = entries(timeline);

@@ -13,7 +13,7 @@
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
 //! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
 //!   writes, when `Core::load_state` finds no save in it;
-//! - `load=refuse`: no state loads;
+//! - `load=refuse`: no state loads; `state=refuse`: none is made;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.
@@ -45,6 +45,7 @@ struct Fake {
     write_held: bool,
     quiet: std::ops::Range<u32>,
     refuses_states: bool,
+    makes_states: bool,
     ds: bool,
     wide: bool,
     scene: bool,
@@ -150,6 +151,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         write_held: false,
         quiet: 0..0,
         refuses_states: false,
+        makes_states: true,
         ds: false,
         wide: false,
         scene: false,
@@ -224,6 +226,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     assert!((fake.environment)(10, (&raw mut id).cast()));
                 }
                 ("picture", what) => fake.scene = what == "scene",
+                ("state", "refuse") => fake.makes_states = false,
                 ("state", what) => fake.state_has_save = what != "without-save",
                 ("pitch", n) => fake.pitch = n.parse().unwrap(),
                 ("ask", keys) => {
@@ -364,7 +367,7 @@ pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
         let data = unsafe { std::slice::from_raw_parts_mut(data, size) };
         data[..4].copy_from_slice(&fake.frame.to_le_bytes());
         data[4..].copy_from_slice(&fake.save);
-        true
+        fake.makes_states
     })
 }
 

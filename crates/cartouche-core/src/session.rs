@@ -382,6 +382,8 @@ impl Session {
         self.drain();
         let finished = self.with_player(Player::finish_save);
         self.drain();
+        // Nothing else holds the moment then: whatever became of the save, the game stays.
+        let state = kept?;
         if let Err(Error::Game(e @ cartouche_emu::Error::State)) = finished {
             // The game is further than where the player left it, and cannot go back there. Another
             // one can start from there: the moment is kept.
@@ -389,7 +391,6 @@ impl Session {
             drop(player.take());
             return Err(Error::Ended(Box::new(e.into())));
         }
-        let state = kept?;
         // The moment was kept another time, maybe long ago, and its save has just been written.
         // The newest of the two says where the game starts: it is where the player is.
         let again = if present.left_at == before && !matches!(finished, Ok(false)) {

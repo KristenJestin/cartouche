@@ -1,0 +1,38 @@
+# Each version keeps its last ten betas; the older go, with their tags (docs/releases.md). A
+# workflow of its own, so that a deletion that fails never turns a run of dev red.
+name: beta-cleanup
+
+on:
+  # A release made with a workflow's token starts no workflow: the pile is looked at on a schedule.
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: beta-cleanup
+
+jobs:
+  prune:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Delete the old betas
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # A listing that fails fails the job, rather than pass for an empty one.
+          gh release list --limit 1000 --json tagName,isPrerelease --jq '.[] | select(.isPrerelease) | .tagName' > tags
+          .github/scripts/old-betas.sh < tags > old
+          while read -r tag; do
+            gh release delete "$tag" --yes --cleanup-tag
+            sleep 2
+          done < old

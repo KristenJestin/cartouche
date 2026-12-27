@@ -2,7 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.cartouche.app"
     android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionName="0.0.0-local">
+
+    <!-- The version is written by tools/android-build.sh, in a copy of this file. -->
+
+    <!-- To look for a new version, fetch it, and hand it to Android, which asks the player. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <uses-sdk
         android:minSdkVersion="28"
@@ -18,7 +24,7 @@
              running app; anything else would restart it. A gamepad that connects is `keyboard`,
              `keyboardHidden` and `navigation`. -->
         <activity
-            android:name="dev.rune.RuneActivity"
+            android:name=".CartoucheActivity"
             android:exported="true"
             android:hardwareAccelerated="false"
             android:launchMode="singleTask"

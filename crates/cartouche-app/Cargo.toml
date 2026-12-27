@@ -21,6 +21,8 @@ cartouche-emu = { path = "../cartouche-emu" }
 cartouche-input = { path = "../cartouche-input" }
 cartouche-library.workspace = true
 cartouche-romm.workspace = true
+# A save that is brought may be in a zip, as those of a server.
+cartouche-sync.workspace = true
 # jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
 rune = { workspace = true, features = ["jpeg-encode", "svg-text"] }
 # The updates (`src/update`): GitHub's list of releases, the download and its sum.
@@ -43,6 +45,7 @@ libc = "0.2"
 gilrs = "0.11"
 
 [dev-dependencies]
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 log = "0.4"
 # Of the fake server, which is the one of cartouche-romm's own tests.
 md-5 = "0.10"

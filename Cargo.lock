@@ -51,6 +51,7 @@ dependencies = [
  "cartouche-input",
  "cartouche-library",
  "cartouche-romm",
+ "cartouche-sync",
  "gilrs",
  "jni",
  "libc",
@@ -65,6 +66,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "ureq",
+ "zip",
 ]
 
 [[package]]

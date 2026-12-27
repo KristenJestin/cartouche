@@ -6,15 +6,16 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use cartouche_emu::{Buttons, Emulator, Output, Picture, Player, Setup, State};
+use cartouche_emu::{Beginning, Buttons, Emulator, Output, Picture, Player, Setup, State};
 
 use crate::timeline::{Content, Found, New, Playing, lock};
 use crate::{Cause, Entry, EntryId, Error, Timeline};
@@ -37,7 +38,7 @@ pub struct Place {
 #[derive(Debug)]
 pub enum News {
     /// A save of the game is now in the list.
-    Added(Entry),
+    Added(Box<Entry>),
     /// A save of the game could not be added. It is in memory, and tried again every few seconds;
     /// this is said once until one works.
     Failed(Error),
@@ -160,7 +161,7 @@ fn write(
                     late.pop_front();
                     told = false;
                     if let Some(entry) = added {
-                        news(News::Added(entry));
+                        news(News::Added(Box::new(entry)));
                     }
                 }
                 Err(e) => {
@@ -178,7 +179,23 @@ fn write(
     }
 }
 
-type Launch = Box<dyn Fn() -> Result<Player, cartouche_emu::Error> + Send + Sync>;
+type Launch = Box<dyn Fn(Beginning) -> Result<Player, cartouche_emu::Error> + Send + Sync>;
+
+/// Where the game is, as the timeline knows it.
+struct Present {
+    /// What [`Live::moves`] was when the present moment was last in the timeline: a game that did
+    /// not move since has nothing more to keep.
+    kept_at: u64,
+    /// Names what is played without going back, resetting, or starting from elsewhere. Written
+    /// with each snapshot: the last one of a line is the only copy of where it led.
+    line: String,
+}
+
+fn new_line() -> String {
+    // Two of these never have the same keys.
+    let part = || RandomState::new().hash_one(SystemTime::now());
+    format!("{:016x}{:016x}", part(), part())
+}
 
 /// A running game that fills its timeline.
 ///
@@ -197,11 +214,16 @@ pub struct Session {
     jobs: Option<Sender<Job>>,
     writer: Option<JoinHandle<()>>,
     paused: AtomicBool,
-    /// One request at a time. Holds what [`Live::moves`] was when the present moment was last in
-    /// the timeline: a game that did not move since has nothing more to keep.
-    kept_at: Mutex<u64>,
+    /// One request at a time.
+    present: Mutex<Present>,
     /// The last field: the timeline is free once all the rest is gone.
     _playing: Playing,
+}
+
+/// Everything the game's files hold must have an entry.
+fn with_save(timeline: &Timeline, save: Vec<u8>) -> Beginning {
+    let timeline = timeline.clone();
+    Beginning::Save(Box::new(move || timeline.replace(&save)))
 }
 
 fn stopped() -> Error {
@@ -214,7 +236,8 @@ fn from_output() -> Error {
 
 impl Session {
     /// Starts the game: from its own save, or from the entry `from`. A snapshot never loads unless
-    /// it is asked for here, so starting from the game's save is always possible.
+    /// it is asked for here, so starting from the game's save is always possible. If the game does
+    /// not start, its save is as it was.
     ///
     /// `news` is called from a thread of its own.
     pub fn start(
@@ -228,12 +251,19 @@ impl Session {
         let content = from.map(|id| timeline.content(id)).transpose()?;
         // The game is about to write over its files: what has no entry yet gets one first.
         let (late, trouble) = timeline.adopt(None, &[]);
-        if let Some(Content::Save(save)) = &content {
-            if let Some(e) = trouble {
-                return Err(e);
+        let mut line = None;
+        let beginning = match content {
+            None => Beginning::Newest,
+            Some(Content::Save(save)) => match trouble {
+                Some(e) => return Err(e),
+                None => with_save(timeline, save),
+            },
+            Some(Content::Snapshot(state)) => {
+                line = from.and_then(|id| timeline.line_after(id));
+                Beginning::Snapshot(state)
             }
-            timeline.replace(save)?;
-        }
+        };
+        let loaded = from.filter(|_| matches!(beginning, Beginning::Snapshot(_)));
 
         let live = Arc::new(Live::default());
         let output = Arc::new(Mutex::new(output));
@@ -246,16 +276,16 @@ impl Session {
                 cores: place.cores,
                 folder: place.folder,
             };
-            Box::new(move || {
+            Box::new(move |beginning| {
                 let recorder = Recorder {
                     output: output.clone(),
                     live: live.clone(),
                     jobs: jobs.clone(),
                 };
-                Player::start(setup.clone(), recorder)
+                Player::start_from(setup.clone(), beginning, recorder)
             })
         };
-        let player = launch()?;
+        let player = launch(beginning)?;
         let emulator = player.emulator().clone();
         let writer = {
             let (timeline, emulator) = (timeline.clone(), emulator.clone());
@@ -263,7 +293,10 @@ impl Session {
                 .name("timeline".into())
                 .spawn(move || write(&timeline, &emulator, &inbox, late.into(), news))?
         };
-        let mut session = Session {
+        if let Some(id) = loaded {
+            timeline.loaded(id);
+        }
+        Ok(Session {
             timeline: timeline.clone(),
             player: RwLock::new(Some(player)),
             launch: Some(launch),
@@ -272,19 +305,13 @@ impl Session {
             jobs: Some(jobs),
             writer: Some(writer),
             paused: AtomicBool::new(false),
-            kept_at: Mutex::new(0),
+            present: Mutex::new(Present {
+                // Until the first frame, the game is at an entry.
+                kept_at: 0,
+                line: line.unwrap_or_else(new_line),
+            }),
             _playing: playing,
-        };
-        if let (Some(id), Some(Content::Snapshot(state))) = (from, content) {
-            if let Err(e) = session.with_player(|player| player.load_state(state)) {
-                // Nothing was played: there is no place to keep.
-                let _ = session.end(false);
-                return Err(e);
-            }
-            *lock(&session.kept_at) = session.live.moves.load(Ordering::Acquire);
-            timeline.loaded(id);
-        }
-        Ok(session)
+        })
     }
 
     pub fn timeline(&self) -> &Timeline {
@@ -332,8 +359,8 @@ impl Session {
         let mut turn = self.turn()?;
         let moves = self.live.moves.load(Ordering::Acquire);
         let state = self.with_player(Player::state)?;
-        let entry = self.write_snapshot(Cause::Asked, &state)?;
-        *turn = moves;
+        let entry = self.write_snapshot(Cause::Asked, &state, &turn.line)?;
+        turn.kept_at = moves;
         Ok(entry.id)
     }
 
@@ -341,13 +368,15 @@ impl Session {
     pub fn reset(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         self.keep(&mut turn, Cause::BeforeReset)?;
+        turn.line = new_line();
         self.with_player(Player::reset)?;
         self.timeline.thin();
         Ok(())
     }
 
     /// Goes back to an entry, once the present moment is kept. If anything fails, the game goes on
-    /// from where it was, and the error says why.
+    /// from where it was, and the error says why. Only when the game cannot even start again from
+    /// where it was does it end: [`Error::Ended`].
     ///
     /// Going back to a snapshot leaves the game's save alone, until the game saves. Going back to
     /// a save restarts the game with it.
@@ -356,8 +385,9 @@ impl Session {
         // Read before anything else changes.
         let content = self.timeline.content(id)?;
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
+        turn.line = new_line();
         match content {
-            Content::Save(save) => self.restart(Some(&save), present)?,
+            Content::Save(save) => self.restart(Some(save), present)?,
             Content::Snapshot(state) => {
                 if let Err(e) = self.with_player(|player| player.load_state(state)) {
                     // The emulator may have loaded half of it.
@@ -373,11 +403,12 @@ impl Session {
         Ok(())
     }
 
-    /// Restarts the game from its own newest save, once the present moment is kept. To do it even
-    /// when that fails, leave and start again.
+    /// Restarts the game from its own newest save, once the present moment is kept. If anything
+    /// fails, as [`Session::go_back`]; leaving and starting again is then always possible.
     pub fn start_from_save(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
+        turn.line = new_line();
         self.restart(None, present)?;
         self.timeline.thin();
         Ok(())
@@ -386,14 +417,14 @@ impl Session {
     /// Ends the game, once the present moment is kept. The game ends whatever happens; the error
     /// says what could not be kept.
     pub fn leave(mut self) -> Result<(), Error> {
-        self.end(true)
+        self.end()
     }
 
-    fn turn(&self) -> Result<std::sync::MutexGuard<'_, u64>, Error> {
+    fn turn(&self) -> Result<MutexGuard<'_, Present>, Error> {
         if INSIDE.get() {
             return Err(from_output());
         }
-        Ok(lock(&self.kept_at))
+        Ok(lock(&self.present))
     }
 
     fn with_player<T>(
@@ -429,29 +460,37 @@ impl Session {
         }
     }
 
-    fn write_snapshot(&self, cause: Cause, state: &State) -> Result<Entry, Error> {
+    fn write_snapshot(&self, cause: Cause, state: &State, line: &str) -> Result<Entry, Error> {
         let pictures = lock(&self.live.screens).clone();
-        let mut new = New::snapshot(cause, &self.emulator, state);
+        let mut new = New::snapshot(cause, &self.emulator, state, line);
         new.pictures = &pictures;
         self.timeline.add(new)
     }
 
     /// Puts the present moment in the timeline, unless it is there already, and gives it.
-    fn keep(&self, kept_at: &mut u64, cause: Cause) -> Result<State, Error> {
+    fn keep(&self, present: &mut Present, cause: Cause) -> Result<State, Error> {
         // Before the state: should the game move in between, the moment is kept again next time.
         let moves = self.live.moves.load(Ordering::Acquire);
         let state = self.with_player(Player::state)?;
-        if *kept_at != moves {
-            self.write_snapshot(cause, &state)?;
-            *kept_at = moves;
+        if present.kept_at != moves {
+            self.write_snapshot(cause, &state, &present.line)?;
+            present.kept_at = moves;
         }
         Ok(state)
     }
 
     /// Restarts the game from `save`, or from its newest one. If that cannot be, brings the game
     /// back to `present`.
-    fn restart(&self, save: Option<&[u8]>, present: State) -> Result<(), Error> {
-        if let Err(e) = self.with_player(Player::pause) {
+    fn restart(&self, save: Option<Vec<u8>>, present: State) -> Result<(), Error> {
+        // Whatever was saved gets its entry while the game only waits: without space for it, the
+        // game just goes on.
+        let ready = self.with_player(Player::pause).and_then(|()| {
+            self.drain();
+            let pictures = lock(&self.live.screens).clone();
+            let (_, trouble) = self.timeline.adopt(Some(&self.emulator), &pictures);
+            trouble.map_or(Ok(()), Err)
+        });
+        if let Err(e) = ready {
             if !self.paused.load(Ordering::Acquire) {
                 let _ = self.with_player(|player| {
                     player.resume();
@@ -460,42 +499,41 @@ impl Session {
             }
             return Err(e);
         }
+        let launch = self.launch.as_ref().ok_or_else(stopped)?;
         let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
         // The pause wrote all there was to write.
         let _ = player.take().ok_or_else(stopped)?.stop();
-        self.drain();
-        let replaced = match save {
-            Some(save) => {
-                let pictures = lock(&self.live.screens).clone();
-                match self.timeline.adopt(Some(&self.emulator), &pictures) {
-                    (_, Some(e)) => Err(e),
-                    (_, None) => self.timeline.replace(save),
+        let beginning = match save {
+            Some(save) => with_save(&self.timeline, save),
+            None => Beginning::Newest,
+        };
+        let (again, done) = match launch(beginning) {
+            Ok(again) => (again, Ok(())),
+            Err(e) => {
+                let e = Error::from(e);
+                match launch(Beginning::Snapshot(present)) {
+                    Ok(again) => (again, Err(e)),
+                    Err(_) => return Err(Error::Ended(Box::new(e))),
                 }
             }
-            None => Ok(()),
         };
-        let launch = self.launch.as_ref().ok_or_else(stopped)?;
-        let again = launch()?;
-        if replaced.is_err() {
-            let _ = again.load_state(present);
-        }
         if self.paused.load(Ordering::Acquire) {
             // It has just started: there is nothing to write that could fail.
             let _ = again.pause();
         }
         *player = Some(again);
-        replaced
+        done
     }
 
-    fn end(&mut self, keep: bool) -> Result<(), Error> {
+    fn end(&mut self) -> Result<(), Error> {
         let Some(jobs) = self.jobs.take() else {
             return Ok(());
         };
         // Dropped by the app's own output: nobody can be waited for from here.
         let inside = INSIDE.get();
-        let kept = if keep && !inside {
-            let mut kept_at = *lock(&self.kept_at);
-            self.keep(&mut kept_at, Cause::Leaving).map(drop)
+        let kept = if !inside {
+            let mut present = lock(&self.present);
+            self.keep(&mut present, Cause::Leaving).map(drop)
         } else {
             Ok(())
         };
@@ -526,6 +564,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.end(true);
+        let _ = self.end();
     }
 }

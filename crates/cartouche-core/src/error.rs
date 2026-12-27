@@ -18,6 +18,9 @@ pub enum Error {
     WrongSize { size: u64, expected: String },
     /// A file cannot be read or written.
     Disk(io::Error),
+    /// The game had to stop and could not start again, and why. Nothing is lost: the present moment
+    /// is in the list, and the game's save is the one it had.
+    Ended(Box<Error>),
     /// The emulation refused, and why.
     Game(cartouche_emu::Error),
 }
@@ -50,6 +53,10 @@ impl fmt::Display for Error {
                 write!(f, "there is no space left on this device")
             }
             Error::Disk(e) => write!(f, "the saves cannot be read or written: {e}"),
+            Error::Ended(e) => write!(
+                f,
+                "the game had to stop, and where you were is in the list: {e}"
+            ),
             Error::Game(e) => e.fmt(f),
         }
     }
@@ -65,6 +72,9 @@ impl From<io::Error> for Error {
 
 impl From<cartouche_emu::Error> for Error {
     fn from(e: cartouche_emu::Error) -> Error {
-        Error::Game(e)
+        match e {
+            cartouche_emu::Error::Save(e) => Error::Disk(e),
+            e => Error::Game(e),
+        }
     }
 }

@@ -114,6 +114,9 @@ pub struct Entry {
     pub(super) screens: Vec<(u32, u32)>,
     /// The game of a snapshot, as [`State`] has it.
     pub(super) game: Option<String>,
+    /// The stretch of play a snapshot belongs to: a later one of the same line holds all its
+    /// progress.
+    pub(super) line: Option<String>,
     pub(super) path: PathBuf,
 }
 
@@ -185,6 +188,9 @@ pub(super) fn encode(entry: &Entry, content: &[u8], pictures: &[Picture]) -> io:
     }
     if let Some(game) = &entry.game {
         line("game", game);
+    }
+    if let Some(played) = &entry.line {
+        line("line", played);
     }
     if let Some(from) = &entry.from {
         line("from", from);
@@ -286,6 +292,7 @@ pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
         // An entry whose picture is lost is still an entry.
         screens: screens.collect::<Option<_>>().unwrap_or_default(),
         game: find("game").map(str::to_owned),
+        line: find("line").map(str::to_owned),
         path: path.to_owned(),
     })
 }

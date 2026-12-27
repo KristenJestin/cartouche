@@ -112,7 +112,15 @@ fn put(folder: &tempfile::TempDir, name: &str, bytes: &[u8]) {
 impl Timeline {
     fn snapshot_at(&self, cause: Cause, time: SystemTime, version: &str, n: u8) -> EntryId {
         let (emulator, state) = (emulator(version), state(n));
-        let mut new = New::snapshot(cause, &emulator, &state);
+        // One line for each version, unless said otherwise.
+        let mut new = New::snapshot(cause, &emulator, &state, version);
+        new.time = time;
+        self.add(new).unwrap().id
+    }
+
+    fn leaves(&self, line: &str, time: SystemTime, n: u8) -> EntryId {
+        let (emulator, state) = (emulator("2.0"), state(n));
+        let mut new = New::snapshot(Cause::Leaving, &emulator, &state, line);
         new.time = time;
         self.add(new).unwrap().id
     }
@@ -149,7 +157,7 @@ fn one_list_mixes_the_saves_of_the_game_and_the_snapshots() {
     let timeline = open(&folder);
     timeline.game_saves(&save(1)).unwrap();
     let (core, moment) = (emulator("2.0"), state(2));
-    let mut new = New::snapshot(Cause::Asked, &core, &moment);
+    let mut new = New::snapshot(Cause::Asked, &core, &moment, "a line");
     new.time = at(1_000);
     let red = picture(200);
     new.pictures = &red;
@@ -396,7 +404,7 @@ fn the_app_stopped_at_any_step_of_a_write_loses_no_entry() {
 
     let steps = stopped_everywhere(6, |timeline| {
         let (core, moment) = (emulator("2.0"), state(50));
-        let _ = timeline.add(New::snapshot(Cause::Leaving, &core, &moment));
+        let _ = timeline.add(New::snapshot(Cause::Leaving, &core, &moment, "a line"));
     });
     assert_eq!(steps, opening + 2);
 
@@ -414,7 +422,7 @@ fn the_app_stopped_at_any_step_of_going_back_loses_no_entry() {
             let _ = timeline.replace(&save(1));
         }
     });
-    assert_eq!(steps, 9 + 7);
+    assert_eq!(steps, 9 + 5);
 }
 
 #[test]
@@ -431,7 +439,7 @@ fn the_app_stopped_at_any_step_of_thinning_loses_no_other_entry() {
 impl Timeline {
     fn snapshot_at_if_alive(&self) {
         let (core, moment) = (emulator("2.0"), state(60));
-        let _ = self.add(New::snapshot(Cause::Leaving, &core, &moment));
+        let _ = self.add(New::snapshot(Cause::Leaving, &core, &moment, "a line"));
         self.thin();
     }
 }
@@ -468,21 +476,13 @@ fn an_entry_without_space_fails_says_so_and_leaves_the_others() {
 fn automatic_snapshots_are_thinned_with_age_and_nothing_else_is() {
     let folder = folder();
     let timeline = open(&folder);
-    // Twenty days, with four automatic snapshots a day, a save and a snapshot that was asked for.
+    // One line played for twenty days, left four times a day, with a save and a snapshot that was
+    // asked for each day.
     for day in 0..20u64 {
         timeline.game_saves(&save(day as u8)).unwrap();
         timeline.snapshot_at(Cause::Asked, at(day * DAY + 1), "2.0", 0);
-        for (hour, cause) in [
-            Cause::Leaving,
-            Cause::BeforeReset,
-            Cause::BeforeGoingBack,
-            Cause::Leaving,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let time = at(day * DAY + 3600 * (hour as u64 + 1));
-            timeline.snapshot_at(cause, time, "2.0", 0);
+        for hour in 1..=4 {
+            timeline.leaves("2.0", at(day * DAY + 3600 * hour), 0);
         }
         timeline.thin();
     }
@@ -507,6 +507,143 @@ fn automatic_snapshots_are_thinned_with_age_and_nothing_else_is() {
     assert_eq!(open(&folder).list().len(), count);
 }
 
+/// The ends of three lines, one of each cause, then `after` entries, `apart` seconds from one
+/// another, on one more line or each on its own. Says how many of the three are left.
+fn ends_left(after: u64, apart: u64, one_line: bool) -> usize {
+    let folder = folder();
+    let timeline = open(&folder);
+    let start = 100 * DAY;
+    // In the middle of its line: only the newest have a reason to stay.
+    let middle = timeline.leaves("a", at(start), 1);
+    let ends = [
+        timeline.leaves("a", at(start + 1), 2),
+        timeline.snapshot_at(Cause::BeforeReset, at(start + 2), "2.0", 3),
+        timeline.snapshot_at(Cause::BeforeGoingBack, at(start + 3), "2.0", 4),
+    ];
+    for n in 1..=after {
+        let line = if one_line { 0 } else { n };
+        timeline.leaves(&format!("line {line}"), at(start + n * apart), 5);
+        timeline.thin();
+    }
+    drop(timeline);
+    let ids = open(&folder).ids();
+    if after >= 30 {
+        assert!(!ids.contains(&middle));
+    }
+    ends.iter().filter(|id| ids.contains(id)).count()
+}
+
+#[test]
+fn the_last_snapshot_of_a_line_stays_for_sixty_days_and_thirty_entries() {
+    // An evening, however long the list gets.
+    assert_eq!(ends_left(100, 60, true), 3);
+    assert_eq!(ends_left(100, 60, false), 3);
+    // Three months, but little played.
+    assert_eq!(ends_left(20, 5 * DAY, false), 3);
+    // Both: they are then like the others, one for a day or for a month at most.
+    assert!(ends_left(80, DAY, false) <= 1);
+    // The same three months on one line, which is thinned: fewer than thirty are newer.
+    assert_eq!(ends_left(80, DAY, true), 3);
+}
+
+#[test]
+fn a_clock_that_jumps_thins_no_end_of_a_line() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let end = timeline.snapshot_at(Cause::BeforeGoingBack, at(100 * DAY), "2.0", 1);
+    // The clock goes to another century and back, twice.
+    for n in 0..80 {
+        let day = if n / 20 % 2 == 0 { 100 } else { 40_000 };
+        timeline.leaves(&format!("line {n}"), at(day * DAY + n), 5);
+        timeline.thin();
+    }
+    assert!(timeline.ids().contains(&end));
+}
+
+#[test]
+fn a_line_goes_on_from_its_last_snapshot_only() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let first = timeline.leaves("a", at(1), 1);
+    let last = timeline.leaves("a", at(2), 2);
+    timeline.leaves("b", at(3), 3);
+    drop(timeline);
+    let timeline = open(&folder);
+    assert_eq!(timeline.line_after(&first), None);
+    assert_eq!(timeline.line_after(&last).as_deref(), Some("a"));
+}
+
+/// A disk where renaming works and still says it failed, or where removing waits.
+#[derive(Clone, Default)]
+struct Odd {
+    says_it_failed: Arc<AtomicBool>,
+    waits: Arc<AtomicBool>,
+    waiting: Arc<AtomicBool>,
+}
+
+impl Disk for Odd {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)?;
+        if self.says_it_failed.load(Ordering::Acquire) {
+            return Err(io::Error::other("the folder does not answer"));
+        }
+        Ok(())
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        while self.waits.load(Ordering::Acquire) {
+            self.waiting.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn an_entry_that_is_there_though_its_folder_failed_is_one_entry() {
+    let folder = folder();
+    let odd = Odd::default();
+    odd.says_it_failed.store(true, Ordering::Release);
+    let disk = Box::new(odd);
+    let timeline = Timeline::open_on(folder.path(), System::Ds, disk).unwrap();
+    // As the writer does: again until it works.
+    for _ in 0..3 {
+        timeline.game_saves(&save(1));
+    }
+    assert_eq!(timeline.contents(), [1]);
+    timeline.replace(&save(1)).unwrap();
+    assert!(timeline.current_save().unwrap().is_some());
+    drop(timeline);
+    assert_eq!(open(&folder).contents(), [1]);
+}
+
+#[test]
+fn the_list_does_not_wait_for_old_snapshots_to_be_removed() {
+    let folder = folder();
+    let odd = Odd::default();
+    let disk = Box::new(odd.clone());
+    let timeline = Timeline::open_on(folder.path(), System::Ds, disk).unwrap();
+    for n in 0..11 {
+        timeline.leaves("a", at(n), 1);
+    }
+    odd.waits.store(true, Ordering::Release);
+    std::thread::scope(|scope| {
+        scope.spawn(|| timeline.thin());
+        while !odd.waiting.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (tell, told) = std::sync::mpsc::channel();
+        let theirs = timeline.clone();
+        std::thread::spawn(move || tell.send(theirs.list().len()));
+        let listed = told.recv_timeout(Duration::from_secs(5));
+        odd.waits.store(false, Ordering::Release);
+        assert!(listed.is_ok(), "it waited");
+    });
+    assert_eq!(timeline.list().len(), 10);
+}
+
 #[test]
 fn the_last_good_snapshot_is_never_thinned() {
     let folder = folder();
@@ -520,7 +657,7 @@ fn the_last_good_snapshot_is_never_thinned() {
     let timeline = open(&folder);
     // The game then shows an error, and is left again and again.
     for n in 0..30 {
-        timeline.snapshot_at(Cause::Leaving, at(10 + n), "2.0", 66);
+        timeline.leaves("2.0", at(10 + n), 66);
         timeline.thin();
     }
     let ids = timeline.ids();
@@ -621,6 +758,10 @@ fn a_timeline_opens_once_at_a_time() {
     let folder = folder();
     let timeline = open(&folder);
     let again = Timeline::open(folder.path(), System::Ds);
+    assert!(matches!(again, Err(Error::InUse)));
+    // Without the lock of the file either, as on a system that has none.
+    std::fs::remove_file(folder.path().join(LOCK)).unwrap();
+    let again = Timeline::open(&folder.path().join("entries/.."), System::Ds);
     assert!(matches!(again, Err(Error::InUse)));
     drop(timeline);
     open(&folder);

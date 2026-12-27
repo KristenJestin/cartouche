@@ -142,7 +142,7 @@ fn forge(session: &Session, change: impl FnOnce(&mut Emulator, &mut State)) -> E
     let mut emulator = session.emulator.clone();
     let mut state = session.with_player(Player::state).unwrap();
     change(&mut emulator, &mut state);
-    let new = New::snapshot(Cause::Asked, &emulator, &state);
+    let new = New::snapshot(Cause::Asked, &emulator, &state, "forged");
     session.timeline.add(new).unwrap().id
 }
 
@@ -470,6 +470,265 @@ fn going_back_to_a_save_that_fails_on_the_way_leaves_the_game_where_it_was() {
     slow.full.store(false, Ordering::Release);
     session.go_back(&older).unwrap();
     assert_eq!(device.game_save(), save(1));
+}
+
+#[test]
+fn the_entry_that_undoes_going_back_is_there_after_an_evening() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let older = timeline.import(&save(1)).unwrap();
+    let play_and_leave = |session: Session| {
+        for _ in 0..12 {
+            device.play();
+            session.away().unwrap();
+            session.resume().unwrap();
+        }
+        device.play();
+        session.leave().unwrap();
+        entries(&timeline)[0].clone()
+    };
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.go_back(&older).unwrap();
+    let undo = entries(&timeline)[0].clone();
+    assert_eq!(undo.cause, Cause::BeforeGoingBack);
+    let left = play_and_leave(session);
+    // Gone on from where it was left: the same line, whose earlier moments may go.
+    let session = device.start(&timeline, Some(&left.id)).unwrap();
+    let ended = play_and_leave(session);
+    assert_eq!(timeline.line_after(&left.id), None, "it was followed");
+    assert!(timeline.line_after(&ended.id).is_some());
+    // From elsewhere: what was left is the end of a line.
+    let session = device.start(&timeline, Some(&older)).unwrap();
+    device.play();
+    session.reset().unwrap();
+    let before_reset = entries(&timeline)[0].clone();
+    play_and_leave(session);
+    let session = device.start(&timeline, None).unwrap();
+    play_and_leave(session);
+    let list = entries(&timeline);
+    let automatic = list
+        .iter()
+        .filter(|e| e.cause.made_by() == MadeBy::Automatic);
+    assert!(
+        automatic.count() < 20,
+        "the moments along a line are thinned"
+    );
+    let ids: Vec<_> = list.into_iter().map(|e| e.id).collect();
+    for end in [undo, ended, before_reset] {
+        assert!(ids.contains(&end.id), "{:?} is gone", end.cause);
+    }
+}
+
+#[test]
+fn what_was_left_just_before_going_elsewhere_is_the_end_of_its_line() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let older = timeline.import(&save(1)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    let asked = session.snapshot().unwrap();
+    let elsewhere: [&dyn Fn(); 4] = [
+        &|| session.reset().unwrap(),
+        &|| session.go_back(&older).unwrap(),
+        &|| session.go_back(&asked).unwrap(),
+        &|| session.start_from_save().unwrap(),
+    ];
+    for go in elsewhere {
+        session.resume().unwrap();
+        device.play();
+        // The entry of leaving is then the only one: nothing moved since.
+        session.away().unwrap();
+        let left = entries(&timeline)[0].clone();
+        assert_eq!(left.cause, Cause::Leaving);
+        go();
+        assert_eq!(entries(&timeline)[0].id, left.id);
+        session.resume().unwrap();
+        device.play();
+        session.away().unwrap();
+        assert!(
+            timeline.line_after(&left.id).is_some(),
+            "nothing followed it"
+        );
+    }
+}
+
+#[test]
+fn a_save_made_just_before_a_restart_or_a_reset_gets_an_entry() {
+    let _one = one_at_a_time();
+    for reset in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        // A save at the start, which is not a second old when the game starts again; the next one
+        // replaces it.
+        device.game("save=512\nwrite=2-3\nscreen=ds");
+        let timeline = device.open();
+        std::fs::write(device.saves().join("game.sav"), save(1)).unwrap();
+        let session = device.start(&timeline, None).unwrap();
+        device.play();
+        let mut made = save(1);
+        made[0] = 0x5a;
+        if reset {
+            session.reset().unwrap();
+        } else {
+            session.start_from_save().unwrap();
+        }
+        // Now, and not once the game is left: until then the next save may replace it.
+        session.away().unwrap();
+        let saves: Vec<_> = entries(&timeline)
+            .into_iter()
+            .filter(|e| e.kind == Kind::Save)
+            .map(|e| timeline.export(&e.id).unwrap())
+            .collect();
+        assert!(saves.contains(&made), "reset: {reset}");
+    }
+}
+
+#[test]
+fn a_start_that_is_refused_leaves_the_games_save_as_it_was() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    let timeline = device.open();
+    let older = timeline.import(&save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(2)).unwrap();
+    std::fs::write(device.saves().join("game.sav.unsettled"), save(3)).unwrap();
+    let as_it_was = || {
+        assert_eq!(device.game_save(), save(2));
+        let unsettled = std::fs::read(device.saves().join("game.sav.unsettled"));
+        assert_eq!(unsettled.unwrap(), save(3));
+    };
+    assert!(device.start(&timeline, Some(&older)).is_err(), "no game");
+    as_it_was();
+    for script in ["refuse", "screen=ds"] {
+        device.game(script);
+        assert!(device.start(&timeline, Some(&older)).is_err(), "{script}");
+        as_it_was();
+    }
+    // Another game runs.
+    device.game(QUIET_GAME);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = Timeline::open(elsewhere.path(), System::Ds).unwrap();
+    let session = device.start(&other, None).unwrap();
+    assert!(device.start(&timeline, Some(&older)).is_err());
+    as_it_was();
+    session.leave().unwrap();
+    let session = device.start(&timeline, Some(&older)).unwrap();
+    assert_eq!(device.game_save(), save(1));
+    session.leave().unwrap();
+}
+
+/// Fails if the game's own files are touched before the emulator took the game: a program killed
+/// until then finds the save as it was.
+struct AfterTheGame(PathBuf);
+
+impl AfterTheGame {
+    fn check(&self, path: &Path) {
+        let name = path.file_name().unwrap().to_string_lossy();
+        if name.starts_with("game.sav") {
+            let log = std::fs::read_to_string(&self.0).unwrap_or_default();
+            assert!(log.contains("load ") && !log.contains("deinit"), "{name}");
+        }
+    }
+}
+
+impl Disk for AfterTheGame {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.check(path);
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.check(to);
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        self.check(path);
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn the_games_save_changes_only_once_the_game_is_loaded() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let disk = Box::new(AfterTheGame(device.folder.join("emulators/files/log.txt")));
+    let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+    let older = timeline.import(&save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(2)).unwrap();
+    std::fs::write(device.saves().join("game.sav.unsettled"), save(3)).unwrap();
+    let session = device.start(&timeline, Some(&older)).unwrap();
+    session.leave().unwrap();
+    assert_eq!(device.game_save(), save(1));
+}
+
+#[test]
+fn going_back_on_a_full_disk_never_stops_the_game() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    // Always in the middle of a save, so that something is still to be kept.
+    device.game("save=512\nwrite=2-1000000\nscreen=ds");
+    let slow = Slow::default();
+    let timeline = Timeline::open_on(&device.saves(), System::Ds, Box::new(slow.clone())).unwrap();
+    let older = timeline.import(&save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(2)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    slow.until_full.store(1, Ordering::Release);
+    assert!(session.start_from_save().is_err());
+    device.play();
+    slow.full.store(false, Ordering::Release);
+    // Room for the present moment, then also for the unfinished save, then for half of the change.
+    for room in 1..=3 {
+        device.play();
+        slow.until_full.store(room, Ordering::Release);
+        let error = session.go_back(&older).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "there is no space left on this device",
+            "{room}"
+        );
+        assert_eq!(device.game_save(), save(2), "{room}");
+        device.play();
+        slow.full.store(false, Ordering::Release);
+    }
+    session.leave().unwrap();
+}
+
+#[test]
+fn a_game_that_cannot_start_again_says_that_it_ended_and_loses_nothing() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let older = timeline.import(&save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(2)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    // The card with the games was taken out.
+    std::fs::remove_file(device.folder.join("a.nds")).unwrap();
+    let error = session.go_back(&older).unwrap_err();
+    assert!(matches!(error, Error::Ended(_)), "{error}");
+    assert!(
+        error.to_string().starts_with("the game had to stop"),
+        "{error}"
+    );
+    assert_eq!(device.game_save(), save(2));
+    drop(session);
+    device.game(QUIET_GAME);
+    let present = entries(&timeline)[0].clone();
+    assert_eq!(present.cause, Cause::BeforeGoingBack);
+    let session = device.start(&timeline, Some(&present.id)).unwrap();
+    session.leave().unwrap();
 }
 
 /// Asks the session it plays for something that would wait for itself.

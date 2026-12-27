@@ -28,15 +28,19 @@
 //! - while it does not (when the timeline opens, before going back to a save, once the game is
 //!   left), whatever those files hold that no entry does becomes one: `Timeline::adopt`. So a
 //!   program killed between a save and its entry loses neither;
-//! - to go back to a save, the timeline adopts, then asks the emulation to replace the game's save
+//! - to go back to a save, the timeline adopts, then the emulation replaces the game's save
 //!   ([`cartouche_emu::replace_save`]), which also drops the unsettled one that would otherwise
-//!   come back;
+//!   come back. It does so once the game is loaded and before it runs, so that a game that does not
+//!   start leaves its save as it was;
 //! - `.kept-N` changes hands: the emulation makes one and forgets it, the timeline removes it once
 //!   an entry that reads back well holds the same bytes, and no game runs.
+//!
+//! "Does not run" includes a game that is paused by a session which lets nobody resume it.
 //!
 //! There is no pointer to the "current" save to go stale: it is the entry that holds the bytes the
 //! game would load ([`Timeline::current_save`]).
 
+use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -124,6 +128,30 @@ struct Shared {
     trouble: Mutex<Option<String>>,
     playing: AtomicBool,
     lock: File,
+    _opened: Opened,
+}
+
+/// The folders open in this program: some systems have no locks for files.
+static OPENED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Closes the folder when dropped.
+struct Opened(PathBuf);
+
+impl Opened {
+    fn new(folder: &Path) -> Result<Opened, Error> {
+        // One name for one folder, whatever way leads to it.
+        let folder = folder.canonicalize()?;
+        if !lock(&OPENED).insert(folder.clone()) {
+            return Err(Error::InUse);
+        }
+        Ok(Opened(folder))
+    }
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        lock(&OPENED).remove(&self.0);
+    }
 }
 
 impl Drop for Shared {
@@ -142,6 +170,8 @@ pub(crate) struct New<'a> {
     pub emulator: Option<&'a Emulator>,
     /// The game of a snapshot.
     pub game: Option<&'a str>,
+    /// The stretch of play of a snapshot.
+    pub line: Option<&'a str>,
     pub pictures: &'a [Picture],
     /// The id and the name of the device of an entry made elsewhere.
     pub from: Option<(EntryId, String)>,
@@ -278,6 +308,7 @@ impl Timeline {
     ) -> Result<Timeline, Error> {
         let entries = folder.join(ENTRIES);
         create_folder(&entries)?;
+        let opened = Opened::new(folder)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -300,6 +331,7 @@ impl Timeline {
             trouble: Mutex::new(None),
             playing: AtomicBool::new(false),
             lock,
+            _opened: opened,
         }));
         timeline.adopt(None, &[]);
         Ok(timeline)
@@ -427,8 +459,11 @@ impl Timeline {
 
     fn entry(&self, id: &EntryId) -> Result<Entry, Error> {
         let list = lock(&self.0.list);
-        let found = list.iter().filter_map(Listed::entry).find(|e| e.id == *id);
-        found.cloned().ok_or(Error::NoEntry)
+        self.entry_in(&list, id).cloned().ok_or(Error::NoEntry)
+    }
+
+    fn entry_in<'a>(&self, list: &'a [Listed], id: &EntryId) -> Option<&'a Entry> {
+        list.iter().filter_map(Listed::entry).find(|e| e.id == *id)
     }
 
     pub(crate) fn content(&self, id: &EntryId) -> Result<Content, Error> {
@@ -500,9 +535,14 @@ impl Timeline {
             size: new.content.len() as u64,
             screens: new.pictures.iter().map(|p| (p.width, p.height)).collect(),
             game: new.game.map(str::to_owned),
+            line: new.line.map(str::to_owned),
         };
         let bytes = entry::encode(&entry, new.content, new.pictures)?;
-        if let Err(e) = disk.write_atomic(&entry.path, &bytes) {
+        if let Err(e) = disk.write_atomic(&entry.path, &bytes)
+            // Renamed, and only its folder did not answer: the entry is there, and another one
+            // would be one too many.
+            && !std::fs::read(&entry.path).is_ok_and(|there| there == bytes)
+        {
             // Half a file only takes space, which may be just what is missing.
             let mut part = entry.path.into_os_string();
             part.push(PART);
@@ -611,9 +651,18 @@ impl Timeline {
     }
 
     /// Makes `save` the one the game starts from. Everything its files hold must have an entry.
-    pub(crate) fn replace(&self, save: &[u8]) -> Result<(), Error> {
-        let mut disk = lock(&self.0.disk);
-        Ok(replace_save(&mut **disk, &self.save_path(), save)?)
+    pub(crate) fn replace(&self, save: &[u8]) -> io::Result<()> {
+        replace_save(&mut **lock(&self.0.disk), &self.save_path(), save)
+    }
+
+    /// The line that goes on when the game starts from this snapshot. `None` when another moment
+    /// already followed it there.
+    pub(crate) fn line_after(&self, id: &EntryId) -> Option<String> {
+        let list = lock(&self.0.list);
+        let mut newest = list.iter().rev().filter_map(Listed::entry);
+        let line = self.entry_in(&list, id)?.line.clone()?;
+        let last = newest.find(|e| e.line.as_ref() == Some(&line))?;
+        (last.id == *id).then_some(line)
     }
 
     /// Says that a snapshot has just loaded: it is a good one.
@@ -627,13 +676,18 @@ impl Timeline {
     /// Removes the automatic snapshots that got old. One that cannot be removed stays.
     pub(crate) fn thin(&self) {
         let mut disk = lock(&self.0.disk);
-        let mut list = lock(&self.0.list);
-        let entries: Vec<_> = list.iter().filter_map(Listed::entry).collect();
-        let gone = thin::too_many(&entries, lock(&self.0.loaded).as_ref());
-        list.retain(|listed| match listed {
-            Listed::Entry(e) if gone.contains(&e.id) => disk.remove(&e.path).is_err(),
-            _ => true,
-        });
+        let gone = {
+            let list = lock(&self.0.list);
+            let entries: Vec<_> = list.iter().filter_map(Listed::entry).collect();
+            thin::too_many(&entries, lock(&self.0.loaded).as_ref())
+        };
+        // Whoever reads the list does not wait for this.
+        for entry in gone {
+            if disk.remove(&entry.path).is_ok() {
+                let is_it = |listed: &Listed| listed.entry().is_some_and(|e| e.id == entry.id);
+                lock(&self.0.list).retain(|listed| !is_it(listed));
+            }
+        }
     }
 
     /// Takes the game's save for a game that is about to run.
@@ -654,12 +708,18 @@ impl<'a> New<'a> {
             content,
             emulator: None,
             game: None,
+            line: None,
             pictures: &[],
             from: None,
         }
     }
 
-    pub fn snapshot(cause: Cause, emulator: &'a Emulator, state: &'a State) -> New<'a> {
+    pub fn snapshot(
+        cause: Cause,
+        emulator: &'a Emulator,
+        state: &'a State,
+        line: &'a str,
+    ) -> New<'a> {
         New {
             cause,
             kind: Kind::Snapshot,
@@ -667,6 +727,7 @@ impl<'a> New<'a> {
             content: &state.data,
             emulator: Some(emulator),
             game: Some(&state.game),
+            line: Some(line),
             pictures: &[],
             from: None,
         }

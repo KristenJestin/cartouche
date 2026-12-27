@@ -560,6 +560,170 @@ fn a_clock_that_jumps_thins_no_end_of_a_line() {
     assert!(timeline.ids().contains(&end));
 }
 
+/// An entry that is on no disk: only its place, its time, what made it and its line matter here.
+fn imagined(order: u64, time: SystemTime, line: Option<String>) -> Entry {
+    let snapshot = line.is_some();
+    Entry {
+        id: EntryId::parse(&format!("{order:032x}")).unwrap(),
+        order,
+        time,
+        kind: if snapshot { Kind::Snapshot } else { Kind::Save },
+        cause: if snapshot {
+            Cause::Leaving
+        } else {
+            Cause::Saved
+        },
+        emulator: Some(emulator("2.0")),
+        from: (!snapshot).then(|| "another device".into()),
+        sha256: String::new(),
+        size: 0,
+        screens: Vec::new(),
+        game: None,
+        line,
+        path: PathBuf::new(),
+    }
+}
+
+/// A game left at `moments`: when it really was, in seconds, and what the clock said. Thinned each
+/// time. Checks when the ends of lines leave, and says which moments are left.
+fn left_after(moments: &[(u64, u64)], line: impl Fn(usize) -> String, what: &str) -> Vec<usize> {
+    let mut list: Vec<Entry> = Vec::new();
+    for (n, (now, clock)) in moments.iter().enumerate() {
+        // What another device sends says nothing of the time here, whatever its own clock says.
+        let elsewhere = at(if n % 2 == 0 { 0 } else { 90_000 * DAY });
+        list.push(imagined(2 * n as u64, elsewhere, None));
+        list.push(imagined(2 * n as u64 + 1, at(*clock), Some(line(n))));
+        let gone = thin::too_many(&list.iter().collect::<Vec<_>>(), None);
+        for entry in &gone {
+            let made = (entry.order / 2) as usize;
+            if line(made) != line(made + 1) {
+                let days = (now - moments[made].0) / DAY;
+                let newer = list
+                    .iter()
+                    .filter(|e| e.line.is_some() && e.order > entry.order);
+                let newer = newer.count();
+                assert!(
+                    days >= 60 && newer >= 30,
+                    "{what}: moment {made} left after {days} days and {newer} entries"
+                );
+            }
+        }
+        list.retain(|e| !gone.contains(e));
+    }
+    let snapshots = list.iter().filter(|e| e.line.is_some());
+    snapshots.map(|e| (e.order / 2) as usize).collect()
+}
+
+/// What a clock says on a day, at the nth moment of the game.
+type Clock = fn(u64, u64) -> u64;
+
+const SAME_DAY: &str = "no battery at all: always the same old day";
+const CLOCKS: [(&str, Clock); 14] = [
+    ("another century and back, all the time", |day, n| {
+        day + n % 2 * 40_000
+    }),
+    (
+        "a flat battery: the same old day at each start",
+        |day, n| {
+            if n % 2 == 0 { 0 } else { day }
+        },
+    ),
+    ("behind for months, then right", |day, _| {
+        if (10..80).contains(&(day - 20_000)) {
+            day - 9000
+        } else {
+            day
+        }
+    }),
+    ("ahead for months, then right", |day, _| {
+        if (10..80).contains(&(day - 20_000)) {
+            day + 9000
+        } else {
+            day
+        }
+    }),
+    ("a wrong date once, ahead", |day, n| {
+        day + if n == 90 { 20_000 } else { 0 }
+    }),
+    ("a wrong date once, behind", |day, n| {
+        day - if n == 90 { 20_000 } else { 0 }
+    }),
+    ("ahead for good", |day, n| {
+        day + if n > 90 { 400 } else { 0 }
+    }),
+    ("less than a week ahead for good", |day, n| {
+        day + if n > 90 { 6 } else { 0 }
+    }),
+    ("each time another wrong date, and back", |day, n| {
+        if n % 2 == 0 { 100 * n } else { day }
+    }),
+    ("another wrong date for a while, and back", |day, n| {
+        if n / 5 % 2 == 0 { 100 * (n / 5) } else { day }
+    }),
+    ("five days ahead and back, all the time", |day, n| {
+        day + n / 2 % 2 * 5
+    }),
+    (SAME_DAY, |_, _| 0),
+    ("back and forth on the last evenings", |day, n| {
+        day + if n >= 70 { n % 2 * 3 } else { 0 }
+    }),
+    ("put forward on the last evening", |day, n| {
+        day + if n >= 79 { 3 } else { 0 }
+    }),
+];
+
+#[test]
+fn a_clock_that_jumps_never_makes_an_entry_leave_earlier() {
+    for (what, clock) in CLOCKS {
+        for a_day in [1, 6] {
+            // More than three months, and the end of a line each time.
+            let moments: Vec<_> = (0..100 * a_day)
+                .map(|n| {
+                    let (day, second) = (20_000 + n / a_day, n % a_day * 60);
+                    (day * DAY + second, clock(day, n) * DAY + second)
+                })
+                .collect();
+            left_after(&moments, |n| n.to_string(), what);
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_jumps_takes_no_day_from_a_line() {
+    // Left four times a day for twenty days, on one line: each of the last fourteen is still there.
+    let right: Vec<_> = (0..80)
+        .map(|n| (20_000 + n / 4) * DAY + n % 4 * 3600)
+        .collect();
+    let clocks = [("right", (|day, _| day) as Clock)];
+    // With one day for them all there is nothing to tell the days by.
+    let others = CLOCKS.into_iter().filter(|(what, _)| *what != SAME_DAY);
+    for (what, clock) in clocks.into_iter().chain(others) {
+        let said = |(n, now): (usize, &u64)| (*now, clock(now / DAY, n as u64) * DAY + now % DAY);
+        let moments: Vec<_> = right.iter().enumerate().map(said).collect();
+        let left = left_after(&moments, |_| "a".into(), what);
+        for day in 6..20 {
+            assert!(left.iter().any(|n| n / 4 == day), "{what}: day {day} left");
+        }
+    }
+}
+
+#[test]
+fn a_clock_that_was_wrong_once_does_not_keep_everything_for_ever() {
+    let moments = |wrong: fn(u64) -> u64| -> Vec<_> {
+        let day = |n: u64| ((20_000 + n) * DAY, wrong(n) * DAY);
+        (0..300).map(day).collect()
+    };
+    for wrong in [
+        (|n| 20_000 + n) as fn(u64) -> u64,
+        |n| if n == 90 { 0 } else { 20_000 + n },
+        |n| if n == 90 { 90_000 } else { 20_000 + n },
+    ] {
+        let left = left_after(&moments(wrong), |n| n.to_string(), "wrong once");
+        // Some seventy days, and one a month.
+        assert!(left.len() < 90, "{}", left.len());
+    }
+}
+
 #[test]
 fn a_line_goes_on_from_its_last_snapshot_only() {
     let folder = folder();

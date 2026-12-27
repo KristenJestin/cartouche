@@ -18,6 +18,8 @@ path = "src/main.rs"
 [dependencies]
 cartouche-core.workspace = true
 cartouche-emu = { path = "../cartouche-emu" }
+cartouche-library.workspace = true
+cartouche-romm.workspace = true
 # jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
 rune = { workspace = true, features = ["jpeg-encode", "svg-text"] }
 # The updates (`src/update`): GitHub's list of releases, the download and its sum.
@@ -35,6 +37,10 @@ ndk = { version = "0.9", default-features = false, features = ["audio", "api-lev
 libc = "0.2"
 
 [dev-dependencies]
+log = "0.4"
+# Of the fake server, which is the one of cartouche-romm's own tests.
+md-5 = "0.10"
+sha1 = "0.10"
 # Built as a library to load at run time: cargo leaves it beside the tests.
 cartouche-fake-core = { path = "../cartouche-emu/tests/fake-core" }
 tempfile = "3"

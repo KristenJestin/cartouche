@@ -12,7 +12,7 @@ use super::sound::{Pipe, Speaker};
 use super::*;
 use crate::home::{Source, State};
 use crate::library::Library;
-use crate::{app_that_plays, strings};
+use crate::{Games, app_that_plays, strings};
 
 const PORTRAIT: (f32, f32) = (360.0, 800.0);
 const LANDSCAPE: (f32, f32) = (800.0, 360.0);
@@ -68,6 +68,22 @@ struct Phone {
     _one: MutexGuard<'static, ()>,
 }
 
+struct NoVault;
+
+impl cartouche_library::Vault for NoVault {
+    fn read(&self) -> Result<Option<cartouche_library::Secret>, cartouche_library::Error> {
+        Ok(None)
+    }
+
+    fn write(&self, _: &cartouche_library::Secret) -> Result<(), cartouche_library::Error> {
+        Ok(())
+    }
+
+    fn forget(&self) -> Result<(), cartouche_library::Error> {
+        Ok(())
+    }
+}
+
 impl Phone {
     fn playing((name, script): (&str, &str), window: (f32, f32)) -> Phone {
         let mut phone = Phone::opening((name, script), window, window != DESKTOP);
@@ -92,6 +108,15 @@ impl Phone {
     }
 
     fn opening(game: (&str, &str), window: (f32, f32), touch_buttons: bool) -> Phone {
+        Phone::with(game, window, touch_buttons, false)
+    }
+
+    fn with(
+        game: (&str, &str),
+        window: (f32, f32),
+        touch_buttons: bool,
+        in_library: bool,
+    ) -> Phone {
         let one = one_at_a_time();
         let folder = tempfile::tempdir().unwrap();
         let tests = std::env::current_exe().unwrap();
@@ -112,12 +137,16 @@ impl Phone {
             speakers: Some(Arc::new(speakers)),
             touch_buttons,
         };
-        let app = app_that_plays(
-            Source::Library(Library::default()),
-            None,
-            machine,
-            Some(file),
-        );
+        let app = if in_library {
+            let library = folder.path().join("data/library");
+            let kept = cartouche_library::Library::open(&library).unwrap();
+            kept.add(&cartouche_library::Files::new([file])).unwrap();
+            let games = Games::new(library, folder.path().join("cache"), Arc::new(NoVault));
+            app_that_plays(Source::Games(games), None, machine, None)
+        } else {
+            let source = Source::Library(Library::default());
+            app_that_plays(source, None, machine, Some(file))
+        };
         Phone {
             app: app.handle(),
             screen: app.headless_runtime(window, Env::default()),
@@ -320,6 +349,26 @@ fn leaving_from_the_pause_writes_the_save_and_goes_back_to_the_games() {
     assert_eq!(phone.save().as_deref(), Some(&SAVED[..]));
     assert!(!phone.sounds());
     assert!(phone.log().ends_with("deinit\n"));
+}
+
+#[test]
+fn a_game_of_the_library_plays_and_is_then_the_one_the_home_resumes() {
+    let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
+    phone.until("the home", |phone| phone.shows("GBA"));
+    assert!(!phone.shows("resume"), "nothing was played yet");
+    let library = phone.screen.state.library.clone().unwrap();
+    let key = library.games()[0].key.unwrap();
+    phone.screen.click(&format!("GBA/line/{key}"));
+    phone.until("the game runs", |phone| phone.shows("top-screen"));
+    assert_eq!(phone.play().unwrap().title, "Comet Drift");
+    phone.back();
+    phone.screen.click("leave-game");
+    phone.until("the home resumes it", |phone| {
+        phone.play().is_none() && phone.shows("resume")
+    });
+    phone.settle();
+    phone.screen.click("resume");
+    phone.until("the game runs again", |phone| phone.shows("top-screen"));
 }
 
 #[test]
@@ -550,7 +599,7 @@ fn a_save_that_cannot_be_written_is_said() {
     std::fs::remove_dir_all(&games).ok();
     std::fs::write(&games, "").unwrap();
     phone.until("it is said", |phone| {
-        phone.screen.state.notice == Some(strings::SAVE_FAILED)
+        phone.screen.state.notice == Some(strings::SAVE_FAILED.into())
     });
 }
 

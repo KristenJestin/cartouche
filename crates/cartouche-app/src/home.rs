@@ -1,18 +1,25 @@
 //! The home screen's state: what is open, where the lists are, and what goes on by itself.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
-use rune::{Key, KeyEvent, PhysicalInput, ScrollPos, TextEdit, Tx, Waker};
+use cartouche_library::Error;
+use rune::{
+    Key, KeyEvent, LiveRegion, NetworkStatus, PhysicalInput, ScrollPos, TextEdit, Tx, Waker,
+};
 
+use crate::add::Add;
 use crate::covers::Covers;
+use crate::games::Games;
 use crate::invented;
 use crate::layout::{Grid, GridPlace, Layout, Place};
-use crate::library::Library;
+use crate::library::{Game, Library, Place as Kept};
 use crate::measure::{self, Pass, Recorder};
 use crate::play::{self, Machine, Play, Then};
 use crate::strings;
@@ -28,6 +35,8 @@ pub(crate) const SEARCH_FIELD: &str = "search-field";
 /// Where the games come from.
 #[derive(Clone)]
 pub enum Source {
+    /// The player's own: on this device, and on their server.
+    Games(Games),
     Library(Library),
     /// The invented games, drawn into this folder the first time.
     Invented {
@@ -41,7 +50,7 @@ pub enum Source {
 impl Source {
     fn cache(&self) -> PathBuf {
         match self {
-            Source::Library(_) => std::env::temp_dir(),
+            Source::Games(_) | Source::Library(_) => std::env::temp_dir(),
             Source::Invented { cache } | Source::InventedMany { cache } => cache.clone(),
         }
     }
@@ -50,6 +59,7 @@ impl Source {
 pub(crate) enum Screen {
     Home,
     Search,
+    Add(Add),
     Measure(Measure),
     Play(Box<Play>),
 }
@@ -74,10 +84,12 @@ type Arriving = Arc<Mutex<Option<std::io::Result<Library>>>>;
 
 pub struct State {
     source: Source,
-    waker: Option<Waker>,
+    pub(crate) waker: Option<Waker>,
     /// `None` until it is read.
     pub(crate) library: Option<Rc<Library>>,
     arriving: Arriving,
+    /// `None` when they are invented.
+    pub(crate) games: Option<Games>,
     pub(crate) covers: Option<Rc<Covers>>,
     pub(crate) screen: Screen,
 
@@ -90,7 +102,12 @@ pub struct State {
     pub(crate) found: Rc<Vec<usize>>,
     searched: String,
 
-    pub(crate) notice: Option<&'static str>,
+    /// Of the player's server, as they type it.
+    pub(crate) address: TextEdit,
+    /// Files are held over the window.
+    pub(crate) is_dropping: bool,
+
+    pub(crate) notice: Option<Cow<'static, str>>,
     notice_until: f64,
     /// None where the app does not update itself: on a computer, or in a local build.
     pub(crate) updates: Option<Updates>,
@@ -106,6 +123,8 @@ pub struct State {
 
     /// `None`: this app cannot play.
     machine: Option<Machine>,
+    /// The game being played, when it is one of the library.
+    played_key: Option<cartouche_library::Key>,
     /// A game to open as soon as the app is up.
     first: Option<PathBuf>,
 }
@@ -147,7 +166,14 @@ impl State {
             Source::Library(library) => Some(Rc::new(library.clone())),
             _ => None,
         };
+        let games = match &source {
+            Source::Games(games) => Some(games.clone()),
+            _ => None,
+        };
         State {
+            games,
+            address: TextEdit::new(""),
+            is_dropping: false,
             source,
             waker: None,
             library,
@@ -170,6 +196,7 @@ impl State {
             many_ready: Arc::default(),
             recorder,
             machine: None,
+            played_key: None,
             first: None,
         }
     }
@@ -239,7 +266,11 @@ impl State {
     pub(crate) fn close_game(&mut self, tx: &mut Tx) {
         if let Screen::Play(play) = &self.screen {
             let failed = play.save_failed();
+            self.was_played();
+            self.played_key = None;
             self.screen = Screen::Home;
+            // For what the games became meanwhile.
+            tx.wake_after(Duration::ZERO);
             self.tell_updates(false);
             tx.set_keep_awake(false);
             if failed {
@@ -251,12 +282,31 @@ impl State {
     /// The program ends: the game's save must be on the disk before.
     pub(crate) fn quit(&mut self, _: &mut Tx) {
         if matches!(self.screen, Screen::Play(_)) {
+            let written = self.was_played();
             self.screen = Screen::Home;
+            if let Some(written) = written {
+                let _ = written.join();
+            }
+        }
+    }
+
+    /// The game of the library that is played was, until now: the home resumes the last one.
+    fn was_played(&self) -> Option<JoinHandle<()>> {
+        match (&self.screen, &self.games, self.played_key) {
+            (Screen::Play(play), Some(games), Some(key)) if play.failure().is_none() => {
+                games.was_played(key)
+            }
+            _ => None,
         }
     }
 
     /// The app left the screen, or came back to it.
     pub(crate) fn seen(&mut self, seen: bool, tx: &mut Tx) {
+        match &self.games {
+            Some(games) if seen => games.is_back(),
+            // The program may be killed from now on.
+            _ => drop(self.was_played()),
+        }
         if let Screen::Play(play) = &mut self.screen {
             play.seen(seen);
             self.played(tx);
@@ -293,6 +343,7 @@ impl State {
         let into = self.arriving.clone();
         match &self.source {
             Source::Library(_) => {}
+            Source::Games(games) => games.start(waker),
             Source::Invented { cache } => {
                 let cache = cache.clone();
                 bring(into, waker, move || invented::few(&cache));
@@ -306,11 +357,20 @@ impl State {
 
     /// Nothing is being read any more: what is on the screen will stay as it is.
     pub(crate) fn is_settled(&self) -> bool {
+        // These wait for the player, and have no cover.
+        if matches!(self.screen, Screen::Add(_)) || self.unreadable().is_some() {
+            return true;
+        }
         self.library.is_some()
             && self
                 .covers
                 .as_ref()
                 .is_some_and(|covers| covers.is_settled())
+    }
+
+    /// Why the games of the device could not be read.
+    pub(crate) fn unreadable(&self) -> Option<Error> {
+        self.games.as_ref()?.look().unreadable
     }
 
     /// Called at each image; returns whether the view changed.
@@ -320,6 +380,12 @@ impl State {
             self.library = Some(Rc::new(library));
             self.search();
             changed = true;
+        }
+        // What the games become waits for the end of the one being played: nothing builds the view
+        // meanwhile.
+        if !matches!(self.screen, Screen::Play(_)) {
+            changed |= self.poll_games(tx);
+            changed |= self.poll_add(tx);
         }
         if let Some(covers) = &self.covers {
             let progress = covers.advance(now);
@@ -342,7 +408,56 @@ impl State {
         changed | self.poll_measure(now, tx)
     }
 
-    pub(crate) fn say(&mut self, notice: &'static str, tx: &mut Tx) {
+    fn poll_games(&mut self, tx: &mut Tx) -> bool {
+        let Some(games) = self.games.clone() else {
+            return false;
+        };
+        let mut changed = games.take_changed();
+        if let Some(library) = games.take_library() {
+            self.library = Some(Rc::new(library));
+            if matches!(self.screen, Screen::Search) {
+                self.search();
+            }
+            changed = true;
+        }
+        if let Some(why) = games.take_failed().last() {
+            self.say(strings::not_downloaded(why), tx);
+        }
+        changed
+    }
+
+    /// A press on a game: plays it, brings it to the device, or stops bringing it.
+    pub(crate) fn press_game(&mut self, game: &Game, tx: &mut Tx) {
+        match (&game.place, game.key, &self.games) {
+            (Kept::Elsewhere { downloading, .. }, Some(key), Some(games)) => {
+                if *downloading {
+                    games.stop(&key);
+                } else if !games.download(key) {
+                    self.say(strings::SIGN_IN_FIRST, tx);
+                }
+            }
+            (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
+                self.open_game(file.clone(), tx);
+                self.played_key = key;
+                if let Screen::Play(play) = &mut self.screen {
+                    play.set_title(&game.title);
+                }
+            }
+            // An invented game.
+            _ => self.say(strings::NO_PLAY_YET, tx),
+        }
+    }
+
+    pub(crate) fn network_changed(&mut self, network: NetworkStatus, _: &mut Tx) {
+        if let (true, Some(games)) = (network.is_online(), &self.games) {
+            games.is_back();
+        }
+    }
+
+    pub(crate) fn say(&mut self, notice: impl Into<Cow<'static, str>>, tx: &mut Tx) {
+        let notice = notice.into();
+        // It leaves by itself, out of the way of a screen reader too.
+        tx.announce(&*notice, LiveRegion::Polite);
         self.notice = Some(notice);
         self.notice_until = tx.clock() + motion::NOTICE;
         tx.wake_at(self.notice_until);

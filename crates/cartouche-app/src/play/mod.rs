@@ -167,6 +167,11 @@ impl Play {
         play
     }
 
+    /// The name the library gives it, instead of its file's.
+    pub(crate) fn set_title(&mut self, title: &str) {
+        self.title = title.to_owned();
+    }
+
     /// Whether time passes in the game.
     pub(crate) fn runs(&self) -> bool {
         !self.away && matches!(self.mode, Mode::Playing | Mode::Measuring(_))

@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use rune::{SvgRasterOptions, encode_jpeg_rgb8, encode_png_rgba8, svg_rgba_with_options};
 
-use crate::library::{Console, Game, Library};
+use crate::library::{Console, Game, Library, Place};
 use crate::theme;
 
 /// How many covers the measure scrolls through.
@@ -84,6 +84,8 @@ pub fn few(cache: &Path) -> io::Result<Library> {
         let cover = folder.join(format!("few-{i:02}.jpg"));
         draw(&cover, title, console, motif, colours)?;
         games.push(Game {
+            key: None,
+            place: Place::OnDevice(None),
             title: title.into(),
             console,
             cover: Some(cover),
@@ -116,6 +118,8 @@ pub fn many(cache: &Path, mut drawn: impl FnMut(usize)) -> io::Result<Library> {
         let cover = folder.join(format!("many-{i:03}.jpg"));
         draw(&cover, &title, console, motif, colours)?;
         games.push(Game {
+            key: None,
+            place: Place::OnDevice(None),
             title,
             console,
             cover: Some(cover),

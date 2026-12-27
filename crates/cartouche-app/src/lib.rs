@@ -1,50 +1,68 @@
 //! Cartouche's interface, drawn with Rune: the same screens on Android, Linux, Windows and macOS.
 
+pub mod covers;
+mod home;
+pub mod invented;
+pub mod layout;
+pub mod library;
+mod measure;
 mod platform;
-mod screen;
 pub mod strings;
+mod theme;
 pub mod update;
+mod view;
 
-use rune::{App, AppSpec};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
 
+use rune::{App, AppSpec, ColorScheme, dirs::AppDirs};
+
+pub use home::{Source, State};
 use update::Updates;
 
 /// Android has it in its manifest too; Linux shows it as the window's `app_id`.
 const APP_ID: &str = "org.cartouche.app";
 
-/// What the screens show.
-#[derive(Default)]
-pub struct State {
-    /// None where the app does not update itself: on a computer, or in a local build.
-    updates: Option<Updates>,
+/// The app, not started: `run` opens its window, a test plays it without one.
+pub fn app(source: Source) -> App<State> {
+    app_with(source, None)
 }
 
-/// The app, not started: `run` opens its window, a test plays it without one.
-pub fn app(updates: Option<Updates>) -> App<State> {
+/// The same, which says when a newer version is out. Not on a computer, nor in a local build.
+pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
+    let recorder = Rc::new(RefCell::new(measure::Recorder::default()));
+    let (encoded, presented) = (recorder.clone(), recorder.clone());
     let spec = AppSpec {
-        setup: Some(|state: &mut State, waker| {
-            if let Some(updates) = &state.updates {
-                updates.set_waker(waker);
-            }
-        }),
-        poll: Some(|state: &mut State, _, _| {
-            state.updates.as_ref().is_some_and(Updates::take_changed)
-        }),
+        min_size: Some((400.0, 400.0)),
+        fonts: theme::FONTS,
+        families: theme::FAMILIES,
+        setup: Some(State::setup),
+        poll: Some(State::poll),
+        on_key: Some(State::key),
         ..AppSpec::new(
             strings::APP_NAME,
             (1280.0, 800.0),
-            State::default,
-            screen::view,
+            || unreachable!("the state is given"),
+            view::view,
         )
     };
-    spec.with_state(State { updates })
+    spec.with_state(State::new(source, recorder, updates))
+        // The app is dark whatever the system is: Android would otherwise put dark icons on it.
+        .color_scheme(ColorScheme::Dark)
+        .on_frame_encoded(move |frame| encoded.borrow_mut().encoded(frame))
+        .on_frame_presented(move |frame| presented.borrow_mut().presented(frame))
+        .settle_ready(Duration::from_secs(60), State::is_settled)
 }
 
 pub fn run() {
     rune::set_app_id(APP_ID);
+    // Until the library is there (#9), the app shows invented games.
+    let cache =
+        AppDirs::new(APP_ID).map_or_else(std::env::temp_dir, |dirs| dirs.cache().to_path_buf());
     let updates = platform::updates();
     if let Some(updates) = &updates {
         updates.start();
     }
-    app(updates).run();
+    app_with(Source::Invented { cache }, updates).run();
 }

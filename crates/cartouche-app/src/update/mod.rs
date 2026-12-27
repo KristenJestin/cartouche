@@ -6,7 +6,6 @@
 
 mod releases;
 mod version;
-mod view;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +18,6 @@ use serde::{Deserialize, Serialize};
 
 pub use releases::Release;
 pub use version::Version;
-pub use view::view;
 
 /// GitHub's list of releases, the newest first.
 pub const RELEASES: &str =

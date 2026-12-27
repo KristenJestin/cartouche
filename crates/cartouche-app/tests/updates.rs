@@ -7,11 +7,12 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use cartouche_app::app;
+use cartouche_app::library::{Console, Game, Library};
 use cartouche_app::update::{Installer, Place, Step, Updates, Version};
-use rune::Env;
+use cartouche_app::{Source, State, app_with, strings};
+use rune::{Env, Runtime};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -427,28 +428,81 @@ fn an_update_never_touches_the_files_of_the_player() {
     );
 }
 
-#[test]
-fn the_screen_offers_the_update_and_the_switch() {
-    let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.5"]);
-    let updates = phone.open("0.1.0-beta.4");
-    reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
+/// The home of an empty library, or of one game, at the size of a phone.
+fn home(updates: Option<Updates>, games: usize) -> Runtime<State> {
+    let game = Game {
+        title: "Made up".to_owned(),
+        console: Console::ALL[0],
+        cover: None,
+        last_played: Some(SystemTime::now()),
+        picture: None,
+    };
+    let library = Source::Library(Library::new(vec![game; games]));
+    let mut screen = app_with(library, updates).headless_runtime(PHONE, Env::default());
+    frames(&mut screen);
+    screen
+}
 
-    let mut screen = app(Some(updates.clone())).headless_runtime((400.0, 800.0), Env::default());
-    screen.frame(0.0);
-    assert!(screen.find("update-line").is_some());
-    screen.click("update-betas");
-    assert!(!updates.betas());
-    updates.set_betas(true);
-    reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
-    screen.frame(0.1);
-    screen.click("update-install");
-    until("installation", || phone.handed().len() == 1);
+/// Long enough for every animation to end.
+fn frames(screen: &mut Runtime<State>) {
+    for _ in 0..60 {
+        screen.frame(1.0 / 60.0);
+    }
+}
+
+const PHONE: (f32, f32) = (360.0, 800.0);
+
+#[test]
+fn the_home_offers_the_update_and_the_switch() {
+    for games in [0, 1] {
+        let phone = Phone::new();
+        phone.server.publish(&["v0.1.0-beta.12"]);
+        let updates = phone.open("0.1.0-beta.4");
+        let offered = Step::Offered(version("0.1.0-beta.12"));
+        reaches(&updates, &offered);
+
+        let mut screen = home(Some(updates.clone()), games);
+        let button = screen.find_by_role("button", strings::UPDATE_INSTALL);
+        let line = button.expect("no button").rect;
+        assert!(
+            line[0] >= 0.0 && line[0] + line[2] <= PHONE.0,
+            "it is cut: {line:?}"
+        );
+        screen.click("betas");
+        assert!(!updates.betas());
+        frames(&mut screen);
+        assert_eq!(screen.find("update"), None);
+        updates.set_betas(true);
+        reaches(&updates, &offered);
+        frames(&mut screen);
+        screen.click("update-install");
+        until("installation", || phone.handed().len() == 1);
+    }
+}
+
+#[test]
+fn the_offer_leaves_the_buttons_of_the_last_game_free() {
+    let phone = Phone::new();
+    phone.server.publish(&["v0.1.0-beta.12"]);
+    let updates = phone.open("0.1.0-beta.4");
+    reaches(&updates, &Step::Offered(version("0.1.0-beta.12")));
+    for window in [PHONE, (PHONE.1, PHONE.0), (1280.0, 800.0)] {
+        let mut screen = home(Some(updates.clone()), 1);
+        screen.set_viewport(window, 1.0);
+        frames(&mut screen);
+        let rect = |name| screen.find_by_role("button", name).unwrap().rect;
+        let (saves, install) = (rect(strings::EARLIER_SAVES), rect(strings::UPDATE_INSTALL));
+        let words = screen.find("update").unwrap().0 * 2.0 - (install[0] + install[2]);
+        assert!(
+            saves[0] + saves[2] <= words || saves[1] + saves[3] <= install[1],
+            "in {window:?} the offer, from {words}, covers {saves:?}"
+        );
+    }
 }
 
 #[test]
 fn an_app_that_does_not_update_itself_shows_nothing_about_it() {
-    let mut screen = app(None).headless_runtime((400.0, 800.0), Env::default());
-    screen.frame(0.0);
-    assert_eq!(screen.find("update-betas"), None);
+    let screen = home(None, 1);
+    assert_eq!(screen.find("betas"), None);
+    assert_eq!(screen.find("update"), None);
 }

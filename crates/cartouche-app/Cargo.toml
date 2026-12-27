@@ -17,7 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 cartouche-core.workspace = true
-rune.workspace = true
+# jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
+rune = { workspace = true, features = ["jpeg-encode", "svg-text"] }
 # The updates (`src/update`): GitHub's list of releases, the download and its sum.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

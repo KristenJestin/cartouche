@@ -3,6 +3,9 @@
 
 use std::time::{Duration, Instant};
 
+use cartouche_app::Source;
+use cartouche_app::library::Library;
+
 const PATIENCE: Duration = Duration::from_secs(60);
 
 fn opened() -> bool {
@@ -12,7 +15,7 @@ fn opened() -> bool {
 }
 
 fn main() {
-    let app = cartouche_app::app(None);
+    let app = cartouche_app::app(Source::Library(Library::default()));
     let handle = app.handle();
     let start = Instant::now();
     std::thread::spawn(move || {

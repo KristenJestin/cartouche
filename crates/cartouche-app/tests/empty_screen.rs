@@ -14,14 +14,14 @@ fn assert_near(actual: Option<(f32, f32)>, expected: (f32, f32)) {
 
 #[test]
 fn the_empty_screen_shows_the_name_of_the_app() {
-    let mut runtime = app().headless_runtime(PORTRAIT, Env::default());
+    let mut runtime = app(None).headless_runtime(PORTRAIT, Env::default());
     runtime.frame(0.0);
     assert_near(runtime.find("app-name"), (200.0, 400.0));
 }
 
 #[test]
 fn the_empty_screen_lays_itself_out_again_after_a_rotation() {
-    let mut runtime = app().headless_runtime(PORTRAIT, Env::default());
+    let mut runtime = app(None).headless_runtime(PORTRAIT, Env::default());
     // The camera is at the top of the phone, then on its left side once the phone is turned.
     runtime.set_safe_area([40.0, 0.0, 0.0, 0.0]);
     runtime.frame(0.0);

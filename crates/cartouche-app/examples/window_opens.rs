@@ -12,7 +12,7 @@ fn opened() -> bool {
 }
 
 fn main() {
-    let app = cartouche_app::app();
+    let app = cartouche_app::app(None);
     let handle = app.handle();
     let start = Instant::now();
     std::thread::spawn(move || {

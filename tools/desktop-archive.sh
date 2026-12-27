@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Builds the desktop program of this machine's system and packs it with the emulators and the
+# licences into target/archive/cartouche-<version>-<system>.tar.gz, or .zip on Windows.
+#   tools/desktop-archive.sh <version>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=${1:?desktop-archive.sh: the version is the argument}
+
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64) system=linux-x86_64 suffix='' ;;
+  Darwin-arm64) system=macos-arm64 suffix='' ;;
+  MINGW*-x86_64 | MSYS*-x86_64) system=windows-x86_64 suffix=.exe ;;
+  *) echo "Cartouche has no build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+esac
+
+cargo build --release --locked -p cartouche-app --bin cartouche
+tools/fetch-cores.sh "$system"
+
+name=cartouche-$version-$system
+rm -rf target/archive
+stage=target/archive-stage/$name
+rm -rf target/archive-stage
+mkdir -p target/archive "$stage/cores"
+cp "${CARGO_TARGET_DIR:-target}/release/cartouche$suffix" "$stage/"
+cp "cores/$system/"* "$stage/cores/"
+tools/licences.sh "$stage/licenses"
+if [ "$system" = windows-x86_64 ]; then
+  archive=$name.zip
+  (cd target/archive-stage && 7z a -bso0 "../archive/$archive" "$name")
+else
+  archive=$name.tar.gz
+  tar -C target/archive-stage -czf "target/archive/$archive" "$name"
+fi
+echo "target/archive/$archive: $(du -h "target/archive/$archive" | cut -f1)"

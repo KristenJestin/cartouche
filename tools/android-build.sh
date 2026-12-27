@@ -2,6 +2,8 @@
 # Builds the Android app, both processors in one APK signed with a debug key, into target/apk, and
 # checks that its libraries load on phones with 16 KB memory pages.
 #   tools/android-build.sh
+# CARTOUCHE_VERSION is the version it says (tools/version.sh); without it, or with `0.0.0-local`, the
+# app looks for no update.
 # Needs ANDROID_HOME with the versions below, the Rust targets aarch64-linux-android and
 # x86_64-linux-android, a JDK and kotlinc.
 set -euo pipefail
@@ -11,6 +13,10 @@ NDK=29.0.14206865
 PLATFORM=36
 BUILD_TOOLS=36.0.0
 : "${ANDROID_HOME:?the Android SDK}"
+
+version=${CARTOUCHE_VERSION:-0.0.0-local}
+code=1
+if [ "$version" != 0.0.0-local ]; then code=$(tools/version-code.sh "$version"); fi
 
 # Rune's own packager, at the commit the app is pinned to.
 rev=$(sed -n 's/^rune = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
@@ -22,19 +28,37 @@ if [ ! -x "$cli/bin/rune" ]; then
     --target-dir target/rune-cli-build rune-cli
 fi
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+# The version goes into a copy of the manifest: the committed one never changes.
+sed -e "s/android:versionCode=\"[^\"]*\"/android:versionCode=\"$code\"/" \
+  -e "s/android:versionName=\"[^\"]*\"/android:versionName=\"$version\"/" \
+  crates/cartouche-app/android/AndroidManifest.xml > "$work/AndroidManifest.xml"
+
 out=target/apk
 rm -rf "$out"
 # --strip symbols: the packaged libraries lose their symbols, the ones in target/ keep them.
 "$cli/bin/rune" android build --release -p cartouche-app --abi arm64-v8a,x86_64 --strip symbols \
-  --ndk "$ANDROID_HOME/ndk/$NDK" --compile-sdk "$PLATFORM" --out-dir "$out"
-apk=$(ls "$out"/*.apk)
+  --ndk "$ANDROID_HOME/ndk/$NDK" --compile-sdk "$PLATFORM" --out-dir "$out" \
+  --android-manifest "$work/AndroidManifest.xml"
+apk=$(realpath "$out"/*.apk)
+
+badging=$("$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2" dump badging "$apk")
+case "$badging" in
+  *"versionCode='$code' versionName='$version'"*) ;;
+  *) echo "$apk: it does not say $version ($code)" >&2; exit 1 ;;
+esac
+
+# The licences travel with the emulators they are about. Added before the cores, whose script
+# signs the APK again.
+tools/licences.sh "$work/assets/licenses"
+(cd "$work" && zip -q -r "$apk" assets)
 
 # 16 KB pages: the libraries aligned in the APK, and their segments aligned in each library.
 "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk" ||
   { echo "$apk: a library is not aligned to 16 KB in the APK" >&2; exit 1; }
 readelf=$(ls "$ANDROID_HOME/ndk/$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)
-libs=$(mktemp -d)
-trap 'rm -rf "$libs"' EXIT
+libs=$work/libs
 unzip -q "$apk" 'lib/*' -d "$libs"
 for abi in arm64-v8a x86_64; do
   lib=$libs/lib/$abi/libcartouche_app.so
@@ -43,4 +67,4 @@ for abi in arm64-v8a x86_64; do
     [ $((align)) -ge 16384 ] || { echo "$abi: a segment is aligned to $align, not 16 KB" >&2; exit 1; }
   done
 done
-echo "$apk: $(du -h "$apk" | cut -f1), arm64-v8a and x86_64, aligned to 16 KB"
+echo "$apk: $version ($code), $(du -h "$apk" | cut -f1), arm64-v8a and x86_64, aligned to 16 KB"

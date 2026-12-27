@@ -1,0 +1,13 @@
+[package]
+name = "cartouche-fake-core"
+description = "A libretro core that plays a script instead of a game, for the tests."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: what the tests load. rlib: what lets cargo build it as a dependency.
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false

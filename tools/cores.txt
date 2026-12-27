@@ -1,0 +1,28 @@
+# The emulators inside Cartouche: libretro cores, fetched by tools/fetch-cores.sh into cores/ and
+# never committed.
+#
+#   core <core> <version> <licence> <source of that version>
+#   file <system> <core> <sha256 of the library> <address of the zip that holds it>
+#
+# The sha256 is the library's, not the zip's: libretro's buildbot zips its cores again every day,
+# but builds the same bytes as long as the core's source does not move. When it moves, the address
+# gives another library and the script refuses it: a new version is pinned here, on purpose, never
+# taken by itself.
+#
+# mGBA has no other address: it publishes no libretro core of its own. melonDS DS does, at addresses
+# that never change, and they are used everywhere but on Android, where its library is not aligned
+# for phones with 16 KB memory pages and the buildbot's is.
+
+core mgba 0.11-199-0756cfb MPL-2.0 https://github.com/libretro/mgba/tree/0756cfb071bf1031b60777cfa02efa360a015c32
+core melondsds 1.4.0 GPL-3.0 https://github.com/JesseTG/melonds-ds/tree/v1.4.0
+
+file android-arm64-v8a mgba a1ff030b245016dea59a8cb56d56d7810491af07bc11a1b20ac4dce2908194be https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/mgba_libretro_android.so.zip
+file android-arm64-v8a melondsds 9915df9386e7dec21ef1a9584e56d1fb1386ff60e5cc3b5ea411b5926a02d8a0 https://buildbot.libretro.com/nightly/android/latest/arm64-v8a/melondsds_libretro_android.so.zip
+file android-x86_64 mgba 712643e18990e6e9d8e4d61b2444f89567a4a2aeb1f4faed7cfb6cc77ca8a8b2 https://buildbot.libretro.com/nightly/android/latest/x86_64/mgba_libretro_android.so.zip
+file android-x86_64 melondsds bcac4ee630ff57a271987c4f20ee6d2b565813e58a69d140c28dd7487e6cf97a https://buildbot.libretro.com/nightly/android/latest/x86_64/melondsds_libretro_android.so.zip
+file linux-x86_64 mgba 05bae7caf34760145239c315947a9c982780ea90e824a1017a965f9b1efc080a https://buildbot.libretro.com/nightly/linux/x86_64/latest/mgba_libretro.so.zip
+file linux-x86_64 melondsds 45a16c30e223817407789af26ecd965dcb306f7b74b30b89c93755b477361822 https://github.com/JesseTG/melonds-ds/releases/download/v1.4.0/melondsds_libretro-linux-x86_64-Release.zip
+file windows-x86_64 mgba 8d58941ccc4503c624f1ca5f5a93257caa7b9a7e1c0b0109fbc12dba1815d4d9 https://buildbot.libretro.com/nightly/windows/x86_64/latest/mgba_libretro.dll.zip
+file windows-x86_64 melondsds c7e6b58c667075a2a9868f2c3ba7a98e24200410a6da3051a7c555f1f0eef8ef https://github.com/JesseTG/melonds-ds/releases/download/v1.4.0/melondsds_libretro-win32-x86_64-Release.zip
+file macos-arm64 mgba 66cceab1b4b0f818e2a9076afb8a60143ba6cfa3a279e8369f03f225c281d254 https://buildbot.libretro.com/nightly/apple/osx/arm64/latest/mgba_libretro.dylib.zip
+file macos-arm64 melondsds c9016579c5c22be199f278785257b008f7715464cefd43e1da86cbbb9fd32d48 https://github.com/JesseTG/melonds-ds/releases/download/v1.4.0/melondsds_libretro-macos-arm64-Release.zip

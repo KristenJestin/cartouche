@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use cartouche_input::Store;
 use cartouche_library::Error;
 use rune::{
     Key, KeyEvent, LiveRegion, NetworkStatus, PhysicalInput, ScrollPos, TextEdit, Tx, Waker,
 };
 
 use crate::add::Add;
+use crate::controls::Controls;
 use crate::covers::Covers;
 use crate::games::Games;
 use crate::invented;
@@ -121,6 +123,8 @@ pub struct State {
     pub(crate) many_ready: Arc<AtomicUsize>,
     pub(crate) recorder: Rc<RefCell<Recorder>>,
 
+    pub(crate) controls: Controls,
+
     /// `None`: this app cannot play.
     machine: Option<Machine>,
     /// The game being played, when it is one of the library.
@@ -195,6 +199,7 @@ impl State {
             many_arriving: Arriving::default(),
             many_ready: Arc::default(),
             recorder,
+            controls: Controls::new(Store::in_memory()),
             machine: None,
             played_key: None,
             first: None,
@@ -202,6 +207,7 @@ impl State {
     }
 
     pub(crate) fn with_machine(mut self, machine: Machine, first: Option<PathBuf>) -> Self {
+        self.controls = Controls::new(Store::open(machine.folders.data.join("keys.json")));
         (self.machine, self.first) = (Some(machine), first);
         self
     }
@@ -213,7 +219,8 @@ impl State {
         };
         // One game at a time: the one before ends first.
         self.screen = Screen::Home;
-        let play = Play::new(file, machine, waker.clone(), self.recorder.clone());
+        let mut play = Play::new(file, machine, waker.clone(), self.recorder.clone());
+        play.set_gamepad(self.controls.pads.any());
         self.screen = Screen::Play(Box::new(play));
         self.tell_updates(true);
         tx.set_keep_awake(true);
@@ -236,17 +243,53 @@ impl State {
         let Screen::Play(play) = &mut self.screen else {
             return;
         };
-        match what(play) {
-            Then::Nothing => tx.live_only(),
+        let then = what(play);
+        if then == Then::Nothing {
+            tx.live_only();
+        }
+        self.after(then, tx);
+    }
+
+    pub(crate) fn after(&mut self, then: Then, tx: &mut Tx) {
+        match then {
+            Then::Nothing => {}
             Then::Redraw => self.played(tx),
             Then::Close => self.close_game(tx),
         }
     }
 
+    /// A key of the keyboard, during a game. Returns whether it is one of the game's.
     pub(crate) fn play_key(&mut self, input: &PhysicalInput) -> bool {
-        match &mut self.screen {
-            Screen::Play(play) => play.key(input),
-            _ => false,
+        self.controls.see(input);
+        let Screen::Play(play) = &mut self.screen else {
+            return false;
+        };
+        match input {
+            PhysicalInput::Key {
+                key,
+                pressed,
+                mods,
+                repeat,
+                ..
+            } => {
+                let Some((name, action)) = self.controls.of_key(*key) else {
+                    return false;
+                };
+                // With one of these the key is a shortcut of the app or of the system.
+                let shortcut = mods.ctrl || mods.alt || mods.logo;
+                if !pressed {
+                    play.release(play::From::Keyboard, name);
+                } else if !repeat && !shortcut {
+                    self.controls.by_pad = false;
+                    play.press(play::From::Keyboard, name, action);
+                }
+                play.runs()
+            }
+            PhysicalInput::FocusLost => {
+                play.release_keyboard();
+                false
+            }
+            PhysicalInput::Modifiers(_) => false,
         }
     }
 
@@ -260,7 +303,7 @@ impl State {
         } else {
             play::view::RESUME
         };
-        tx.focus_when_shown(key, false);
+        tx.focus_when_shown(key, self.controls.by_pad && !runs);
     }
 
     pub(crate) fn close_game(&mut self, tx: &mut Tx) {
@@ -271,6 +314,9 @@ impl State {
             self.screen = Screen::Home;
             // For what the games became meanwhile.
             tx.wake_after(Duration::ZERO);
+            if self.controls.pads.any() {
+                tx.focus_when_shown("resume", self.controls.by_pad);
+            }
             self.tell_updates(false);
             tx.set_keep_awake(false);
             if failed {
@@ -326,11 +372,7 @@ impl State {
             self.say(strings::SAVE_FAILED, tx);
             return true;
         }
-        match then {
-            Then::Nothing => {}
-            Then::Redraw => self.played(tx),
-            Then::Close => self.close_game(tx),
-        }
+        self.after(then, tx);
         then != Then::Nothing
     }
 
@@ -404,6 +446,7 @@ impl State {
             tx.scroll_to_y(RESULTS, 0.0);
             changed = true;
         }
+        changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
         changed | self.poll_measure(now, tx)
     }
@@ -464,6 +507,9 @@ impl State {
     }
 
     pub(crate) fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.controls.screen.is_some() {
+            return false;
+        }
         match (&key.key, &self.screen) {
             (Key::Text(text), Screen::Home) if text == "/" => {
                 self.open_search(tx);

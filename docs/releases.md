@@ -85,7 +85,7 @@ a new archive.
 
 | System | Needs | At first launch |
 |---|---|---|
-| Linux x86_64 | glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39. The program starts from glibc 2.35, but the DS emulator does not | nothing |
+| Linux x86_64 | glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39. The program starts from glibc 2.35, but the DS emulator does not. `libudev`, which systemd brings | nothing |
 | Windows x86_64 | Windows 10 or 11 (tried on GitHub's servers only) | "Windows protected your PC": "More info", then "Run anyway" |
 | macOS, Apple silicon | built and tried on macOS 15. Intel Macs are not supported | "Apple could not verify…": see below |
 

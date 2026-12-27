@@ -1,6 +1,6 @@
 //! What the play screen draws.
 
-use cartouche_core::layout::{Button, Part, Rect};
+use cartouche_core::layout::{Button, Console, Part, Rect};
 use rune::tok::TextStyle;
 use rune::{
     BackGestureEvent, Color, Cx, Drag, El, Icon, ImageFilter, Phase, PhysicalInput, SurfaceFit,
@@ -9,6 +9,7 @@ use rune::{
 
 use super::measure::{Case, Figures};
 use super::{Mode, Play};
+use crate::controls::CHANGE_KEYS_IN_GAME;
 use crate::home::State;
 use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
@@ -31,6 +32,7 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
             // The first word decides whose finger it is, to its end.
             let ours = event.phase != TouchPhase::Started || s.plays();
             if ours {
+                s.controls.by_pad = false;
                 s.playing(tx, |play| play.touch(&event));
             }
             ours
@@ -80,6 +82,10 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
                     .fill(colour::touch_menu()),
             });
         }
+    }
+
+    if play.gamepad && play.console == Some(Console::Ds) {
+        screen = screen.child(pointer(play));
     }
 
     if let Some(error) = play.failure() {
@@ -206,6 +212,19 @@ fn dpad(play: &Play, place: Rect) -> El {
         .children(arrow(&icons::RIGHT, Button::Right))
 }
 
+/// The stylus of the right stick.
+fn pointer(play: &Play) -> El {
+    el().key("pointer")
+        .absolute(0.0, 0.0)
+        .size(size::POINTER, size::POINTER)
+        .radius(size::POINTER / 2.0)
+        .fill(colour::accent().alpha(0.35))
+        .border(2.0, colour::accent())
+        .inert()
+        .live_offset(&play.pointer.place)
+        .live_opacity(&play.pointer.light)
+}
+
 fn veil((width, height): (f32, f32)) -> El {
     el().key("veil")
         .absolute(0.0, 0.0)
@@ -295,6 +314,10 @@ fn sheet(play: &Play, window: (f32, f32), [_, _, bottom, _]: [f32; 4]) -> El {
         .child(
             wide_button(RESUME, strings::RESUME_GAME, true)
                 .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::resume)),
+        )
+        .child(
+            wide_button(CHANGE_KEYS_IN_GAME, strings::CHANGE_KEYS, false)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_keys(tx)),
         )
         .child(
             wide_button("leave-game", strings::LEAVE_GAME, false)

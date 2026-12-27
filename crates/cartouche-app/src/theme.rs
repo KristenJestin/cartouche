@@ -168,6 +168,11 @@ pub(crate) mod size {
     pub(crate) const BADGE_EDGE: f32 = 6.0;
     pub(crate) const PROGRESS: f32 = 4.0;
 
+    /// The screen of the keys: two columns of lines from this width on.
+    pub(crate) const TWO_COLUMNS: f32 = 640.0;
+    /// The stylus moved by a stick.
+    pub(crate) const POINTER: f32 = 16.0;
+
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;
     pub(crate) const RING_OFFSET: f32 = 3.0;
@@ -188,6 +193,13 @@ pub(crate) mod motion {
     /// Something is awaited.
     pub(crate) const BREATHES: &[Beat] =
         &[Beat::new(0.0), Beat::new(0.8).opacity(0.45), Beat::new(1.6)];
+    /// A direction held on a gamepad moves again after the first, then after each of the others.
+    pub(crate) const HELD_FIRST: f64 = 0.4;
+    pub(crate) const HELD_NEXT: f64 = 0.1;
+    /// How long a new key is awaited.
+    pub(crate) const KEY_AWAITED: f64 = 5.0;
+    /// The stylus of the right stick is seen this long after it moved.
+    pub(crate) const POINTER: f64 = 3.0;
     /// A notice stays this long, in seconds.
     pub(crate) const NOTICE: f64 = 2.5;
 
@@ -248,6 +260,10 @@ pub(crate) mod icon {
     pub(crate) static CLOCK: Icon = line(
         "clock",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></g>"#,
+    );
+    pub(crate) static KEYS: Icon = line(
+        "keys",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 6.5h9a5 5 0 0 1 4.9 4.1l.9 4.7a2.4 2.4 0 0 1-4.2 1.9L16 14.5H8l-2.1 2.7a2.4 2.4 0 0 1-4.2-1.9l.9-4.7a5 5 0 0 1 4.9-4.1z"/><path d="M8.5 9v3M7 10.5h3M15.5 9.5h.01M17.5 11.5h.01"/></g>"#,
     );
     pub(crate) static MENU: Icon = line(
         "menu",

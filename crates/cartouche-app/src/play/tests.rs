@@ -1,6 +1,8 @@
 //! The play screen, without a window, with a core that plays a script and writes down what
 //! reaches it (`cartouche-emu/tests/fake-core`). No sound output is ever opened but a fake one.
 
+mod gamepad;
+
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};

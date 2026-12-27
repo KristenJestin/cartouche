@@ -8,6 +8,8 @@ import android.content.IntentFilter
 import android.content.pm.PackageInstaller
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import dev.rune.RuneActivity
 import java.io.File
 
@@ -19,7 +21,13 @@ class CartoucheActivity : RuneActivity() {
         Updates.start(applicationContext)
         super.onCreate(savedInstanceState)
         Play.created(this)
+        Gamepads.created(applicationContext)
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent) = Gamepads.key(event) || super.dispatchKeyEvent(event)
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent) =
+        Gamepads.motion(event) || super.dispatchGenericMotionEvent(event)
 
     override fun onDestroy() {
         Play.destroyed(this)

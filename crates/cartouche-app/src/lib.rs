@@ -1,6 +1,7 @@
 //! Cartouche's interface, drawn with Rune: the same screens on Android, Linux, Windows and macOS.
 
 mod add;
+mod controls;
 pub mod covers;
 mod games;
 mod home;
@@ -79,6 +80,7 @@ fn started(
     }
     spec.with_state(state)
         .on_visibility(State::seen)
+        .on_focus(State::listens)
         .on_quit(State::quit)
         .on_network_change(State::network_changed)
         .on_save_state(State::to_find_again)
@@ -116,5 +118,8 @@ pub fn run() {
     if let Some(updates) = &updates {
         updates.start();
     }
-    app_that_plays(Source::Games(games), updates, machine, game).run();
+    let app = app_that_plays(Source::Games(games), updates, machine, game);
+    let state = app.handle();
+    platform::gamepads(move |event| state.update_if(|state, tx| state.gamepad(event, tx)));
+    app.run();
 }

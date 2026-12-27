@@ -18,6 +18,7 @@ path = "src/main.rs"
 [dependencies]
 cartouche-core.workspace = true
 cartouche-emu = { path = "../cartouche-emu" }
+cartouche-input = { path = "../cartouche-input" }
 cartouche-library.workspace = true
 cartouche-romm.workspace = true
 # jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
@@ -35,6 +36,11 @@ jni = { version = "0.21", default-features = false }
 # AAudio, Android's sound, and the hint that keeps its processor fast enough for the game.
 ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-28"] }
 libc = "0.2"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# The gamepads of a computer, which Rune does not read: evdev, Windows.Gaming.Input and IOKit, with
+# SDL's list of where the buttons of each model are.
+gilrs = "0.11"
 
 [dev-dependencies]
 log = "0.4"

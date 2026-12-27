@@ -173,8 +173,8 @@ jobs:
       - uses: ./.github/actions/cores
         with:
           systems: android-arm64-v8a android-x86_64
-      # The app does not use this crate yet: built here, or nothing would say it breaks on Android.
-      - run: cargo check --locked -p cartouche-emu --target aarch64-linux-android --target x86_64-linux-android
+      # The app does not use these crates yet: built here, or nothing would say they break on Android.
+      - run: cargo check --locked -p cartouche-emu -p cartouche-core --target aarch64-linux-android --target x86_64-linux-android
       - run: tools/android-build.sh
         env:
           CARTOUCHE_VERSION: ${{ needs.version.outputs.version }}
@@ -187,6 +187,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cartouche-debug-key-apk
+          path: target/apk/phone/*.apk
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 5
+      # Both processors, never published: for the emulators of a computer, which are x86_64.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cartouche-debug-key-apk-emulator
           path: target/apk/*.apk
           if-no-files-found: error
           compression-level: 6
@@ -380,7 +388,7 @@ jobs:
           fi
           docs=https://github.com/$GH_REPO/blob/$GITHUB_SHA/docs/releases.md
           {
-            echo "Android 9 or newer: \`cartouche-$VERSION.apk\`. Linux, Windows and macOS: [what each needs, and what it says at first launch]($docs#on-a-computer)."
+            echo "Android 9 or newer, on an arm64 phone: \`cartouche-$VERSION.apk\`. Linux, Windows and macOS: [what each needs, and what it says at first launch]($docs#on-a-computer)."
             echo
             cat changelog.md
           } > notes.md

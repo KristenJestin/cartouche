@@ -2,7 +2,7 @@
 //! are ignored unless asked for, since they need what `tools/fetch-cores.sh` fetches:
 //! `cargo test -p cartouche-emu -- --ignored`.
 
-use super::tests::{Device, Event};
+use super::tests::{Device, Event, Events};
 use super::*;
 use crate::libretro::{DS_OPTIONS, options};
 
@@ -138,6 +138,32 @@ fn the_pinned_cores_play_one_after_the_other() {
         game.engine.load_state(&state, device.now).unwrap();
         game.engine.reset(device.now).unwrap();
         device.play(&mut game, 5);
+    }
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn the_pinned_cores_begin_from_a_state_with_the_save_of_its_time() {
+    let device = Device::new();
+    for (name, rom) in [("a.gba", gba_rom()), ("a.nds", ds_rom())] {
+        let setup = with_pinned_core(&device, name, &rom);
+        let mut first = device.start(setup.clone());
+        let engine = &mut first.engine;
+        // melonDS DS gives this program no save memory: only the beginning is checked then.
+        if let Some(memory) = engine.core.save_memory() {
+            memory[1..5].copy_from_slice(b"then");
+        }
+        let state = engine.state().unwrap();
+        drop(first);
+        let events = Events::nowhere();
+        let mut engine =
+            Engine::load_from(setup, Beginning::Snapshot(state.clone()), events).unwrap();
+        if let Some(memory) = engine.core.save_memory() {
+            assert_eq!(memory[1..5], *b"then", "{name}");
+        }
+        println!("{name}: a state of {} bytes", state.data.len());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(device.setup(name).save.parent().unwrap());
     }
 }
 

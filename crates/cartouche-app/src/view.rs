@@ -20,7 +20,7 @@ use crate::library::{Console, Game, Library, Place};
 use crate::measure::Pass;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 use crate::update::{Step, Updates};
-use crate::{invented, strings};
+use crate::{invented, play, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let accent = colour::accent();
@@ -66,6 +66,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Search => root = root.child(search(s, &frame)),
         Screen::Add(add) => root = root.child(add::view::add(s, add, frame.bottom)),
         Screen::Measure(measure) => root = root.child(measured(s, measure, &frame)),
+        Screen::Play(play) => root = root.child(play::view::play(play, cx)),
     }
     if let Some(words) = &s.notice {
         root = root.child(notice(words, safe, (width, height)));
@@ -78,7 +79,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(line),
         );
     }
-    if s.games.is_none() {
+    // Not over a game being played.
+    let takes_files = matches!(s.screen, Screen::Home | Screen::Search | Screen::Add(_));
+    if s.games.is_none() || !takes_files {
         return root;
     }
     if s.is_dropping {
@@ -269,6 +272,7 @@ fn card(s: &State, game: &Game, frame: &Frame, now: SystemTime) -> El {
         .and_then(|at| now.duration_since(at).ok())
         .unwrap_or_default();
     let line = strings::stopped(game.console.short_name(), ago.as_secs());
+    let pressed = game.clone();
     let play = row()
         .key("resume")
         .role("button")
@@ -282,7 +286,7 @@ fn card(s: &State, game: &Game, frame: &Frame, now: SystemTime) -> El {
         .fill(colour::accent())
         .press_fill(colour::accent_pressed())
         .press_scale(motion::PRESSED)
-        .on_press(|s: &mut State, tx: &mut Tx| s.say(strings::NO_PLAY_YET, tx))
+        .on_press(move |s: &mut State, tx: &mut Tx| s.press_game(&pressed, tx))
         .child(icon(&icons::PLAY, size::PLAY_ICON).color(colour::on_accent()))
         .child(
             text(strings::RESUME)

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Android app, both processors in one APK signed with a debug key, into target/apk, and
-# checks that its libraries load on phones with 16 KB memory pages.
+# Builds the Android app and checks that its libraries load on phones with 16 KB memory pages. Both
+# APKs are signed with a debug key: the one in target/apk holds both processors, for the emulators;
+# the one in target/apk/phone holds arm64-v8a only, and is the one published.
 #   tools/android-build.sh
 # CARTOUCHE_VERSION is the version it says (tools/version.sh); without it, or with `0.0.0-local`, the
 # app looks for no update.
@@ -69,3 +70,5 @@ for abi in arm64-v8a x86_64; do
   done
 done
 echo "$apk: $version ($code), $(du -h "$apk" | cut -f1), arm64-v8a and x86_64, aligned to 16 KB"
+
+tools/android-phone-apk.sh "$apk" "$out/phone/$(basename "$apk")" "$ANDROID_HOME/build-tools/$BUILD_TOOLS"

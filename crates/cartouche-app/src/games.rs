@@ -8,8 +8,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime};
 
 use cartouche_library::{
     self as kept, Body, Download, Error, Files, Format, Key, LARGEST, Listing, NewSave, Save,
@@ -427,6 +427,15 @@ impl Games {
         }
         lock(&self.0.pages.state).stopped.insert(*key);
         self.0.pages.is_old();
+    }
+
+    /// Remembers that a game was played until now, on a thread to wait for when the app ends.
+    pub(crate) fn was_played(&self, key: Key) -> Option<JoinHandle<()>> {
+        let library = self.state().library.clone()?;
+        Some(thread::spawn(move || {
+            // Only the order of the home depends on it.
+            let _ = library.set_played(&key, SystemTime::now());
+        }))
     }
 
     /// Copies the files the player picked, one after the other, after those already waiting.

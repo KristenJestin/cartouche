@@ -224,6 +224,8 @@ struct Host {
     draw: bool,
     input: Input,
     played: Played,
+    /// Memory to write the next pictures in.
+    spare: Vec<Vec<u8>>,
     /// The options the core has, with the values each can take, and those of ours it has read.
     /// Only the tests look at them, but they are noted in every build, so that the tests run what
     /// the player does.
@@ -305,8 +307,9 @@ fn pixel_size(format: Format, pitch: usize, width: usize) -> Option<usize> {
     }
 }
 
-/// Rows `first..first + height` of a core's frame, as a picture.
+/// Rows `first..first + height` of a core's frame, as a picture written in `rgba`.
 fn picture(
+    mut rgba: Vec<u8>,
     data: &[u8],
     pitch: usize,
     width: usize,
@@ -314,7 +317,8 @@ fn picture(
     height: usize,
     size: usize,
 ) -> Picture {
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    rgba.clear();
+    rgba.reserve_exact(width * height * 4);
     for row in data.chunks(pitch).skip(first).take(height) {
         let row = &row[..width * size];
         if size == 4 {
@@ -363,7 +367,11 @@ unsafe extern "C" fn video_refresh(
         // last pixel.
         let size = pitch * (height - 1) + width * pixel;
         let data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        let part = |first, height| picture(data, pitch, width, first, height, pixel);
+        let spare = &mut host.spare;
+        let mut part = |first, height| {
+            let memory = spare.pop().unwrap_or_default();
+            picture(memory, data, pitch, width, first, height, pixel)
+        };
         host.played.screens = if system == System::Ds && (width, height) == (DS_WIDTH, 384) {
             vec![part(0, DS_SCREEN), part(DS_SCREEN, DS_SCREEN)]
         } else {
@@ -488,6 +496,7 @@ impl Core {
             draw: true,
             input: Input::default(),
             played: Played::default(),
+            spare: Vec::new(),
             offered: Vec::new(),
             read: Vec::new(),
         };
@@ -559,8 +568,15 @@ impl Core {
         with_host(|host| host.timing).unwrap_or_default()
     }
 
-    pub fn run(&mut self, input: Input, draw: bool) -> Played {
-        with_host(|host| (host.input, host.draw) = (input, draw));
+    /// `spare` gives memory for a picture. It is asked when the pictures of the frame before took
+    /// what there was.
+    pub fn run(&mut self, input: Input, draw: bool, mut spare: impl FnMut() -> Vec<u8>) -> Played {
+        with_host(|host| {
+            (host.input, host.draw) = (input, draw);
+            while draw && host.spare.len() < host.system.screens() {
+                host.spare.push(spare());
+            }
+        });
         // Safety: a game is loaded, for this call and all the ones below.
         unsafe { (self.functions.retro_run)() };
         with_host(|host| std::mem::take(&mut host.played)).unwrap_or_default()
@@ -645,7 +661,7 @@ mod tests {
             (&narrow[..6].to_vec(), 6, Format::Xrgb8888),
         ] {
             let size = pixel_size(format, pitch, 2).unwrap();
-            let picture = picture(data, pitch, 2, 0, 1, size);
+            let picture = picture(Vec::new(), data, pitch, 2, 0, 1, size);
             assert_eq!(picture.rgba, [red, white].concat(), "{format:?}");
         }
     }

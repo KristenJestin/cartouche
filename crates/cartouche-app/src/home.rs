@@ -6,10 +6,13 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cartouche_library::Error;
-use rune::{Key, KeyEvent, LiveRegion, NetworkStatus, ScrollPos, TextEdit, Tx, Waker};
+use rune::{
+    Key, KeyEvent, LiveRegion, NetworkStatus, PhysicalInput, ScrollPos, TextEdit, Tx, Waker,
+};
 
 use crate::add::Add;
 use crate::covers::Covers;
@@ -18,6 +21,7 @@ use crate::invented;
 use crate::layout::{Grid, GridPlace, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
 use crate::measure::{self, Pass, Recorder};
+use crate::play::{self, Machine, Play, Then};
 use crate::strings;
 use crate::theme::motion;
 use crate::update::Updates;
@@ -57,6 +61,7 @@ pub(crate) enum Screen {
     Search,
     Add(Add),
     Measure(Measure),
+    Play(Box<Play>),
 }
 
 pub(crate) enum Measure {
@@ -115,6 +120,13 @@ pub struct State {
     many_arriving: Arriving,
     pub(crate) many_ready: Arc<AtomicUsize>,
     pub(crate) recorder: Rc<RefCell<Recorder>>,
+
+    /// `None`: this app cannot play.
+    machine: Option<Machine>,
+    /// The game being played, when it is one of the library.
+    played_key: Option<cartouche_library::Key>,
+    /// A game to open as soon as the app is up.
+    first: Option<PathBuf>,
 }
 
 /// A place in a list, and the layout the list is at that place in.
@@ -183,7 +195,143 @@ impl State {
             many_arriving: Arriving::default(),
             many_ready: Arc::default(),
             recorder,
+            machine: None,
+            played_key: None,
+            first: None,
         }
+    }
+
+    pub(crate) fn with_machine(mut self, machine: Machine, first: Option<PathBuf>) -> Self {
+        (self.machine, self.first) = (Some(machine), first);
+        self
+    }
+
+    /// Plays the game in this file.
+    pub(crate) fn open_game(&mut self, file: PathBuf, tx: &mut Tx) {
+        let (Some(machine), Some(waker)) = (&self.machine, &self.waker) else {
+            return;
+        };
+        // One game at a time: the one before ends first.
+        self.screen = Screen::Home;
+        let play = Play::new(file, machine, waker.clone(), self.recorder.clone());
+        self.screen = Screen::Play(Box::new(play));
+        self.tell_updates(true);
+        tx.set_keep_awake(true);
+        tx.focus_when_shown(play::view::PLAY, false);
+    }
+
+    /// A new version is never installed over a game being played.
+    fn tell_updates(&self, playing: bool) {
+        if let Some(updates) = &self.updates {
+            updates.set_playing(playing);
+        }
+    }
+
+    pub(crate) fn plays(&self) -> bool {
+        matches!(&self.screen, Screen::Play(play) if play.runs())
+    }
+
+    /// Something happened to the game being played.
+    pub(crate) fn playing(&mut self, tx: &mut Tx, what: impl FnOnce(&mut Play) -> Then) {
+        let Screen::Play(play) = &mut self.screen else {
+            return;
+        };
+        match what(play) {
+            Then::Nothing => tx.live_only(),
+            Then::Redraw => self.played(tx),
+            Then::Close => self.close_game(tx),
+        }
+    }
+
+    pub(crate) fn play_key(&mut self, input: &PhysicalInput) -> bool {
+        match &mut self.screen {
+            Screen::Play(play) => play.key(input),
+            _ => false,
+        }
+    }
+
+    /// The game stopped or went on.
+    fn played(&mut self, tx: &mut Tx) {
+        let runs = self.plays();
+        tx.set_keep_awake(runs);
+        // The keyboard goes where it is of use.
+        let key = if runs {
+            play::view::PLAY
+        } else {
+            play::view::RESUME
+        };
+        tx.focus_when_shown(key, false);
+    }
+
+    pub(crate) fn close_game(&mut self, tx: &mut Tx) {
+        if let Screen::Play(play) = &self.screen {
+            let failed = play.save_failed();
+            self.was_played();
+            self.played_key = None;
+            self.screen = Screen::Home;
+            // For what the games became meanwhile.
+            tx.wake_after(Duration::ZERO);
+            self.tell_updates(false);
+            tx.set_keep_awake(false);
+            if failed {
+                self.say(strings::SAVE_FAILED, tx);
+            }
+        }
+    }
+
+    /// The program ends: the game's save must be on the disk before.
+    pub(crate) fn quit(&mut self, _: &mut Tx) {
+        if matches!(self.screen, Screen::Play(_)) {
+            let written = self.was_played();
+            self.screen = Screen::Home;
+            if let Some(written) = written {
+                let _ = written.join();
+            }
+        }
+    }
+
+    /// The game of the library that is played was, until now: the home resumes the last one.
+    fn was_played(&self) -> Option<JoinHandle<()>> {
+        match (&self.screen, &self.games, self.played_key) {
+            (Screen::Play(play), Some(games), Some(key)) if play.failure().is_none() => {
+                games.was_played(key)
+            }
+            _ => None,
+        }
+    }
+
+    /// The app left the screen, or came back to it.
+    pub(crate) fn seen(&mut self, seen: bool, tx: &mut Tx) {
+        match &self.games {
+            Some(games) if seen => games.is_back(),
+            // The program may be killed from now on.
+            _ => drop(self.was_played()),
+        }
+        if let Screen::Play(play) = &mut self.screen {
+            play.seen(seen);
+            self.played(tx);
+        }
+    }
+
+    fn poll_play(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if let Some(file) = self.first.take() {
+            self.open_game(file, tx);
+            return true;
+        }
+        let Screen::Play(play) = &mut self.screen else {
+            return false;
+        };
+        let then = play.poll(now);
+        if play.save_failed() {
+            self.say(strings::SAVE_FAILED, tx);
+            return true;
+        }
+        match then {
+            Then::Nothing => {}
+            Then::Redraw => self.played(tx),
+            Then::Close => self.close_game(tx),
+        }
+        then != Then::Nothing
     }
 
     pub(crate) fn setup(&mut self, waker: Waker) {
@@ -233,8 +381,12 @@ impl State {
             self.search();
             changed = true;
         }
-        changed |= self.poll_games(tx);
-        changed |= self.poll_add(tx);
+        // What the games become waits for the end of the one being played: nothing builds the view
+        // meanwhile.
+        if !matches!(self.screen, Screen::Play(_)) {
+            changed |= self.poll_games(tx);
+            changed |= self.poll_add(tx);
+        }
         if let Some(covers) = &self.covers {
             let progress = covers.advance(now);
             changed |= progress.arrived;
@@ -252,6 +404,7 @@ impl State {
             tx.scroll_to_y(RESULTS, 0.0);
             changed = true;
         }
+        changed |= self.poll_play(now, tx);
         changed | self.poll_measure(now, tx)
     }
 
@@ -283,14 +436,15 @@ impl State {
                     self.say(strings::SIGN_IN_FIRST, tx);
                 }
             }
+            (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
+                self.open_game(file.clone(), tx);
+                self.played_key = key;
+                if let Screen::Play(play) = &mut self.screen {
+                    play.set_title(&game.title);
+                }
+            }
+            // An invented game.
             _ => self.say(strings::NO_PLAY_YET, tx),
-        }
-    }
-
-    /// The app left the screen, or came back to it.
-    pub(crate) fn seen(&mut self, seen: bool, _: &mut Tx) {
-        if let (true, Some(games)) = (seen, &self.games) {
-            games.is_back();
         }
     }
 

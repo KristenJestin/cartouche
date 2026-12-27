@@ -21,6 +21,12 @@ pub(super) enum Event {
 
 pub(super) struct Events(mpsc::Sender<Event>);
 
+impl Events {
+    pub fn nowhere() -> Events {
+        Events(mpsc::channel().0)
+    }
+}
+
 impl Output for Events {
     fn frame(&mut self, screens: Vec<Picture>) {
         let _ = self.0.send(Event::Frame(screens));
@@ -432,14 +438,16 @@ fn a_reset_never_turns_a_half_written_save_into_a_finished_one() {
     assert!(device.saved().is_empty());
 
     // The game then saves again, over the half: finished at last. What was there is put aside,
-    // since the memory it comes from was never whole.
+    // since the memory it comes from was never whole. So was the half: it could have been whole.
     device.play(&mut game, 450);
     assert_eq!(device.save(), Some(vec![0x5a; 300]));
-    assert_eq!(device.kept(), [whole]);
+    let mut half = whole.clone();
+    half[..100].fill(0x5a);
+    assert_eq!(device.kept(), [half, whole]);
 }
 
 #[test]
-fn a_gba_state_never_turns_a_half_written_save_into_a_finished_one() {
+fn a_state_without_the_save_never_turns_a_half_written_save_into_a_finished_one() {
     let mut device = Device::new();
     let whole = vec![1; 300];
     device.has_save(&whole);
@@ -521,6 +529,68 @@ fn loading_a_state_keeps_a_save_that_was_not_finished_yet() {
     game.engine.load_state(&state, device.now).unwrap();
     assert_eq!(device.kept(), [[0x5a; 8]]);
     assert_eq!(game.engine.core.save_memory().unwrap(), [0xff; 8]);
+}
+
+#[test]
+fn a_reset_keeps_a_save_that_was_not_finished_yet() {
+    let mut device = Device::new();
+    let setup = device.game("a.nds", "save=8\nscreen=ds");
+    let mut game = device.start(setup);
+    game.engine.core.save_memory().unwrap().fill(1);
+    device.play(&mut game, 30);
+    game.engine.reset(device.now).unwrap();
+    game.engine.core.save_memory().unwrap().fill(2);
+    device.play(&mut game, 100);
+    assert_eq!(device.save(), Some(vec![2; 8]));
+    assert_eq!(device.kept(), [[1; 8]]);
+}
+
+#[test]
+fn a_state_refused_halfway_leaves_no_trace_in_the_save() {
+    let mut device = Device::new();
+    device.has_save(&[1; 8]);
+    let setup = device.game("a.nds", "save=8\nscreen=ds");
+    let mut game = device.start(setup);
+    let mut state = game.engine.state().unwrap();
+    state.data.pop();
+    let refused = game.engine.load_state(&state, device.now);
+    assert!(matches!(refused, Err(Error::State)));
+    assert_eq!(game.engine.core.save_memory().unwrap(), [1; 8]);
+    device.play(&mut game, 100);
+    drop(game);
+    assert_eq!(device.save(), Some(vec![1; 8]));
+    assert_eq!(device.unsettled(), None);
+}
+
+#[test]
+fn a_game_that_does_not_start_leaves_its_save_as_it_was() {
+    let device = Device::new();
+    device.has_save(&[1; 8]);
+    let begin = |script: &str, beginning| {
+        let setup = device.game("a.nds", script);
+        Engine::load_from(setup, beginning, Events::nowhere())
+    };
+    let path = device.path("saves/game.sav");
+    let replace = || {
+        let path = path.clone();
+        Beginning::Save(Box::new(move || {
+            crate::replace_save(&mut crate::RealDisk, &path, &[2; 8])
+        }))
+    };
+    // One the emulator refuses, and one that has nowhere to put a save.
+    for script in ["refuse", "screen=ds"] {
+        assert!(begin(script, replace()).is_err());
+        assert_eq!(device.save(), Some(vec![1; 8]), "{script}");
+    }
+    let mut game = begin("save=8\nscreen=ds", replace()).unwrap();
+    assert_eq!(game.core.save_memory().unwrap(), [2; 8]);
+    let mut state = game.state().unwrap();
+    drop(game);
+    state.data.pop();
+    let refused = begin("save=8\nscreen=ds", Beginning::Snapshot(state));
+    assert!(matches!(refused.err(), Some(Error::State)));
+    assert_eq!(device.save(), Some(vec![2; 8]));
+    assert_eq!(device.unsettled(), None);
 }
 
 #[test]
@@ -704,4 +774,48 @@ mod player {
         player.reset().unwrap();
         player.stop().unwrap();
     }
+}
+
+/// An output that gives back the memory of the pictures it was shown.
+#[derive(Default)]
+struct Recycles {
+    free: Vec<Vec<u8>>,
+    seen: Vec<usize>,
+    drawn: Vec<bool>,
+}
+
+impl Output for Recycles {
+    fn frame(&mut self, screens: Vec<Picture>) {
+        for screen in screens {
+            self.seen.push(screen.rgba.as_ptr() as usize);
+            self.free.push(screen.rgba);
+        }
+    }
+    fn sound(&mut self, _: &[i16], _: f64) {}
+    fn saved(&mut self, _: &[u8]) {}
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &io::Error) {}
+    fn spare(&mut self) -> Vec<u8> {
+        self.free.pop().unwrap_or_default()
+    }
+    fn computed(&mut self, _: Duration, drawn: bool) {
+        self.drawn.push(drawn);
+    }
+}
+
+#[test]
+fn pictures_are_written_in_the_memory_the_output_gives_back() {
+    let device = Device::new();
+    let setup = device.game("a.nds", "screen=ds");
+    let mut engine = Engine::load(setup, Recycles::default()).unwrap();
+    let mut now = device.now;
+    while engine.output.drawn.len() < 10 {
+        now += engine.step(now, None, Input::default).unwrap_or_default();
+    }
+    assert_eq!(engine.output.drawn, [true; 10]);
+    let mut seen = engine.output.seen.clone();
+    assert_eq!(seen.len(), 20);
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 2, "two screens, the same memory each time");
 }

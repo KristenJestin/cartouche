@@ -994,6 +994,27 @@ fn a_sign_in_of_a_beta_shares_at_once_and_stays_the_same_player_at_the_next() {
 }
 
 #[test]
+fn the_answer_given_with_a_sign_in_of_a_beta_holds_after_the_next() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let mut device = Device::of(&server, "phone");
+    device.vault = server.signed_in();
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    phone.answers(STAY);
+    phone.until_it_plays();
+    phone.leaves();
+    drop(phone);
+    device.vault = signed_in(&server, fake::DEVICE);
+    let mut phone = device.opens(QUIET);
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE));
+}
+
+#[test]
 fn a_lost_list_of_accounts_gives_nothing_away() {
     let (first, second) = (server_with(SAVES_SOON), server_with(SAVES_SOON));
     let mut device = Device::of(&first, "phone");
@@ -1068,33 +1089,6 @@ fn the_same_save_come_again_later_does_not_skip_where_the_player_left() {
     phone.rests();
     assert!(!phone.shows(TAKE), "it is the save of the game already");
     assert!(phone.last_start().is_some(), "where they left");
-}
-
-#[test]
-fn a_save_made_after_leaving_starts_the_game_even_once_it_came_back_from_the_server() {
-    let server = server_with(QUIET);
-    let device = Device::of(&server, "phone");
-    let mut phone = device.opens(QUIET);
-    phone.opens_the_game();
-    phone.until_it_plays();
-    phone.leaves();
-    // A minute later, the program killed before it could say where the player was.
-    phone.leaves_another_save(0x66);
-    let games = std::fs::read_dir(device.folder.path().join("data/saves")).unwrap();
-    let save = games.flatten().next().unwrap().path().join("game.sav");
-    let save = std::fs::File::options().write(true).open(save).unwrap();
-    save.set_modified(SystemTime::now() + Duration::from_secs(60))
-        .unwrap();
-    drop(phone);
-    drop(device.opens(QUIET));
-    has_made_at(&server, 9, now() + 600, &there(0x66));
-    let mut phone = device.opens(QUIET);
-    let here = phone.list();
-    assert!(here.iter().any(|entry| entry.from.is_some()));
-    phone.screen.click("resume");
-    phone.until_it_plays();
-    assert_eq!(phone.last_start(), None);
-    assert_eq!(phone.save(), Some(there(0x66)));
 }
 
 // The answer.

@@ -585,15 +585,15 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
     let left = entries
         .iter()
         .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving);
-    let is_made_here =
-        |entry: &&Entry| entry.from.is_none() && entry.cause.made_by() == MadeBy::Game;
     if let Some(chosen) = timeline.last_chosen()
         && left.is_none_or(|left| left.order <= chosen.after)
         && let Some(entry) = entries.iter().find(|entry| entry.id == chosen.id)
     {
         // No date is asked: a save made elsewhere has that of another clock.
-        let mut made_here = entries.iter().filter(is_made_here);
-        let has_saved = made_here.any(|entry| entry.order > chosen.after);
+        let has_saved = entries.iter().any(|entry| {
+            let is_ours = entry.from.is_none() && entry.cause.made_by() == MadeBy::Game;
+            is_ours && entry.order > chosen.after
+        });
         let is_there = entry.kind == Kind::Snapshot && !has_saved;
         return is_there.then(|| entry.id.clone());
     }
@@ -602,15 +602,10 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
     let save = entries
         .iter()
         .find(|entry| Some(&entry.id) == save.as_ref());
-    // The same bytes may come from elsewhere at any time, before or after they were made here: that
-    // says nothing of when the game saved.
+    // One that was there before the game was left is not newer, whatever the clock it comes from.
+    // Nor is one that came from elsewhere: the same bytes may come again at any time.
     let is_newer = save.is_some_and(|save| {
-        let mut made_here = entries.iter().filter(is_made_here);
-        made_here.any(|entry| {
-            entry.sha256 == save.sha256
-                && entry.order > left.order
-                && entry.time > left.time + LEAVING
-        })
+        save.from.is_none() && save.order > left.order && save.time > left.time + LEAVING
     });
     (!is_newer).then(|| left.id.clone())
 }

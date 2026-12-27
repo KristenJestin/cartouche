@@ -179,3 +179,26 @@ fn the_right_stick_goes_from_nothing_to_its_end() {
     let end = axis(&mut pads, Axis::RightX, 1.0);
     assert!(matches!(end[..], [Change::RightStick(x, _)] if (x - 1.0).abs() < 1e-6));
 }
+
+#[test]
+fn the_letters_are_by_the_maker_and_by_the_name_when_it_is_lost() {
+    use crate::Letters::{Nintendo, PlayStation, Xbox};
+    let of = |name: &str, vendor| {
+        let device = Device {
+            name: name.into(),
+            vendor,
+            ..Device::default()
+        };
+        device.letters()
+    };
+    assert_eq!(of("Xbox Wireless Controller", 0x045e), Xbox);
+    assert_eq!(of("Xbox Wireless Controller", 0), Xbox);
+    assert_eq!(of("A gamepad nobody knows", 0x1234), Xbox);
+    assert_eq!(of("Wireless Controller", 0), Xbox, "when unsure");
+    assert_eq!(of("Pro Controller", 0x057e), Nintendo);
+    assert_eq!(of("Nintendo Switch Pro Controller", 0), Nintendo);
+    assert_eq!(of("Wireless Controller", 0x054c), PlayStation);
+    assert_eq!(of("DualSense Wireless Controller", 0), PlayStation);
+    // A maker we know the number of is not told apart by what it calls its gamepad.
+    assert_eq!(of("For Nintendo Switch", 0x0f0d), Xbox);
+}

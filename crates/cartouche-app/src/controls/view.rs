@@ -190,7 +190,7 @@ fn one(s: &State, screen: &KeysScreen, action: Action, keys: &[String]) -> El {
     let says = if is_awaited {
         let words = match screen.of {
             Of::Keyboard => strings::PRESS_ON_KEYBOARD,
-            Of::Pad(_) => strings::PRESS_ON_GAMEPAD,
+            Of::Pad(..) => strings::PRESS_ON_GAMEPAD,
         };
         text(words)
             .key("awaited")

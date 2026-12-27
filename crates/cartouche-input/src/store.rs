@@ -7,14 +7,38 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::Keys;
+use crate::{Device, Keys, Letters};
 
 /// Whose keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Of {
     Keyboard,
-    /// All the gamepads of this model ([`Device::model`](crate::Device::model)).
-    Pad(String),
+    /// All the gamepads of this model ([`Device::model`](crate::Device::model)), with what is
+    /// printed on them: their default keys follow it.
+    Pad(String, Letters),
+}
+
+impl Of {
+    pub fn pad(device: &Device) -> Of {
+        Of::Pad(device.model(), device.letters())
+    }
+}
+
+/// The keys of one who changed none.
+struct Standard {
+    keyboard: Keys,
+    xbox: Keys,
+    by_place: Keys,
+}
+
+impl Standard {
+    fn of(&self, of: &Of) -> &Keys {
+        match of {
+            Of::Keyboard => &self.keyboard,
+            Of::Pad(_, Letters::Xbox) => &self.xbox,
+            Of::Pad(_, Letters::Nintendo | Letters::PlayStation) => &self.by_place,
+        }
+    }
 }
 
 pub struct Store {
@@ -23,7 +47,7 @@ pub struct Store {
     /// Only what was changed.
     keyboard: Option<Keys>,
     pads: BTreeMap<String, Keys>,
-    standard: (Keys, Keys),
+    standard: Standard,
     is_unreadable: bool,
 }
 
@@ -33,7 +57,11 @@ impl Store {
             file: None,
             keyboard: None,
             pads: BTreeMap::new(),
-            standard: (Keys::keyboard(), Keys::gamepad()),
+            standard: Standard {
+                keyboard: Keys::keyboard(),
+                xbox: Keys::gamepad(Letters::Xbox),
+                by_place: Keys::gamepad(Letters::PlayStation),
+            },
             is_unreadable: false,
         }
     }
@@ -62,7 +90,12 @@ impl Store {
         let mut pads = BTreeMap::new();
         if let Some(written) = written.get("gamepads") {
             for (model, keys) in written.as_object()? {
-                pads.insert(model.clone(), Keys::read(keys, Keys::gamepad())?);
+                // Every button of the console is written: the default only fills what an
+                // update adds, the same on every gamepad.
+                pads.insert(
+                    model.clone(),
+                    Keys::read(keys, Keys::gamepad(Letters::Xbox))?,
+                );
             }
         }
         (self.keyboard, self.pads) = (keyboard, pads);
@@ -75,28 +108,30 @@ impl Store {
     }
 
     pub fn keys(&self, of: &Of) -> &Keys {
-        match of {
-            Of::Keyboard => self.keyboard.as_ref().unwrap_or(&self.standard.0),
-            Of::Pad(model) => self.pads.get(model).unwrap_or(&self.standard.1),
-        }
+        let changed = match of {
+            Of::Keyboard => self.keyboard.as_ref(),
+            Of::Pad(model, _) => self.pads.get(model),
+        };
+        changed.unwrap_or_else(|| self.standard.of(of))
     }
 
     pub fn is_changed(&self, of: &Of) -> bool {
         match of {
             Of::Keyboard => self.keyboard.is_some(),
-            Of::Pad(model) => self.pads.contains_key(model),
+            Of::Pad(model, _) => self.pads.contains_key(model),
         }
     }
 
     /// `None` goes back to the default. The keys are these from now on, even when an error says
     /// that the file could not be written.
     pub fn set(&mut self, of: &Of, keys: Option<Keys>) -> io::Result<()> {
+        let keys = keys.filter(|keys| keys != self.standard.of(of));
         match (of, keys) {
-            (Of::Keyboard, keys) => self.keyboard = keys.filter(|keys| *keys != self.standard.0),
-            (Of::Pad(model), Some(keys)) if keys != self.standard.1 => {
+            (Of::Keyboard, keys) => self.keyboard = keys,
+            (Of::Pad(model, _), Some(keys)) => {
                 self.pads.insert(model.clone(), keys);
             }
-            (Of::Pad(model), _) => drop(self.pads.remove(model)),
+            (Of::Pad(model, _), None) => drop(self.pads.remove(model)),
         }
         self.write()
     }
@@ -147,7 +182,7 @@ mod tests {
     const UP: Action = Action::Button(Button::Up);
 
     fn model() -> Of {
-        Of::Pad("1234:abcd".into())
+        Of::Pad("1234:abcd".into(), Letters::Nintendo)
     }
 
     fn keys_of(keys: &Keys, action: Action) -> Vec<String> {
@@ -157,7 +192,7 @@ mod tests {
 
     #[test]
     fn every_key_of_the_default_is_a_control_and_does_one_thing() {
-        let keys = Keys::gamepad();
+        let keys = Keys::gamepad(Letters::Nintendo);
         for (action, controls) in keys.all() {
             assert!(!controls.is_empty(), "{action:?}");
             for name in controls {
@@ -171,15 +206,20 @@ mod tests {
     }
 
     #[test]
-    fn a_and_b_are_by_their_place() {
-        let keys = Keys::gamepad();
-        assert_eq!(keys.action("east"), Some(A));
-        assert_eq!(keys.action("south"), Some(B));
+    fn a_button_does_what_is_written_on_it_and_shapes_are_by_their_place() {
+        let places = ["south", "east", "west", "north"];
+        let actions = |letters| {
+            let keys = Keys::gamepad(letters);
+            places.map(|place| keys.action(place).unwrap().name())
+        };
+        assert_eq!(actions(Letters::Xbox), ["a", "b", "x", "y"]);
+        assert_eq!(actions(Letters::Nintendo), ["b", "a", "y", "x"]);
+        assert_eq!(actions(Letters::PlayStation), ["b", "a", "y", "x"]);
     }
 
     #[test]
     fn a_changed_key_does_one_thing_and_no_action_is_left_without_one() {
-        let mut keys = Keys::gamepad();
+        let mut keys = Keys::gamepad(Letters::Nintendo);
         keys.set(A, "south");
         assert_eq!(keys_of(&keys, A), ["south"]);
         assert_eq!(keys_of(&keys, B), ["east"], "the two changed places");
@@ -209,23 +249,26 @@ mod tests {
         let mut store = Store::open(file.clone());
         assert_eq!(store.keys(&model()), &keys);
         assert_eq!(store.keys(&Of::Keyboard), &keyboard);
-        let other = Of::Pad("1234:0001".into());
-        assert_eq!(store.keys(&other), &Keys::gamepad());
+        let other = Of::Pad("1234:0001".into(), Letters::Nintendo);
+        assert_eq!(store.keys(&other), &Keys::gamepad(Letters::Nintendo));
 
         store.set(&model(), None).unwrap();
         assert!(!store.is_changed(&model()));
-        assert_eq!(Store::open(file).keys(&model()), &Keys::gamepad());
+        assert_eq!(
+            Store::open(file).keys(&model()),
+            &Keys::gamepad(Letters::Nintendo)
+        );
     }
 
     /// The version that wrote the file had no stylus, and its player had given its key to A.
     #[test]
     fn an_action_that_comes_with_an_update_never_takes_a_key_of_the_player() {
-        let mut written = Keys::gamepad().write();
+        let mut written = Keys::gamepad(Letters::Nintendo).write();
         let names = written.as_object_mut().unwrap();
         names.remove("stylus");
         names.remove("menu");
         names.insert("a".into(), json!(["r3"]));
-        let keys = Keys::read(&written, Keys::gamepad()).unwrap();
+        let keys = Keys::read(&written, Keys::gamepad(Letters::Nintendo)).unwrap();
         assert_eq!(keys.action("r3"), Some(A));
         assert_eq!(keys.action("middle"), Some(Action::Menu));
     }
@@ -238,10 +281,10 @@ mod tests {
             fs::write(&file, bytes).unwrap();
             let mut store = Store::open(file.clone());
             assert!(store.is_unreadable());
-            assert_eq!(store.keys(&model()), &Keys::gamepad());
+            assert_eq!(store.keys(&model()), &Keys::gamepad(Letters::Nintendo));
             assert_eq!(fs::read(&file).unwrap(), bytes, "reading writes nothing");
 
-            let mut keys = Keys::gamepad();
+            let mut keys = Keys::gamepad(Letters::Nintendo);
             keys.set(A, "south");
             store.set(&model(), Some(keys.clone())).unwrap();
             let kept = fs::read(folder.path().join("keys.unreadable.json"));
@@ -258,7 +301,7 @@ mod tests {
         let in_the_way = folder.path().join("data");
         fs::write(&in_the_way, "").unwrap();
         let mut store = Store::open(in_the_way.join("keys.json"));
-        let mut keys = Keys::gamepad();
+        let mut keys = Keys::gamepad(Letters::Nintendo);
         keys.set(A, "south");
         assert!(store.set(&model(), Some(keys.clone())).is_err());
         assert_eq!(store.keys(&model()), &keys);

@@ -24,7 +24,7 @@ use game::Game;
 pub use game::{Folders, Step};
 use measure::{Do, Figures, Measure};
 use output::{Computed, Screens};
-use sound::{Feed, Keeper, Speakers};
+use sound::{Keeper, Speakers};
 
 use crate::measure::Recorder;
 use crate::platform;
@@ -131,7 +131,7 @@ impl Play {
         screens.set_waker(&waker);
         let computed = Computed::default();
         let sound = machine.speakers.clone().map(Keeper::new);
-        let feed = Feed::new(sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default());
+        let pipe = sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default();
         let title = file.file_stem().unwrap_or_default().to_string_lossy();
         let play = Play {
             title: title.into_owned(),
@@ -139,7 +139,7 @@ impl Play {
                 file,
                 machine.folders.clone(),
                 screens.clone(),
-                feed,
+                pipe,
                 computed.clone(),
                 waker,
             ),
@@ -266,7 +266,7 @@ impl Play {
     /// Called at each image. `fingers` and keys do not come here: they reach the game at once.
     pub(crate) fn poll(&mut self, now: f64) -> Then {
         match self.game.step() {
-            Step::Over(_) => return Then::Close,
+            Step::Over => return Then::Close,
             Step::Running(console) if self.console != Some(console) => {
                 self.console = Some(console);
                 return Then::Redraw;

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::libretro::{Core, Input, Picture};
 use crate::pace::{Display, Next, Pacer};
+use crate::player::Emulator;
 use crate::save::Keeper;
 use crate::{Error, State, game};
 
@@ -25,7 +26,7 @@ pub trait Output: Send + 'static {
     fn saved(&mut self, save: &[u8]);
 
     /// A save was put aside for good at `path`, because the game goes on from another one: it was
-    /// closed in the middle of a save, or went back to a state. To be offered to the player: when
+    /// closed in the middle of a save, was reset, or went back to a state. To be offered to the player: when
     /// the game says its save is corrupt, this is the good one. The same path may come again.
     fn kept(&mut self, path: &Path);
 
@@ -60,6 +61,20 @@ pub struct Setup {
     pub folder: PathBuf,
 }
 
+/// Where a game begins.
+#[derive(Default)]
+pub enum Beginning {
+    /// From its newest save.
+    #[default]
+    Newest,
+    /// From the save this puts in place, with [`crate::replace_save`]. It is called on the game's
+    /// thread once the emulator took the game, so that a game that does not start leaves its save
+    /// as it was.
+    Save(Box<dyn FnOnce() -> io::Result<()> + Send>),
+    /// From a state, before anything is played.
+    Snapshot(State),
+}
+
 pub(crate) struct Engine<O> {
     core: Core,
     pacer: Pacer,
@@ -68,21 +83,55 @@ pub(crate) struct Engine<O> {
 }
 
 impl<O: Output> Engine<O> {
-    pub fn load(setup: Setup, mut output: O) -> Result<Engine<O>, Error> {
+    #[cfg(test)]
+    pub fn load(setup: Setup, output: O) -> Result<Engine<O>, Error> {
+        Engine::load_from(setup, Beginning::Newest, output)
+    }
+
+    pub fn load_from(
+        setup: Setup,
+        beginning: Beginning,
+        mut output: O,
+    ) -> Result<Engine<O>, Error> {
         let game = game::open(&setup.game)?;
         let system = game.system;
         let mut core = Core::load(&setup.cores, &setup.folder, game)?;
+        let mut state = None;
+        match beginning {
+            Beginning::Newest => {}
+            Beginning::Save(replace) => {
+                if core.save_memory().is_none() {
+                    return Err(Error::Save(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "this game does not save",
+                    )));
+                }
+                replace().map_err(Error::Save)?;
+            }
+            Beginning::Snapshot(from) => state = Some(from),
+        }
         let (keeper, kept) =
             Keeper::load(setup.save, system, core.save_memory()).map_err(Error::Save)?;
         if let Some(path) = kept {
             output.kept(&path);
         }
-        Ok(Engine {
+        let mut engine = Engine {
             core,
             pacer: Pacer::default(),
             keeper,
             output,
-        })
+        };
+        if let Some(state) = state {
+            engine.load_state(&state, Instant::now())?;
+        }
+        Ok(engine)
+    }
+
+    pub fn emulator(&self) -> Emulator {
+        Emulator {
+            name: self.core.name.clone(),
+            version: self.core.version.clone(),
+        }
     }
 
     /// Computes the frame that is due, or says how long until it is. `input` is asked for only
@@ -138,8 +187,20 @@ impl<O: Output> Engine<O> {
 
     pub fn reset(&mut self, now: Instant) -> Result<(), Error> {
         self.flush(now)?;
+        self.keep()?;
         self.core.reset();
         self.stray();
+        Ok(())
+    }
+
+    /// Before the game leaves the present moment: what it saved and `<save>` does not hold yet is put
+    /// aside, or the next save would replace the only copy.
+    fn keep(&mut self) -> Result<(), Error> {
+        if let Some(memory) = self.core.save_memory()
+            && let Some(path) = self.keeper.keep(memory).map_err(Error::Save)?
+        {
+            self.output.kept(&path);
+        }
         Ok(())
     }
 
@@ -156,15 +217,19 @@ impl<O: Output> Engine<O> {
     pub fn load_state(&mut self, state: &State, now: Instant) -> Result<(), Error> {
         state.check(&self.core)?;
         self.flush(now)?;
-        // A DS state brings its own save memory back with it.
-        if let Some(memory) = self.core.save_memory()
-            && let Some(path) = self.keeper.keep(memory).map_err(Error::Save)?
+        // A state brings its own save memory back with it.
+        self.keep()?;
+        let before = self.core.save_memory().map(|memory| memory.to_vec());
+        let loaded = self.core.load_state(state);
+        if loaded.is_err()
+            && let (Some(memory), Some(before)) = (self.core.save_memory(), before)
         {
-            self.output.kept(&path);
+            // Half of the state may be there: it is nobody's save.
+            let n = memory.len().min(before.len());
+            memory[..n].copy_from_slice(&before[..n]);
         }
-        self.core.load_state(state)?;
         self.stray();
-        Ok(())
+        loaded
     }
 }
 

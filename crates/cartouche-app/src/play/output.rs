@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use cartouche_emu::{Output, Picture};
@@ -73,8 +74,8 @@ pub struct ToDevice {
     picture: u64,
     feed: Feed,
     computed: Computed,
-    /// Made by the game's thread: it is about that thread.
-    thread: Option<GameThread>,
+    /// Made by the game's thread, which is another one each time the game goes back to a save.
+    thread: Option<(ThreadId, GameThread)>,
     failed: Arc<Mutex<Option<String>>>,
 }
 
@@ -133,7 +134,13 @@ impl Output for ToDevice {
     }
 
     fn computed(&mut self, took: Duration, drawn: bool) {
-        self.thread.get_or_insert_with(GameThread::here).took(took);
+        let here = std::thread::current().id();
+        if self.thread.as_ref().is_none_or(|(known, _)| *known != here) {
+            self.thread = Some((here, GameThread::here()));
+        }
+        if let Some((_, thread)) = &mut self.thread {
+            thread.took(took);
+        }
         if let Some(frames) = &mut *lock(&self.computed.0) {
             frames.push((took, drawn));
         }

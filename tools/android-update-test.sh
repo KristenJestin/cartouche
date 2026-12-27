@@ -2,7 +2,8 @@
 # Installs a beta over the previous one the way a player does, on an emulator without a window: the
 # app finds the new version, downloads it, Android asks, and the files of the app are still there.
 #   tools/android-update-test.sh <old APK> <new APK> <emulator (AVD)>
-# The APKs come from tools/android-build.sh with two CARTOUCHE_VERSION, signed with the same key.
+# The APKs come from tools/android-build.sh with two CARTOUCHE_VERSION, signed with the same key:
+# those of target/apk, which run on an x86_64 emulator, not those of target/apk/phone.
 # The emulator needs an image where `adb root` works ("google_apis", not "google_play"); it is
 # started read-only, so nothing stays on it. Never a phone: the script only speaks to the emulator it
 # started, through an adb server of its own. Needs ANDROID_HOME and python3.

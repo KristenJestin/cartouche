@@ -14,14 +14,14 @@ Work in progress: see the issues. Agents read `AGENTS.md`.
 
 ## Installing
 
-The [releases](https://github.com/KristenJestin/cartouche/releases) have an APK for Android 9 and newer,
+The [releases](https://github.com/KristenJestin/cartouche/releases) have an APK for arm64 phones with Android 9 or newer,
 which then updates itself, and an archive for Linux, Windows and macOS. `docs/releases.md` says what
 each system needs and how a version is made.
 
 ## Building
 
-`cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APK,
-for arm64 and x86_64; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
+`cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APKs,
+the published one for arm64 and one with x86_64 too for emulators; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
 `tools/cores.txt`; `cargo test -- --ignored` then tries them.
 
 `cargo run -- path/to/a-game.nds` plays a game at once, with the mouse as the stylus and these keys,

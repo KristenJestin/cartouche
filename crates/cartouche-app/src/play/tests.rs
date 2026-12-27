@@ -79,6 +79,18 @@ impl Phone {
         phone
     }
 
+    fn open_again(&mut self) {
+        let games = std::fs::read_dir(self.folder.path()).unwrap().flatten();
+        let mut names = games.map(|file| file.path());
+        let file = names
+            .find(|file| file.extension().is_some_and(|e| e == "gba" || e == "nds"))
+            .unwrap();
+        self.app.update(move |state, tx| state.open_game(file, tx));
+        self.frame();
+        self.play().unwrap().computed.start();
+        self.until("the game runs again", |phone| phone.frames() > 0);
+    }
+
     fn opening(game: (&str, &str), window: (f32, f32), touch_buttons: bool) -> Phone {
         let one = one_at_a_time();
         let folder = tempfile::tempdir().unwrap();
@@ -228,7 +240,7 @@ impl Phone {
 
     /// The newest save: what a pause caught comes before what the game had finished.
     fn save(&self) -> Option<Vec<u8>> {
-        let games = std::fs::read_dir(self.folder.path().join("data/games")).ok()?;
+        let games = std::fs::read_dir(self.folder.path().join("data/saves")).ok()?;
         let game = games.flatten().next()?.path();
         std::fs::read(game.join("game.sav.unsettled"))
             .or_else(|_| std::fs::read(game.join("game.sav")))
@@ -308,6 +320,31 @@ fn leaving_from_the_pause_writes_the_save_and_goes_back_to_the_games() {
     assert_eq!(phone.save().as_deref(), Some(&SAVED[..]));
     assert!(!phone.sounds());
     assert!(phone.log().ends_with("deinit\n"));
+}
+
+#[test]
+fn a_game_starts_where_it_was_left_and_from_its_save_when_it_saved_since() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.until("the game saved", |phone| phone.frames() > 30);
+    phone.back();
+    phone.screen.click("leave-game");
+    phone.until("the home is back", |phone| phone.play().is_none());
+    phone.open_again();
+    assert_eq!(phone.log().matches("back to frame").count(), 1);
+
+    // Killed long after it was left: what the game wrote since is newer.
+    phone.app.update(|state, tx| state.close_game(tx));
+    phone.frame();
+    let saves = std::fs::read_dir(phone.folder.path().join("data/saves")).unwrap();
+    let game = saves.flatten().next().unwrap().path();
+    std::fs::remove_file(game.join("game.sav.unsettled")).ok();
+    let save = game.join("game.sav");
+    std::fs::write(&save, [7; 8]).unwrap();
+    let later = std::time::SystemTime::now() + Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(&save).unwrap();
+    file.set_modified(later).unwrap();
+    phone.open_again();
+    assert_eq!(phone.log().matches("back to frame").count(), 1);
 }
 
 #[test]
@@ -509,7 +546,7 @@ fn a_file_that_is_no_game_says_so_and_goes_back_to_the_games() {
 fn a_save_that_cannot_be_written_is_said() {
     let mut phone = Phone::playing(("a-game.gba", "save=8\nwrite=60-68"), PORTRAIT);
     // A file stands where the folder of the saves goes.
-    let games = phone.folder.path().join("data/games");
+    let games = phone.folder.path().join("data/saves");
     std::fs::remove_dir_all(&games).ok();
     std::fs::write(&games, "").unwrap();
     phone.until("it is said", |phone| {

@@ -1,0 +1,577 @@
+//! A game being played, and what it adds to its timeline.
+//!
+//! Three threads meet here. The game's own hands over its saves and goes on at once: it never waits
+//! for an entry. A writer turns them into entries, one after another. The caller's does what was
+//! asked, and waits until it is on the disk.
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use cartouche_emu::{Beginning, Buttons, Emulator, Output, Picture, Player, Setup, State};
+
+use crate::timeline::{Content, Found, New, Playing, lock};
+use crate::{Cause, Entry, EntryId, Error, Timeline};
+
+#[cfg(test)]
+mod tests;
+
+/// What to play, and where what it needs is. The save is the timeline's.
+#[derive(Debug, Clone)]
+pub struct Place {
+    /// A `.gba`, a `.nds`, or a `.zip` that holds one of them.
+    pub game: PathBuf,
+    /// See [`Setup::cores`].
+    pub cores: PathBuf,
+    /// See [`Setup::folder`].
+    pub folder: PathBuf,
+}
+
+/// What happened to the timeline while the game ran, without anybody asking.
+#[derive(Debug)]
+pub enum News {
+    /// A save of the game is now in the list.
+    Added(Box<Entry>),
+    /// A save of the game could not be added. It is in memory, and tried again every few seconds;
+    /// this is said once until one works.
+    Failed(Error),
+}
+
+/// How long until an entry that could not be written is tried again.
+const RETRY: Duration = Duration::from_secs(5);
+
+enum Job {
+    Found(Found),
+    /// The emulation put a save aside there.
+    Kept(PathBuf),
+    /// Answered once everything before it was tried.
+    Drain(Sender<()>),
+}
+
+thread_local! {
+    /// Whether this thread is inside the app's own output or news: what a session would wait for
+    /// is then waiting for it.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What the game's thread leaves for the others.
+#[derive(Default)]
+struct Live {
+    screens: Mutex<Vec<Picture>>,
+    /// Goes up whenever the game moves on.
+    moves: AtomicU64,
+}
+
+/// Stands between the game and the app's output.
+struct Recorder<O> {
+    output: Arc<Mutex<O>>,
+    live: Arc<Live>,
+    jobs: Sender<Job>,
+}
+
+impl<O> Recorder<O> {
+    fn tell(&self, what: impl FnOnce(&mut O)) {
+        INSIDE.set(true);
+        what(&mut lock(&self.output));
+        INSIDE.set(false);
+    }
+}
+
+impl<O: Output> Output for Recorder<O> {
+    fn frame(&mut self, screens: Vec<Picture>) {
+        lock(&self.live.screens).clone_from(&screens);
+        self.live.moves.fetch_add(1, Ordering::Release);
+        self.tell(|output| output.frame(screens));
+    }
+
+    fn sound(&mut self, samples: &[i16], rate: f64) {
+        self.live.moves.fetch_add(1, Ordering::Release);
+        self.tell(|output| output.sound(samples, rate));
+    }
+
+    fn saved(&mut self, save: &[u8]) {
+        let _ = self.jobs.send(Job::Found(Found {
+            save: save.to_vec(),
+            cause: Cause::Saved,
+            time: SystemTime::now(),
+            pictures: lock(&self.live.screens).clone(),
+            new: true,
+        }));
+        self.tell(|output| output.saved(save));
+    }
+
+    fn kept(&mut self, path: &Path) {
+        let _ = self.jobs.send(Job::Kept(path.to_owned()));
+        self.tell(|output| output.kept(path));
+    }
+
+    fn save_failed(&mut self, error: &io::Error) {
+        self.tell(|output| output.save_failed(error));
+    }
+
+    fn spare(&mut self) -> Vec<u8> {
+        lock(&self.output).spare()
+    }
+
+    fn computed(&mut self, took: Duration, drawn: bool) {
+        self.tell(|output| output.computed(took, drawn));
+    }
+}
+
+/// The writer's thread. What is still `late` at its end was refused by the disk again and again: the
+/// last two saves are in the game's own files, where they are adopted later, and those before are
+/// lost.
+fn write(
+    timeline: &Timeline,
+    emulator: &Emulator,
+    jobs: &Receiver<Job>,
+    mut late: VecDeque<Found>,
+    mut news: impl FnMut(News),
+) {
+    INSIDE.set(true);
+    let mut told = false;
+    let mut ended = false;
+    while !ended {
+        let job = if late.is_empty() {
+            jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            jobs.recv_timeout(RETRY)
+        };
+        let mut drained = None;
+        match job {
+            Ok(Job::Found(found)) => late.push_back(found),
+            Ok(Job::Kept(path)) => {
+                // Unreadable, it stays there and is adopted later.
+                if let Ok(save) = std::fs::read(path) {
+                    late.push_back(Found {
+                        save,
+                        cause: Cause::Unfinished,
+                        time: SystemTime::now(),
+                        pictures: Vec::new(),
+                        new: false,
+                    });
+                }
+            }
+            Ok(Job::Drain(reply)) => drained = Some(reply),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => ended = true,
+        }
+        while let Some(found) = late.front() {
+            match timeline.add_found(found, Some(emulator)) {
+                Ok(added) => {
+                    late.pop_front();
+                    told = false;
+                    if let Some(entry) = added {
+                        news(News::Added(Box::new(entry)));
+                    }
+                }
+                Err(e) => {
+                    if !told {
+                        news(News::Failed(e));
+                    }
+                    told = true;
+                    break;
+                }
+            }
+        }
+        if let Some(reply) = drained {
+            let _ = reply.send(());
+        }
+    }
+}
+
+type Launch = Box<dyn Fn(Beginning) -> Result<Player, cartouche_emu::Error> + Send + Sync>;
+
+/// Where the game is, as the timeline knows it.
+struct Present {
+    /// What [`Live::moves`] was when the present moment was last in the timeline: a game that did
+    /// not move since has nothing more to keep.
+    kept_at: u64,
+    /// Names what is played without going back, resetting, or starting from elsewhere. Written
+    /// with each snapshot: the last one of a line is the only copy of where it led.
+    line: String,
+}
+
+fn new_line() -> String {
+    // Two of these never have the same keys.
+    let part = || RandomState::new().hash_one(SystemTime::now());
+    format!("{:016x}{:016x}", part(), part())
+}
+
+/// A running game that fills its timeline.
+///
+/// Except [`Session::input`] and [`Session::display`], everything here waits for the disk, and
+/// going back to a save restarts the game: call it from a thread that may wait. From inside the
+/// app's [`Output`] or news, everything is refused with [`cartouche_emu::Error::FromOutput`].
+///
+/// Dropping it is [`Session::leave`] without the answer.
+pub struct Session {
+    timeline: Timeline,
+    /// `None` once it ended, or when it could not start again.
+    player: RwLock<Option<Player>>,
+    launch: Option<Launch>,
+    emulator: Emulator,
+    live: Arc<Live>,
+    jobs: Option<Sender<Job>>,
+    writer: Option<JoinHandle<()>>,
+    paused: AtomicBool,
+    /// One request at a time.
+    present: Mutex<Present>,
+    /// The last field: the timeline is free once all the rest is gone.
+    _playing: Playing,
+}
+
+/// Everything the game's files hold must have an entry.
+fn with_save(timeline: &Timeline, save: Vec<u8>) -> Beginning {
+    let timeline = timeline.clone();
+    Beginning::Save(Box::new(move || timeline.replace(&save)))
+}
+
+fn stopped() -> Error {
+    Error::Game(cartouche_emu::Error::Stopped)
+}
+
+fn from_output() -> Error {
+    Error::Game(cartouche_emu::Error::FromOutput)
+}
+
+impl Session {
+    /// Starts the game: from its own save, or from the entry `from`. A snapshot never loads unless
+    /// it is asked for here, so starting from the game's save is always possible. If the game does
+    /// not start, its save is as it was.
+    ///
+    /// `news` is called from a thread of its own.
+    pub fn start(
+        timeline: &Timeline,
+        place: Place,
+        from: Option<&EntryId>,
+        output: impl Output,
+        news: impl FnMut(News) + Send + 'static,
+    ) -> Result<Session, Error> {
+        let playing = timeline.play()?;
+        let content = from.map(|id| timeline.content(id)).transpose()?;
+        // The game is about to write over its files: what has no entry yet gets one first.
+        let (late, trouble) = timeline.adopt(None, &[]);
+        let mut line = None;
+        let beginning = match content {
+            None => Beginning::Newest,
+            Some(Content::Save(save)) => match trouble {
+                Some(e) => return Err(e),
+                None => with_save(timeline, save),
+            },
+            Some(Content::Snapshot(state)) => {
+                line = from.and_then(|id| timeline.line_after(id));
+                Beginning::Snapshot(state)
+            }
+        };
+        let loaded = from.filter(|_| matches!(beginning, Beginning::Snapshot(_)));
+
+        let live = Arc::new(Live::default());
+        let output = Arc::new(Mutex::new(output));
+        let (jobs, inbox) = mpsc::channel();
+        let launch: Launch = {
+            let (live, jobs) = (live.clone(), jobs.clone());
+            let setup = Setup {
+                game: place.game,
+                save: timeline.save_path(),
+                cores: place.cores,
+                folder: place.folder,
+            };
+            Box::new(move |beginning| {
+                let recorder = Recorder {
+                    output: output.clone(),
+                    live: live.clone(),
+                    jobs: jobs.clone(),
+                };
+                Player::start_from(setup.clone(), beginning, recorder)
+            })
+        };
+        let player = launch(beginning)?;
+        let emulator = player.emulator().clone();
+        let writer = {
+            let (timeline, emulator) = (timeline.clone(), emulator.clone());
+            std::thread::Builder::new()
+                .name("timeline".into())
+                .spawn(move || write(&timeline, &emulator, &inbox, late.into(), news))?
+        };
+        if let Some(id) = loaded {
+            timeline.loaded(id);
+        }
+        Ok(Session {
+            timeline: timeline.clone(),
+            player: RwLock::new(Some(player)),
+            launch: Some(launch),
+            emulator,
+            live,
+            jobs: Some(jobs),
+            writer: Some(writer),
+            paused: AtomicBool::new(false),
+            present: Mutex::new(Present {
+                // Until the first frame, the game is at an entry.
+                kept_at: 0,
+                line: line.unwrap_or_else(new_line),
+            }),
+            _playing: playing,
+        })
+    }
+
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    /// See [`Player::input`]. Never waits: while the game restarts there is nothing to press.
+    pub fn input(&self, buttons: Buttons, stylus: Option<(u8, u8)>) {
+        self.try_player(|player| player.input(buttons, stylus));
+    }
+
+    /// See [`Player::display`]. Never waits.
+    pub fn display(&self, hz: f64, refreshed: Instant) {
+        self.try_player(|player| player.display(hz, refreshed));
+    }
+
+    /// Stops time. What the game had saved is on the disk when this returns.
+    pub fn pause(&self) -> Result<(), Error> {
+        let _turn = self.turn()?;
+        self.stop_time()
+    }
+
+    pub fn resume(&self) -> Result<(), Error> {
+        let _turn = self.turn()?;
+        self.paused.store(false, Ordering::Release);
+        self.with_player(|player| {
+            player.resume();
+            Ok(())
+        })
+    }
+
+    /// The program goes to the background, where it may be killed without a word: stops time, and
+    /// keeps the present moment as leaving does.
+    pub fn away(&self) -> Result<(), Error> {
+        let mut turn = self.turn()?;
+        let paused = self.stop_time();
+        let kept = self.keep(&mut turn, Cause::Leaving);
+        self.drain();
+        self.timeline.thin();
+        paused.and(kept.map(drop))
+    }
+
+    /// Keeps the present moment because the player asked. It is never thinned.
+    pub fn snapshot(&self) -> Result<EntryId, Error> {
+        let mut turn = self.turn()?;
+        let moves = self.live.moves.load(Ordering::Acquire);
+        let state = self.with_player(Player::state)?;
+        let entry = self.write_snapshot(Cause::Asked, &state, &turn.line)?;
+        turn.kept_at = moves;
+        Ok(entry.id)
+    }
+
+    /// Restarts the console, once the present moment is kept. If it cannot be, nothing happens.
+    pub fn reset(&self) -> Result<(), Error> {
+        let mut turn = self.turn()?;
+        self.keep(&mut turn, Cause::BeforeReset)?;
+        turn.line = new_line();
+        self.with_player(Player::reset)?;
+        self.timeline.thin();
+        Ok(())
+    }
+
+    /// Goes back to an entry, once the present moment is kept. If anything fails, the game goes on
+    /// from where it was, and the error says why. Only when the game cannot even start again from
+    /// where it was does it end: [`Error::Ended`].
+    ///
+    /// Going back to a snapshot leaves the game's save alone, until the game saves. Going back to
+    /// a save restarts the game with it.
+    pub fn go_back(&self, id: &EntryId) -> Result<(), Error> {
+        let mut turn = self.turn()?;
+        // Read before anything else changes.
+        let content = self.timeline.content(id)?;
+        let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
+        turn.line = new_line();
+        match content {
+            Content::Save(save) => self.restart(Some(save), present)?,
+            Content::Snapshot(state) => {
+                if let Err(e) = self.with_player(|player| player.load_state(state)) {
+                    // The emulator may have loaded half of it.
+                    if matches!(e, Error::Game(cartouche_emu::Error::State)) {
+                        let _ = self.with_player(|player| player.load_state(present));
+                    }
+                    return Err(e);
+                }
+                self.timeline.loaded(id);
+            }
+        }
+        self.timeline.thin();
+        Ok(())
+    }
+
+    /// Restarts the game from its own newest save, once the present moment is kept. If anything
+    /// fails, as [`Session::go_back`]; leaving and starting again is then always possible.
+    pub fn start_from_save(&self) -> Result<(), Error> {
+        let mut turn = self.turn()?;
+        let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
+        turn.line = new_line();
+        self.restart(None, present)?;
+        self.timeline.thin();
+        Ok(())
+    }
+
+    /// Ends the game, once the present moment is kept. The game ends whatever happens; the error
+    /// says what could not be kept.
+    pub fn leave(mut self) -> Result<(), Error> {
+        self.end()
+    }
+
+    fn turn(&self) -> Result<MutexGuard<'_, Present>, Error> {
+        if INSIDE.get() {
+            return Err(from_output());
+        }
+        Ok(lock(&self.present))
+    }
+
+    fn with_player<T>(
+        &self,
+        ask: impl FnOnce(&Player) -> Result<T, cartouche_emu::Error>,
+    ) -> Result<T, Error> {
+        let player = self.player.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(ask(player.as_ref().ok_or_else(stopped)?)?)
+    }
+
+    fn try_player(&self, tell: impl FnOnce(&Player)) {
+        let player = match self.player.try_read() {
+            Ok(player) => player,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some(player) = &*player {
+            tell(player);
+        }
+    }
+
+    fn stop_time(&self) -> Result<(), Error> {
+        self.paused.store(true, Ordering::Release);
+        self.with_player(Player::pause)
+    }
+
+    /// Waits until the writer has tried everything the game gave it.
+    fn drain(&self) {
+        if let Some(jobs) = &self.jobs {
+            let (reply, done) = mpsc::channel();
+            let _ = jobs.send(Job::Drain(reply));
+            let _ = done.recv();
+        }
+    }
+
+    fn write_snapshot(&self, cause: Cause, state: &State, line: &str) -> Result<Entry, Error> {
+        let pictures = lock(&self.live.screens).clone();
+        let mut new = New::snapshot(cause, &self.emulator, state, line);
+        new.pictures = &pictures;
+        self.timeline.add(new)
+    }
+
+    /// Puts the present moment in the timeline, unless it is there already, and gives it.
+    fn keep(&self, present: &mut Present, cause: Cause) -> Result<State, Error> {
+        // Before the state: should the game move in between, the moment is kept again next time.
+        let moves = self.live.moves.load(Ordering::Acquire);
+        let state = self.with_player(Player::state)?;
+        if present.kept_at != moves {
+            self.write_snapshot(cause, &state, &present.line)?;
+            present.kept_at = moves;
+        }
+        Ok(state)
+    }
+
+    /// Restarts the game from `save`, or from its newest one. If that cannot be, brings the game
+    /// back to `present`.
+    fn restart(&self, save: Option<Vec<u8>>, present: State) -> Result<(), Error> {
+        // Whatever was saved gets its entry while the game only waits: without space for it, the
+        // game just goes on.
+        let ready = self.with_player(Player::pause).and_then(|()| {
+            self.drain();
+            let pictures = lock(&self.live.screens).clone();
+            let (_, trouble) = self.timeline.adopt(Some(&self.emulator), &pictures);
+            trouble.map_or(Ok(()), Err)
+        });
+        if let Err(e) = ready {
+            if !self.paused.load(Ordering::Acquire) {
+                let _ = self.with_player(|player| {
+                    player.resume();
+                    Ok(())
+                });
+            }
+            return Err(e);
+        }
+        let launch = self.launch.as_ref().ok_or_else(stopped)?;
+        let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
+        // The pause wrote all there was to write.
+        let _ = player.take().ok_or_else(stopped)?.stop();
+        let beginning = match save {
+            Some(save) => with_save(&self.timeline, save),
+            None => Beginning::Newest,
+        };
+        let (again, done) = match launch(beginning) {
+            Ok(again) => (again, Ok(())),
+            Err(e) => {
+                let e = Error::from(e);
+                match launch(Beginning::Snapshot(present)) {
+                    Ok(again) => (again, Err(e)),
+                    Err(_) => return Err(Error::Ended(Box::new(e))),
+                }
+            }
+        };
+        if self.paused.load(Ordering::Acquire) {
+            // It has just started: there is nothing to write that could fail.
+            let _ = again.pause();
+        }
+        *player = Some(again);
+        done
+    }
+
+    fn end(&mut self) -> Result<(), Error> {
+        let Some(jobs) = self.jobs.take() else {
+            return Ok(());
+        };
+        // Dropped by the app's own output: nobody can be waited for from here.
+        let inside = INSIDE.get();
+        let kept = if !inside {
+            let mut present = lock(&self.present);
+            self.keep(&mut present, Cause::Leaving).map(drop)
+        } else {
+            Ok(())
+        };
+        let player = self
+            .player
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let saved = match player.take() {
+            Some(player) => player.stop().map_err(Error::from),
+            None => Ok(()),
+        };
+        // The writer ends once nobody can give it work.
+        drop(jobs);
+        self.launch = None;
+        let writer = self.writer.take();
+        if inside {
+            return Err(from_output());
+        }
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        let pictures = lock(&self.live.screens).clone();
+        let (_, trouble) = self.timeline.adopt(Some(&self.emulator), &pictures);
+        self.timeline.thin();
+        saved.and(trouble.map_or(Ok(()), Err)).and(kept)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}

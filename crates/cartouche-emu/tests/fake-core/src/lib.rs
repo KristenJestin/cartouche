@@ -6,7 +6,8 @@
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
-//! - `state=without-save`: a state leaves the save memory alone, as mGBA's does;
+//! - `state=without-save`: a state leaves the save memory alone. libretro allows it, but neither
+//!   pinned core does it: both bring back the save memory of the state's time;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.
@@ -335,10 +336,12 @@ pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool {
     with(|fake| {
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
         if size != 4 + fake.save.len() {
+            // Refused halfway, as an emulator that finds the damage while it loads.
+            fake.save.fill(0xbd);
             return false;
         }
-        let data = unsafe { std::slice::from_raw_parts(data, size) };
         fake.frame = u32::from_le_bytes(data[..4].try_into().unwrap());
         if fake.state_has_save {
             fake.save.copy_from_slice(&data[4..]);

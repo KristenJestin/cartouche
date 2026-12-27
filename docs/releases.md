@@ -6,6 +6,7 @@
 | `main` | a release, when the maintainer decides | `0.3.0` |
 
 Both are GitHub releases of this repository, with one APK and three archives, and are never replaced.
+The APK is for phones (arm64-v8a) only, so that an update downloads half as much.
 The betas are marked as pre-releases. The release named `cores-1` is not a version: it keeps the
 emulators the builds are made with, and no script nor the app takes it for one.
 
@@ -35,7 +36,9 @@ by area, then lists every commit.
 `.github/workflows/ci.yml`, on a push to `dev`:
 
 1. `version` computes the version and the notes.
-2. `android` and `archive` build, with no secret. The APK leaves `android` signed with a debug key.
+2. `android` and `archive` build, with no secret. `android` builds the libraries once and leaves two
+   APKs signed with a debug key: `cartouche-debug-key-apk`, for arm64-v8a only, which is signed and
+   published, and `cartouche-debug-key-apk-emulator`, with x86_64 too, for emulators.
 3. `verify` is green once all the checks and builds are.
 4. `android-sign` signs the APK with the release key, in the environment `android-sign`, which only
    `dev` and `main` may use. It checks nothing out and runs no script of this repository. The
@@ -62,7 +65,8 @@ says nothing but `Cartouche`: no token, no identifier. Without network nothing i
 - The games and saves are not touched: Android replaces the program and keeps the app's files.
 - "Get the betas" is on when a beta was installed, off when a release was.
 
-`tools/android-update-test.sh` does all of it on an emulator without a window, by hand.
+`tools/android-update-test.sh` does all of it on an emulator without a window, by hand, with the APK
+for both processors (`target/apk`): the emulator is x86_64.
 
 ## On a computer
 

@@ -122,6 +122,10 @@ pub struct Entry {
 
 const FIRST_LINE: &str = "cartouche entry 1";
 const HEADER: &str = "entry.txt";
+/// What was brought, when the save was taken out of it.
+const RECEIVED: &str = "received.bin";
+/// More than any file that is brought: a damaged entry announces any size.
+const LARGEST_RECEIVED: u64 = 64 << 20;
 
 fn file_of(kind: Kind) -> &'static str {
     match kind {
@@ -163,7 +167,12 @@ pub(super) fn to_the_millisecond(time: SystemTime) -> SystemTime {
 }
 
 /// The file of `entry`, whole.
-pub(super) fn encode(entry: &Entry, content: &[u8], pictures: &[Picture]) -> io::Result<Vec<u8>> {
+pub(super) fn encode(
+    entry: &Entry,
+    content: &[u8],
+    pictures: &[Picture],
+    received: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let mut header = format!("{FIRST_LINE}\n");
     let mut line = |key: &str, value: &str| {
         // One line each, whatever a name holds.
@@ -208,6 +217,9 @@ pub(super) fn encode(entry: &Entry, content: &[u8], pictures: &[Picture]) -> io:
     };
     put(HEADER, header.as_bytes())?;
     put(file_of(entry.kind), content)?;
+    if let Some(received) = received {
+        put(RECEIVED, received)?;
+    }
     for (n, picture) in pictures.iter().enumerate() {
         put(&screen_file(n), &picture.rgba)?;
     }
@@ -306,6 +318,15 @@ impl Entry {
             return Err("its content is not what was written".into());
         }
         Ok(bytes)
+    }
+
+    /// `None` when it is the save itself.
+    pub(super) fn received(&self) -> Result<Option<Vec<u8>>, String> {
+        let mut zip = open(&self.path)?;
+        if zip.index_for_name(RECEIVED).is_none() {
+            return Ok(None);
+        }
+        read(&mut zip, RECEIVED, LARGEST_RECEIVED).map(Some)
     }
 
     pub(super) fn picture(&self) -> Result<Vec<Picture>, String> {

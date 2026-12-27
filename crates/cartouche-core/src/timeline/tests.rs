@@ -267,7 +267,7 @@ fn an_entry_damaged_inside_says_so_and_does_not_count_as_a_copy() {
     let timeline = open(&folder);
     let entry = timeline.game_saves(&save(1)).unwrap();
     // The same header, with another content.
-    let bytes = entry::encode(&entry, &save(7), &[]).unwrap();
+    let bytes = entry::encode(&entry, &save(7), &[], None).unwrap();
     std::fs::write(&entry.path, bytes).unwrap();
     assert!(matches!(timeline.export(&entry.id), Err(Error::Damaged(_))));
     // The game's own file is then the only good copy: it gets an entry, and is not removed before.
@@ -723,6 +723,73 @@ fn a_gba_save_with_the_time_of_its_clock_is_a_save() {
     let timeline = Timeline::open(folder.path(), System::Gba).unwrap();
     let id = timeline.import(&[7; 131_072 + 16]).unwrap();
     assert_eq!(timeline.export(&id).unwrap(), [7; 131_072]);
+}
+
+#[test]
+fn a_save_cut_for_the_game_keeps_what_was_brought() {
+    let folder = folder();
+    let timeline = open(&folder);
+    timeline.game_saves(&save(1)).unwrap();
+    assert_eq!(timeline.save_size(), Some(512));
+    // Of a larger memory, as an emulator that does not know the game's writes it.
+    let mut file = vec![0xFF; 8192];
+    file[..512].fill(2);
+    let imported = timeline.import(&file).unwrap();
+    let received = Received {
+        id: EntryId::parse("0123456789abcdef0123456789abcdef").unwrap(),
+        from: "a tablet".into(),
+        time: at(5),
+        save: [save(3), vec![0; 100]].concat(),
+    };
+    timeline.receive(received.clone()).unwrap();
+    drop(timeline);
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 2, 3]);
+    assert_eq!(timeline.export(&imported).unwrap(), save(2));
+    assert_eq!(timeline.as_received(&imported).unwrap(), file);
+    assert_eq!(timeline.as_received(&received.id).unwrap(), received.save);
+    let own = timeline.ids().pop().unwrap();
+    assert_eq!(timeline.as_received(&own).unwrap(), save(1));
+}
+
+#[test]
+fn a_save_the_game_finished_after_its_unfinished_entry_gets_a_finished_one() {
+    let folder = folder();
+    put(&folder, "game.sav", &save(1));
+    put(&folder, "game.sav.unsettled", &save(2));
+    drop(open(&folder));
+    // The game went on, and the app was killed before the entry.
+    std::fs::remove_file(folder.path().join("game.sav.unsettled")).unwrap();
+    put(&folder, "game.sav.previous", &save(1));
+    put(&folder, "game.sav", &save(2));
+    drop(open(&folder));
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 2, 2], "once");
+    let list = timeline.list();
+    let causes: Vec<_> = list.iter().map(|l| l.entry().unwrap().cause).collect();
+    assert_eq!(causes, [Cause::Saved, Cause::Unfinished, Cause::Saved]);
+}
+
+#[test]
+fn an_unfinished_save_gone_back_to_is_never_a_finished_one() {
+    let folder = folder();
+    put(&folder, "game.sav.kept-1", &save(1));
+    put(&folder, "game.sav.unsettled", &save(2));
+    let halves = open(&folder).ids();
+    assert_eq!(halves.len(), 2);
+    for half in halves {
+        let timeline = open(&folder);
+        let bytes = timeline.export(&half).unwrap();
+        timeline.replace(&bytes).unwrap();
+    }
+    // Both are where only finished saves are: the last one, and one the game then replaced.
+    put(&folder, "game.sav.previous", &save(2));
+    drop(open(&folder));
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 2]);
+    let list = timeline.list();
+    let mut causes = list.iter().map(|listed| listed.entry().unwrap().cause);
+    assert!(causes.all(|cause| cause == Cause::Unfinished));
 }
 
 #[test]

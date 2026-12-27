@@ -51,6 +51,8 @@ struct Place {
     cover: Option<String>,
 }
 
+type Found = Vec<(Save, Stored)>;
+
 #[derive(Clone)]
 struct Stored {
     id: u64,
@@ -168,11 +170,33 @@ impl Romm {
         error
     }
 
-    fn read_saves(&self, places: &[Place]) -> Result<Vec<(Save, Stored)>, Error> {
+    /// Where the game is, and the saves there.
+    fn places_and_saves(&self, game: &Key) -> Result<(Vec<Place>, Found), Error> {
+        let places = self.places(game)?;
+        match self.read_saves(&places) {
+            // The ids kept since the last list are old.
+            Err(error @ Error::NotFound) => {
+                self.forget_if_gone(error);
+                let places = self.places(game)?;
+                let saves = self.read_saves(&places)?;
+                Ok((places, saves))
+            }
+            saves => Ok((places, saves?)),
+        }
+    }
+
+    fn read_saves(&self, places: &[Place]) -> Result<Found, Error> {
         let mut saves = Vec::new();
         for place in places {
             let path = format!("/api/saves?rom_id={}&device_id={}", place.rom, self.device);
             let found: Vec<wire::Save> = self.http.json(&path)?;
+            if found.is_empty() {
+                // The saves of a game that is gone are an empty list too.
+                let rom: wire::Known = self.http.json(&format!("/api/roms/{}", place.rom))?;
+                if rom.missing_from_fs {
+                    return Err(Error::NotFound);
+                }
+            }
             for save in found.into_iter().filter(|save| !save.missing_from_fs) {
                 saves.push(read_save(save)?);
             }
@@ -221,8 +245,7 @@ impl Source for Romm {
     }
 
     fn saves(&self, game: &Key) -> Result<Vec<Save>, Error> {
-        let places = self.places(game)?;
-        let saves = self.read_saves(&places)?;
+        let (_, saves) = self.places_and_saves(game)?;
         let mut known = lock(&self.saves);
         let keep = |(save, stored): (Save, Stored)| {
             known.insert(save.key, stored);
@@ -260,10 +283,9 @@ impl Source for Romm {
         if save.bytes.len() as u64 > LARGEST_SAVE {
             return Err(Error::TooLarge);
         }
-        let places = self.places(game)?;
         let md5 = md5_of(save.bytes);
         let made = seconds(save.made);
-        let there = self.read_saves(&places)?;
+        let (places, there) = self.places_and_saves(game)?;
         let newest = there.iter().map(|(there, _)| seconds(there.made)).max();
         // Two of the newest second, one with other bytes: which is the last is not known, and one
         // save too many is better than one lost.

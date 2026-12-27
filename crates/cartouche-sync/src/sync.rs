@@ -42,6 +42,12 @@ pub struct Status {
     /// Those the server did not take, the oldest first. They are here, and tried again after the
     /// others.
     pub refused: Vec<Unsent>,
+    /// How many saves the game may not have finished, since its last finished one. They never leave.
+    pub unfinished: usize,
+    /// How many saves are not on the server, as the last run saw it, and will not be sent: those
+    /// that were removed from it, those that were imported, and those that came from another
+    /// server.
+    pub only_here: usize,
     /// The saves of the server that made no entry, the oldest first.
     pub passed_over: Vec<PassedOver>,
     /// What stopped the last run, if anything did.
@@ -142,19 +148,27 @@ impl Sync {
 
     /// Waits neither for the network nor for the disk.
     pub fn status(&self) -> Status {
-        let ours = self.ours();
+        let entries = self.entries();
         let state = lock(&self.state);
-        let mut waiting = 0;
+        let there = there_now(&state, &entries);
+        let (mut waiting, mut unfinished, mut only_here) = (0, 0, 0);
         let mut refused = Vec::new();
-        for entry in ours {
+        for entry in &entries {
             let id = save_id(&entry.id);
-            match state.unsent.get(&id) {
-                _ if state.sent.contains(&id) => {}
-                Some(failed) if failed.is_late() => refused.push(Unsent {
-                    entry: entry.id,
+            if entry.cause == Cause::Unfinished {
+                unfinished += 1;
+            } else if !is_ours(entry) || state.sent.contains(&id) {
+                only_here += usize::from(!there.contains(&*entry.sha256));
+            } else if let Some(failed) = state.unsent.get(&id).filter(|f| f.is_late()) {
+                refused.push(Unsent {
+                    entry: entry.id.clone(),
                     why: failed.why.clone(),
-                }),
-                _ => waiting += 1,
+                });
+            } else {
+                waiting += 1;
+            }
+            if is_ours(entry) {
+                unfinished = 0;
             }
         }
         let mut passed_over: Vec<_> = state.there.values().filter_map(passed_over).collect();
@@ -165,6 +179,8 @@ impl Sync {
             doing: now.doing,
             waiting,
             refused,
+            unfinished,
+            only_here,
             passed_over,
             trouble: now.trouble.clone(),
         }
@@ -184,24 +200,26 @@ impl Sync {
         let last = entries.iter().rev().find(|entry| entry.from.is_none());
 
         let state = lock(&self.state);
-        let can_be_used =
-            |there: &&There| there.listed && !matches!(there.fate, Fate::Passed { .. });
-        let there = state.there.values().filter(can_be_used);
-        let Some(newest) = there.max_by_key(|there| there.made) else {
-            return Ok(None);
-        };
-        let entry = match &newest.fate {
+        let holder = |there: &There| match &there.fate {
             Fate::Here(id) | Fate::Ours(id) => entry_id(id).as_ref().and_then(find),
             _ => None,
         };
-        let is_the_same = current
-            .zip(entry)
-            .is_some_and(|(current, entry)| current.sha256 == entry.sha256);
-        let mut here = current.into_iter().chain(last);
-        if is_the_same
-            || here.any(|entry| seconds(entry.time) >= newest.made)
-            || last.is_some_and(|last| last.order > newest.after)
-        {
+        // All that is no news goes first: a save dated in the future must hide no other.
+        let is_news = |there: &&There| {
+            let is_later = |entry: &Entry| seconds(entry.time) < there.made;
+            there.listed
+                && !matches!(there.fate, Fate::Passed { .. })
+                && current.into_iter().chain(last).all(is_later)
+                && last.is_none_or(|last| last.order <= there.after)
+                && !(matches!(there.fate, Fate::Ours(_)) && !holder(there).is_some_and(is_later))
+        };
+        let news = state.there.values().filter(is_news);
+        let Some(newest) = news.max_by_key(|there| there.made) else {
+            return Ok(None);
+        };
+        let entry = holder(newest);
+        let is_the_same = |(current, entry): (&Entry, &Entry)| current.sha256 == entry.sha256;
+        if current.zip(entry).is_some_and(is_the_same) {
             return Ok(None);
         }
         Ok(Some(Newer {
@@ -275,6 +293,8 @@ impl Run<'_> {
     fn take(&mut self, saves: &[Save]) -> Result<(), Error> {
         let entries = self.sync.entries();
         let after = newest_order(&self.sync.timeline);
+        let size = self.sync.timeline.save_size();
+        let current = self.sync.timeline.current_save()?;
         let holder = |id: &SaveId| entries.iter().find(|entry| save_id(&entry.id) == *id);
         self.change(|state| {
             for there in state.there.values_mut() {
@@ -285,11 +305,17 @@ impl Run<'_> {
                     .there
                     .entry(save.key)
                     .or_insert_with(|| seen(save, after, Fate::New));
+                if there.made != seconds(save.made) {
+                    // The same bytes came back: what the server says now is what counts.
+                    *there = seen(save, after, there.fate.clone());
+                }
                 there.listed = true;
                 let is_done = match &there.fate {
                     // An entry that was lost or damaged comes back from the server.
                     Fate::Here(id) | Fate::Ours(id) => holder(id).is_some(),
-                    Fate::Passed { reader, .. } => *reader == READER,
+                    Fate::Passed {
+                        reader, size: then, ..
+                    } => (*reader, *then) == (READER, size),
                     Fate::New | Fate::Failed(_) => false,
                 };
                 if is_done {
@@ -309,6 +335,18 @@ impl Run<'_> {
                         _ => Fate::New,
                     },
                 };
+            }
+            // The server lost the save the game starts from: it leaves again, once. The older ones do
+            // not: the player may have removed them.
+            let current = current.as_ref().and_then(|id| holder(&save_id(id)));
+            let mut ours = entries.iter().rev().filter(|entry| is_ours(entry));
+            if let Some(current) = current
+                && let Some(entry) = ours.find(|entry| entry.sha256 == current.sha256)
+                && !there_now(state, &entries).contains(&*entry.sha256)
+                && state.sent.contains(&save_id(&entry.id))
+                && state.again.insert(save_id(&entry.id))
+            {
+                state.sent.remove(&save_id(&entry.id));
             }
         })
     }
@@ -341,7 +379,7 @@ impl Run<'_> {
             };
             let at_fault = match &error {
                 SourceError::TooLarge => {
-                    self.set_fate(save, passed(error.to_string()))?;
+                    self.set_fate(save, self.passed(error.to_string()))?;
                     continue;
                 }
                 SourceError::Offline | SourceError::Cut => false,
@@ -383,33 +421,43 @@ impl Run<'_> {
     fn keep(&self, save: &Save, bytes: Vec<u8>, done: &mut Done) -> Result<Fate, Error> {
         let bytes = match unpack(bytes) {
             Ok(bytes) => bytes,
-            Err(why) => return Ok(passed(why)),
+            Err(why) => return Ok(self.passed(why)),
         };
-        let sha256 = hexadecimal(&Sha256::digest(&bytes));
+        let for_the_game = match self.sync.timeline.save_in(&bytes) {
+            Ok(save) => hexadecimal(&Sha256::digest(save)),
+            Err(error) => return Ok(self.passed(error.to_string())),
+        };
         let ours = self.sync.ours();
         // With an id, it says itself that it is another save than those before the last one.
         let known = if save.id.is_some() { 1 } else { ours.len() };
-        let same = ours.iter().rev().take(known).find(|e| e.sha256 == sha256);
+        let same = ours
+            .iter()
+            .rev()
+            .take(known)
+            .find(|e| e.sha256 == for_the_game);
         if let Some(entry) = same {
             return Ok(Fate::Here(save_id(&entry.id)));
         }
         let id = save
             .id
             .and_then(|id| entry_id(&id))
-            .unwrap_or_else(|| id_of(&sha256, save.made));
+            .unwrap_or_else(|| id_of(&hexadecimal(&Sha256::digest(&bytes)), save.made));
         let received = Received {
             id: id.clone(),
             from: origin(save),
             time: save.made,
             save: bytes,
         };
-        match self.sync.timeline.receive(received) {
-            Ok(()) => {
-                done.received += 1;
-                Ok(Fate::Here(save_id(&id)))
-            }
-            Err(error @ cartouche_core::Error::WrongSize { .. }) => Ok(passed(error.to_string())),
-            Err(error) => Err(error.into()),
+        self.sync.timeline.receive(received)?;
+        done.received += 1;
+        Ok(Fate::Here(save_id(&id)))
+    }
+
+    fn passed(&self, why: String) -> Fate {
+        Fate::Passed {
+            why,
+            reader: READER,
+            size: self.sync.timeline.save_size(),
         }
     }
 
@@ -528,11 +576,18 @@ fn failed(fate: &Fate) -> Option<&Failed> {
     }
 }
 
-fn passed(why: String) -> Fate {
-    Fate::Passed {
-        why,
-        reader: READER,
-    }
+/// The sha256 of the saves that are on the server, as far as their bytes are known here.
+fn there_now<'a>(state: &State, entries: &'a [Entry]) -> HashSet<&'a str> {
+    let listed = state.there.values().filter(|there| there.listed);
+    let ids: HashSet<String> = listed
+        .filter_map(|there| match &there.fate {
+            Fate::Here(id) | Fate::Ours(id) => Some(id.to_string()),
+            _ => None,
+        })
+        .collect();
+    let is_there = |entry: &&Entry| ids.contains(&entry.id.to_string());
+    let there = entries.iter().filter(is_there);
+    there.map(|entry| &*entry.sha256).collect()
 }
 
 fn passed_over(there: &There) -> Option<PassedOver> {

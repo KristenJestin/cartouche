@@ -15,8 +15,12 @@ const PATIENCE: u32 = 3;
 pub struct State {
     /// Every save the server ever listed.
     pub there: BTreeMap<SaveKey, There>,
-    /// The entries of this device that are there. One the player removes there is not sent again.
+    /// The entries of this device that were sent.
     pub sent: BTreeSet<SaveId>,
+    /// Those that were no longer there while the game started from them, and left a second time.
+    /// Never a third: the player removes them.
+    #[serde(default)]
+    pub again: BTreeSet<SaveId>,
     /// Those that could not be sent yet.
     pub unsent: BTreeMap<SaveId, Failed>,
 }
@@ -29,7 +33,7 @@ pub struct There {
     pub made: u64,
     /// Whether the last list still had it.
     pub listed: bool,
-    /// The place of the newest entry here when it was first seen.
+    /// The place of the newest entry here when it was first seen with that time.
     pub after: u64,
     pub fate: Fate,
 }
@@ -41,7 +45,12 @@ pub enum Fate {
     /// Could not be fetched yet.
     Failed(Failed),
     /// It is not something this app can use, and why.
-    Passed { why: String, reader: u32 },
+    Passed {
+        why: String,
+        reader: u32,
+        /// The size of the game's saves at that time: another one may change the answer.
+        size: Option<u64>,
+    },
     /// The entry that holds it.
     Here(SaveId),
     /// The entry of this device that was sent.

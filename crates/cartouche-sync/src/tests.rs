@@ -707,14 +707,131 @@ fn a_server_that_refuses_everything_is_left_alone_and_nothing_is_given_up() {
 }
 
 #[test]
-fn a_save_the_player_removed_from_the_server_is_not_sent_again() {
+fn a_save_gone_from_the_server_leaves_again_once_if_the_game_starts_from_it() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    device.plays(20, &save(2));
+    device.shares(&server);
+    assert_eq!(device.sync().status().only_here, 0);
+    server.inner().saves.clear();
+    assert_eq!(device.shares(&server).sent, 1);
+    assert_eq!(server.contents(), [2]);
+    assert_eq!(device.sync().status().only_here, 1);
+    // Gone again: the player does not want it there.
+    server.inner().saves.clear();
+    assert_eq!(device.shares(&server), NOTHING);
+    assert!(server.contents().is_empty());
+    let status = device.sync().status();
+    assert_eq!((status.waiting, status.only_here), (0, 2));
+    assert_eq!(device.contents(), [1, 2], "and all stay here");
+}
+
+#[test]
+fn a_save_that_is_there_under_another_name_is_not_sent_again() {
     let (server, device) = (Server::default(), Device::new());
     device.plays(10, &save(1));
     device.shares(&server);
     server.inner().saves.clear();
+    server.has("copy.sav", 5, &save(1));
+    device.shares(&server);
     assert_eq!(device.shares(&server), NOTHING);
-    assert!(server.contents().is_empty());
-    assert_eq!(device.contents(), [1], "and stays here");
+    assert_eq!(server.contents(), [1]);
+    assert_eq!(device.sync().status().only_here, 0);
+}
+
+#[test]
+fn the_saves_that_never_leave_are_counted() {
+    let (first, second, device) = (Server::default(), Server::default(), Device::new());
+    first.has("theirs.sav", 5, &save(5));
+    device.plays(10, &save(1));
+    device.put("game.sav.unsettled", 20, &save(2));
+    device.shares(&first);
+    let status = device.sync().status();
+    assert_eq!((status.unfinished, status.only_here), (1, 0));
+    // Another account: what came from the first stays here, and it is said.
+    device.forgets_what_was_done();
+    device.shares(&second);
+    assert_eq!(second.contents(), [1]);
+    let status = device.sync().status();
+    assert_eq!((status.waiting, status.only_here), (0, 1));
+    // Finished since, though the app was killed before the entry.
+    std::fs::remove_file(device.0.path().join("game/game.sav.unsettled")).unwrap();
+    device.plays(21, &save(2));
+    assert_eq!(device.sync().status().unfinished, 0);
+    device.shares(&second);
+    assert_eq!(second.contents(), [1, 2]);
+}
+
+/// A save as DeSmuME writes it.
+fn dsv(save: &[u8]) -> Vec<u8> {
+    let mut dsv = save.to_vec();
+    dsv.extend(
+        b"|<--Snip above here to create a raw sav by excluding this DeSmuME savedata footer:",
+    );
+    dsv.extend([7; 24]);
+    dsv.extend(b"|-DESMUME SAVE-|");
+    assert_eq!(dsv.len(), save.len() + 122);
+    dsv
+}
+
+/// `save`, then `n` times this byte.
+fn padded(save: &[u8], byte: u8, n: usize) -> Vec<u8> {
+    [save, &vec![byte; n]].concat()
+}
+
+#[test]
+fn a_save_that_other_apps_made_longer_is_cut_for_the_game() {
+    for has_played in [false, true] {
+        let (server, device) = (Server::default(), Device::new());
+        if has_played {
+            device.plays(500, &save(9));
+        }
+        server.has("1.dsv", 1, &dsv(&save(1)));
+        server.has("2.srm", 2, &padded(&save(2), 0xFF, 100));
+        server.has("3.sav", 3, &padded(&save(3), 0, 1000));
+        server.has(
+            "4.zip",
+            4,
+            &zip_of(&[("4.dsv", &dsv(&save(4))), ("a.txt", b"a")]),
+        );
+        server.has("5.dsv", 5, &dsv(&padded(&save(5), 0xFF, 700)));
+        // More of the save, or of something else: nobody knows.
+        server.has("no.sav", 6, &padded(&save(6), 1, 100));
+        server.has(
+            "neither.sav",
+            7,
+            &padded(&padded(&save(7), 0, 50), 0xFF, 50),
+        );
+        assert_eq!(device.shares(&server).received, 5);
+        let entries = device.entries();
+        assert!(entries.iter().all(|entry| entry.size == 512), "{entries:?}");
+        let contents = device.contents();
+        assert_eq!(contents[contents.len() - 5..], [1, 2, 3, 4, 5]);
+        assert_eq!(device.sync().status().passed_over.len(), 2);
+    }
+}
+
+#[test]
+fn a_longer_copy_of_this_devices_own_save_is_no_second_entry() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    device.plays(20, &save(2));
+    server.has("copy.srm", 30, &padded(&save(1), 0xFF, 7680));
+    assert_eq!(device.shares(&server).received, 0);
+    assert_eq!(device.contents(), [1, 2]);
+}
+
+#[test]
+fn a_save_refused_for_its_size_is_tried_again_when_the_games_size_changes() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(10, &save(1));
+    server.has("real.sav", 5, &[7; 8192]);
+    device.shares(&server);
+    assert_eq!(device.sync().status().passed_over.len(), 1);
+    // The emulator learnt the size of the memory.
+    device.plays(20, &[8; 8192]);
+    assert_eq!(device.shares(&server).received, 1);
+    assert!(device.sync().status().passed_over.is_empty());
 }
 
 // Saying it.

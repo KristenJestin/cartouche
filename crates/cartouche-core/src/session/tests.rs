@@ -591,6 +591,31 @@ fn a_save_made_just_before_a_restart_or_a_reset_gets_an_entry() {
 }
 
 #[test]
+fn half_a_save_that_stays_the_same_in_the_next_game_is_still_unfinished() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    // Left in the middle of a save.
+    device.game("save=512\nwrite=2-1000000\nscreen=ds");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.leave().unwrap();
+    // Nobody writes the rest of it: that it no longer changes says nothing.
+    device.game(QUIET_GAME);
+    let session = device.start(&timeline, None).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    session.leave().unwrap();
+    let list = entries(&timeline);
+    let saves: Vec<_> = list.iter().filter(|e| e.kind == Kind::Save).collect();
+    assert!(!saves.is_empty());
+    assert!(
+        saves.iter().all(|e| e.cause == Cause::Unfinished),
+        "{saves:?}"
+    );
+}
+
+#[test]
 fn a_start_that_is_refused_leaves_the_games_save_as_it_was() {
     let _one = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();

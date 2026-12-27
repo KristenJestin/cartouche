@@ -25,7 +25,7 @@ pub fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if names.len() > 1 {
         names.retain(|name| {
             let end = name.rsplit_once('.').map(|(_, end)| end.to_lowercase());
-            matches!(end.as_deref(), Some("sav" | "srm"))
+            matches!(end.as_deref(), Some("sav" | "srm" | "dsv"))
         });
     }
     let [name] = &names[..] else {

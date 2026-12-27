@@ -5,7 +5,7 @@
 //! `Source::send_save` writes, and it only adds.
 //!
 //! **What leaves**: each save the game made on this device ([`Cause::Saved`]), in order. Not:
-//! - [`Cause::Unfinished`]: it may be half a save, nothing there could say so, and another device
+//! - [`Cause::Unfinished`]: it may be half a save ([`Status::unfinished`] counts them), nothing there could say so, and another device
 //!   would offer it as the newest. It stays in the list of this device;
 //! - [`Cause::Imported`]: all that is known of its time is when the file was brought, so that an old
 //!   save would pass for the newest on every other device. Once the player goes back to it and the
@@ -16,6 +16,9 @@
 //! **What waits** is not a list of its own, which could be lost: it is every such entry of the
 //! timeline that was not sent yet. The file kept beside only remembers what was done. Without it
 //! everything is looked at again, and the ids find what is already here or there.
+//!
+//! **What the server no longer has** is not sent again: the player may have removed it. Except the
+//! save the game starts from, once. [`Status::only_here`] counts all that will not leave.
 //!
 //! **The id of an entry** travels with the save when the source keeps it. A save without one, made
 //! by another app, gets the same id on every device: a digest of its bytes and of its time.

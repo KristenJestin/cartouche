@@ -1,6 +1,6 @@
 //! A RomM made for the tests, on this machine only. It does what the source of RomM 5.5.2 does for
 //! the few pages this crate asks for, its bad habits included: a save sent under the name of
-//! another takes its place.
+//! another takes its place, and the saves of a game that is gone are an empty list.
 #![allow(dead_code, reason = "each program of tests uses a part of it")]
 
 use std::collections::HashMap;
@@ -86,6 +86,8 @@ pub struct State {
     pub cut_next_file: Option<usize>,
     /// The next save sent is kept, and the answer that says so never arrives.
     pub loses_next_answer: bool,
+    /// How many saves were ever sent.
+    pub uploads: u64,
     pub requests: Vec<Request>,
     /// Answers first, when it has something to say.
     pub instead: Option<Instead>,
@@ -108,6 +110,7 @@ impl FakeRomm {
             saves: Vec::new(),
             cut_next_file: None,
             loses_next_answer: false,
+            uploads: 0,
             requests: Vec::new(),
             instead: None,
         }));
@@ -145,6 +148,28 @@ impl FakeRomm {
         rom["files"][0]["sha1_hash"] = json!(sha1_of(bytes));
         state.roms.push(rom);
         state.files.insert(id + 1000, bytes.to_vec());
+    }
+
+    /// The game was removed, then found again by a scan: it is a new one, and its saves without a
+    /// slot are gone.
+    pub fn scans_again(&self, old: u64, new: u64) {
+        let mut state = self.state();
+        for rom in state.roms.iter_mut().filter(|rom| rom["id"] == old) {
+            rom["id"] = json!(new);
+        }
+        state.saves.retain(|(save, _)| save["rom_id"] != old);
+    }
+
+    /// The server's own time of a save, in seconds since 1970, of less than an hour.
+    pub fn dates(&self, id: u64, seconds: u64) {
+        let time = format!(
+            "1970-01-01T00:{:02}:{:02}+00:00",
+            seconds / 60,
+            seconds % 60
+        );
+        let mut state = self.state();
+        let save = state.saves.iter_mut().find(|(save, _)| save["id"] == id);
+        save.unwrap().0["updated_at"] = json!(time);
     }
 
     pub fn has_save(&self, id: u64, rom: u64, name: &str, bytes: &[u8]) {
@@ -279,6 +304,16 @@ fn answer(request: &Request, state: &mut State) -> Answer {
             let page: Vec<&Value> = on_it.skip(number("offset")).take(number("limit")).collect();
             Answer::json(200, &json!({ "items": page, "total": null }))
         }
+        ("GET", ["roms", id]) => {
+            let found = state
+                .roms
+                .iter()
+                .find(|rom| rom["id"].as_u64() == id.parse().ok());
+            found.map_or_else(
+                || Answer::detail(404, "Rom not found"),
+                |rom| Answer::json(200, rom),
+            )
+        }
         ("GET", ["roms", file, "files", "content", _]) => file_content(request, state, file),
         ("GET", ["saves"]) => {
             let rom = request.query("rom_id").unwrap().parse().ok();
@@ -353,12 +388,26 @@ fn add_save(request: &Request, state: &mut State) -> Answer {
     let name = name.split_once('"').unwrap().0;
     let end = body.len() - format!("\r\n--{edge}--\r\n").len();
     let bytes = body[start + 4..end].to_vec();
-    let id = 500 + state.saves.len() as u64;
-    let save = save(id, rom, name, &bytes, request.query("device_id"));
-    state
-        .saves
-        .retain(|(old, _)| old["file_name"] != save["file_name"]);
-    state.saves.push((save.clone(), bytes));
+    if !state.roms.iter().any(|known| known["id"] == rom) {
+        return Answer::detail(404, "Rom not found");
+    }
+    state.uploads += 1;
+    let id = 500 + state.uploads;
+    let mut save = save(id, rom, name, &bytes, request.query("device_id"));
+    save["updated_at"] = json!(format!(
+        "2026-01-02T04:{:02}:{:02}+00:00",
+        state.uploads / 60,
+        state.uploads % 60
+    ));
+    let is_it = |old: &Value| old["file_name"] == save["file_name"] && old["rom_id"] == rom;
+    match state.saves.iter_mut().find(|(old, _)| is_it(old)) {
+        // The same line, with other bytes.
+        Some((old, there)) => {
+            save["id"] = old["id"].clone();
+            (*old, *there) = (save.clone(), bytes);
+        }
+        None => state.saves.push((save.clone(), bytes)),
+    }
     let mut answer = Answer::json(200, &save);
     if std::mem::take(&mut state.loses_next_answer) {
         answer.cut_after = Some(1);

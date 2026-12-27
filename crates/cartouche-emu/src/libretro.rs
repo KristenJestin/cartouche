@@ -199,7 +199,6 @@ const GET_CAN_DUPE: c_uint = 3;
 const GET_SYSTEM_DIRECTORY: c_uint = 9;
 const SET_PIXEL_FORMAT: c_uint = 10;
 const GET_VARIABLE: c_uint = 15;
-#[cfg(test)]
 const SET_VARIABLES: c_uint = 16;
 const GET_VARIABLE_UPDATE: c_uint = 17;
 const GET_INPUT_DEVICE_CAPABILITIES: c_uint = 24;
@@ -225,9 +224,11 @@ struct Host {
     draw: bool,
     input: Input,
     played: Played,
-    /// The options the core has, with the values each can take.
-    #[cfg(test)]
+    /// The options the core has, with the values each can take, and those of ours it has read.
+    /// Only the tests look at them, but they are noted in every build, so that the tests run what
+    /// the player does.
     offered: Vec<(String, String)>,
+    read: Vec<&'static CStr>,
 }
 
 thread_local! {
@@ -257,12 +258,15 @@ unsafe extern "C" fn environment(command: c_uint, data: *mut c_void) -> bool {
                 let variable = &mut *data.cast::<Variable>();
                 let key = CStr::from_ptr(variable.key);
                 let ours = DS_OPTIONS.iter().find(|(k, _)| *k == key);
-                let Some((_, value)) = ours.filter(|_| host.system == System::Ds) else {
+                let Some((key, value)) = ours.filter(|_| host.system == System::Ds) else {
                     return false;
                 };
                 variable.value = value.as_ptr();
+                if !host.read.contains(key) {
+                    host.read.push(key);
+                }
             }
-            #[cfg(test)]
+            // melonDS DS reads the options it is given only when this is answered.
             SET_VARIABLES => {
                 let text = |p| CStr::from_ptr(p).to_string_lossy().into_owned();
                 let mut next = data.cast::<Variable>().cast_const();
@@ -291,13 +295,13 @@ unsafe extern "C" fn environment(command: c_uint, data: *mut c_void) -> bool {
     .unwrap_or(false)
 }
 
-/// Bytes per pixel. mGBA may announce XRGB8888 and send RGB565, as its Android build did: a row too
+/// Bytes per pixel, unless the rows are too short for any. mGBA may announce XRGB8888 and send RGB565, as its Android build did: a row too
 /// short for four bytes per pixel has two.
-fn pixel_size(format: Format, pitch: usize, width: usize) -> usize {
+fn pixel_size(format: Format, pitch: usize, width: usize) -> Option<usize> {
     if format == Format::Xrgb8888 && pitch >= width * 4 {
-        4
+        Some(4)
     } else {
-        2
+        (pitch >= width * 2).then_some(2)
     }
 }
 
@@ -308,10 +312,9 @@ fn picture(
     width: usize,
     first: usize,
     height: usize,
-    format: Format,
+    size: usize,
 ) -> Picture {
     let mut rgba = Vec::with_capacity(width * height * 4);
-    let size = pixel_size(format, pitch, width);
     for row in data.chunks(pitch).skip(first).take(height) {
         let row = &row[..width * size];
         if size == 4 {
@@ -350,12 +353,17 @@ unsafe extern "C" fn video_refresh(
         if !host.draw {
             return;
         }
-        let (system, format) = (host.system, host.format);
+        // A panic must not cross back into the core: it would end the program there and then,
+        // before the save is written.
+        let Some(pixel) = pixel_size(host.format, pitch, width) else {
+            return;
+        };
+        let system = host.system;
         // Safety: the core gives `height` rows `pitch` bytes apart. The last one may stop at its
         // last pixel.
-        let size = pitch * (height - 1) + width * pixel_size(format, pitch, width);
+        let size = pitch * (height - 1) + width * pixel;
         let data = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size) };
-        let part = |first, height| picture(data, pitch, width, first, height, format);
+        let part = |first, height| picture(data, pitch, width, first, height, pixel);
         host.played.screens = if system == System::Ds && (width, height) == (DS_WIDTH, 384) {
             vec![part(0, DS_SCREEN), part(DS_SCREEN, DS_SCREEN)]
         } else {
@@ -433,6 +441,8 @@ pub(crate) struct Core {
     functions: Functions,
     pub name: String,
     pub version: String,
+    /// The game's sha256.
+    pub game: String,
     has_game: bool,
     // In this order: the library is closed before another core may be loaded.
     _library: Library,
@@ -478,9 +488,10 @@ impl Core {
             draw: true,
             input: Input::default(),
             played: Played::default(),
-            #[cfg(test)]
             offered: Vec::new(),
+            read: Vec::new(),
         };
+        let sha256 = game.sha256();
         let name = CString::new(game.name)
             .map_err(|_| Error::Game(io::Error::from(io::ErrorKind::InvalidInput)))?;
 
@@ -498,6 +509,7 @@ impl Core {
             functions,
             name: String::new(),
             version: String::new(),
+            game: sha256,
             has_game: false,
             _library: library,
             _turn: turn,
@@ -577,6 +589,7 @@ impl Core {
             done.then(|| State {
                 core: self.name.clone(),
                 version: self.version.clone(),
+                game: self.game.clone(),
                 data,
             })
             .ok_or(Error::State)
@@ -604,8 +617,8 @@ impl Drop for Core {
 }
 
 #[cfg(test)]
-pub(crate) fn offered() -> Vec<(String, String)> {
-    with_host(|host| host.offered.clone()).unwrap()
+pub(crate) fn options() -> (Vec<(String, String)>, Vec<&'static CStr>) {
+    with_host(|host| (host.offered.clone(), host.read.clone())).unwrap()
 }
 
 #[cfg(test)]
@@ -631,7 +644,8 @@ mod tests {
             // What mGBA's Android build does.
             (&narrow[..6].to_vec(), 6, Format::Xrgb8888),
         ] {
-            let picture = picture(data, pitch, 2, 0, 1, format);
+            let size = pixel_size(format, pitch, 2).unwrap();
+            let picture = picture(data, pitch, 2, 0, 1, size);
             assert_eq!(picture.rgba, [red, white].concat(), "{format:?}");
         }
     }

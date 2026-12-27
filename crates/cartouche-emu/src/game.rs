@@ -4,6 +4,8 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use crate::Error;
 
 /// The console a game is for. It alone decides the emulator.
@@ -30,6 +32,14 @@ pub(crate) struct Game {
     pub system: System,
     pub name: String,
     pub bytes: Vec<u8>,
+}
+
+impl Game {
+    /// What tells this game from any other, whatever its file is called.
+    pub fn sha256(&self) -> String {
+        let hash = Sha256::digest(&self.bytes);
+        hash.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
 }
 
 /// The largest DS card. A zip announces any size it likes: more than this is not a game.

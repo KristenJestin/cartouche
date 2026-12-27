@@ -18,8 +18,12 @@ pub enum Error {
     Save(io::Error),
     /// The state was made by another emulator, or by another version of this one.
     OtherCore { made_by: String, running: String },
+    /// The state is one of another game.
+    OtherGame,
     /// The emulator could not make this state or go back to it.
     State,
+    /// The player was called from inside its own `Output`, on the thread that would have to answer.
+    FromOutput,
     /// The game is no longer running.
     Stopped,
 }
@@ -37,6 +41,8 @@ impl fmt::Display for Error {
                 f,
                 "this state was made by {made_by} and cannot be loaded by {running}"
             ),
+            Error::OtherGame => write!(f, "this state was made in another game"),
+            Error::FromOutput => write!(f, "the game cannot be asked this from its own output"),
             Error::State => write!(f, "the emulator cannot take or load this state"),
             Error::Stopped => write!(f, "the game is no longer running"),
         }

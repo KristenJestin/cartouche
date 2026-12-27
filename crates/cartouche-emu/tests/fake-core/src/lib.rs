@@ -5,6 +5,8 @@
 //! - `save=N`: N bytes of save memory, 0xFF at first;
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
+//! - `state=without-save`: a state leaves the save memory alone, as mGBA's does;
+//! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.
 //!
@@ -32,6 +34,8 @@ struct Fake {
     write: std::ops::Range<u32>,
     ds: bool,
     wide: bool,
+    state_has_save: bool,
+    pitch: usize,
     frame: u32,
     last_input: [i16; 4],
 }
@@ -124,6 +128,8 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         write: 0..0,
         ds: false,
         wide: false,
+        state_has_save: true,
+        pitch: 0,
         frame: 0,
         last_input: [0; 4],
     });
@@ -181,6 +187,8 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     let mut id: c_uint = if fake.wide { 1 } else { 2 };
                     assert!((fake.environment)(10, (&raw mut id).cast()));
                 }
+                ("state", what) => fake.state_has_save = what != "without-save",
+                ("pitch", n) => fake.pitch = n.parse().unwrap(),
                 ("ask", keys) => {
                     for key in keys.split(',') {
                         fake.log(&format!("option {key}={}", fake.option(key)));
@@ -230,6 +238,7 @@ pub extern "C" fn retro_run() {
         let mut wanted: c_uint = 3;
         assert!((fake.environment)(47 | 0x10000, (&raw mut wanted).cast()));
         let (width, height) = if fake.ds { (256, 384) } else { (240, 160) };
+        let pitch = |row: usize| if fake.pitch > 0 { fake.pitch } else { row };
         if wanted & 1 == 0 {
             fake.log(&format!("frame {} not drawn", fake.frame));
         } else if fake.wide {
@@ -241,11 +250,11 @@ pub extern "C" fn retro_run() {
                 }
             };
             let pixels: Vec<u32> = (0..height).flat_map(|row| vec![color(row); 256]).collect();
-            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, 256 * 4);
+            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, pitch(256 * 4));
         } else {
             let color = |row| if row < height / 2 { 0xf800u16 } else { 0x001f };
             let pixels: Vec<u16> = (0..height).flat_map(|row| vec![color(row); 256]).collect();
-            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, 256 * 2);
+            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, pitch(256 * 2));
         }
         if wanted & 2 != 0 {
             let samples = [7i16; 1000];
@@ -286,7 +295,9 @@ pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool
         }
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         fake.frame = u32::from_le_bytes(data[..4].try_into().unwrap());
-        fake.save.copy_from_slice(&data[4..]);
+        if fake.state_has_save {
+            fake.save.copy_from_slice(&data[4..]);
+        }
         fake.log(&format!("back to frame {}", fake.frame));
         true
     })

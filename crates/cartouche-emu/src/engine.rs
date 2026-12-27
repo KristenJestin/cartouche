@@ -1,7 +1,7 @@
 //! One game, one frame at a time, on the caller's thread and at the caller's time.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::libretro::{Core, Input, Picture};
@@ -10,7 +10,8 @@ use crate::save::Keeper;
 use crate::{Error, State, game};
 
 /// Where a running game sends what it makes. Everything is called on the game's own thread: what
-/// takes long here makes the game late.
+/// takes long here makes the game late, and the [`crate::Player`] answers nothing but
+/// [`Error::FromOutput`] from here. A panic here ends the game, once its save is on the disk.
 pub trait Output: Send + 'static {
     /// A new picture: one screen for the GBA, the top one then the bottom one for the DS. A frame
     /// that looks like the one before, or that was not drawn to catch up, is not announced.
@@ -23,6 +24,11 @@ pub trait Output: Send + 'static {
     /// The game finished a save, and it is on the disk. `save` is the whole of it.
     fn saved(&mut self, save: &[u8]);
 
+    /// A save was put aside for good at `path`, because the game goes on from another one: it was
+    /// closed in the middle of a save, or went back to a state. To be offered to the player: when
+    /// the game says its save is corrupt, this is the good one. The same path may come again.
+    fn kept(&mut self, path: &Path);
+
     /// A save could not be written. It is tried again a second later.
     fn save_failed(&mut self, error: &io::Error);
 }
@@ -32,8 +38,8 @@ pub trait Output: Send + 'static {
 pub struct Setup {
     /// A `.gba`, a `.nds`, or a `.zip` that holds one of them.
     pub game: PathBuf,
-    /// The save's file, made when the game first saves. [`crate::PREVIOUS`] and
-    /// [`crate::UNSETTLED`] name the ones kept beside it.
+    /// The save's file, made when the game first saves. [`crate::PREVIOUS`], [`crate::UNSETTLED`]
+    /// and [`crate::KEPT`] name the ones beside it.
     pub save: PathBuf,
     /// The folder of the cores, as `tools/fetch-cores.sh` fills it. Empty on Android, whose
     /// packaged libraries are found by their name alone.
@@ -50,11 +56,15 @@ pub(crate) struct Engine<O> {
 }
 
 impl<O: Output> Engine<O> {
-    pub fn load(setup: Setup, output: O) -> Result<Engine<O>, Error> {
+    pub fn load(setup: Setup, mut output: O) -> Result<Engine<O>, Error> {
         let game = game::open(&setup.game)?;
         let system = game.system;
         let mut core = Core::load(&setup.cores, &setup.folder, game)?;
-        let keeper = Keeper::load(setup.save, system, core.save_memory()).map_err(Error::Save)?;
+        let (keeper, kept) =
+            Keeper::load(setup.save, system, core.save_memory()).map_err(Error::Save)?;
+        if let Some(path) = kept {
+            output.kept(&path);
+        }
         Ok(Engine {
             core,
             pacer: Pacer::default(),
@@ -86,8 +96,13 @@ impl<O: Output> Engine<O> {
         }
         if let Some(memory) = self.core.save_memory() {
             match self.keeper.watch(memory, now, 1.0 / timing.fps) {
-                Ok(true) => self.output.saved(memory),
-                Ok(false) => {}
+                Ok(Some(finished)) => {
+                    if let Some(path) = finished.kept {
+                        self.output.kept(&path);
+                    }
+                    self.output.saved(memory);
+                }
+                Ok(None) => {}
                 Err(e) => self.output.save_failed(&e),
             }
         }
@@ -110,7 +125,14 @@ impl<O: Output> Engine<O> {
     pub fn reset(&mut self, now: Instant) -> Result<(), Error> {
         self.flush(now)?;
         self.core.reset();
+        self.stray();
         Ok(())
+    }
+
+    fn stray(&mut self) {
+        if let Some(memory) = self.core.save_memory() {
+            self.keeper.stray(memory);
+        }
     }
 
     pub fn state(&mut self) -> Result<State, Error> {
@@ -118,10 +140,26 @@ impl<O: Output> Engine<O> {
     }
 
     pub fn load_state(&mut self, state: &State, now: Instant) -> Result<(), Error> {
-        state.check(&self.core.name, &self.core.version)?;
-        // A DS state brings its own save memory back with it.
+        state.check(&self.core)?;
         self.flush(now)?;
-        self.core.load_state(state)
+        // A DS state brings its own save memory back with it.
+        if let Some(memory) = self.core.save_memory()
+            && let Some(path) = self.keeper.keep(memory).map_err(Error::Save)?
+        {
+            self.output.kept(&path);
+        }
+        self.core.load_state(state)?;
+        self.stray();
+        Ok(())
+    }
+}
+
+impl<O> Drop for Engine<O> {
+    /// However the game ends, a panic of the output included, what it wrote is on the disk.
+    fn drop(&mut self) {
+        if let Some(memory) = self.core.save_memory() {
+            let _ = self.keeper.flush(memory, Instant::now());
+        }
     }
 }
 

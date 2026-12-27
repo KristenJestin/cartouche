@@ -20,5 +20,5 @@ pub use error::Error;
 pub use game::System;
 pub use libretro::{Buttons, Picture};
 pub use player::Player;
-pub use save::{PREVIOUS, UNSETTLED};
+pub use save::{KEPT, PREVIOUS, UNSETTLED};
 pub use state::State;

@@ -41,6 +41,9 @@ impl Outside {
 /// A running game. Its methods may be called from any thread; dropping it stops the game.
 ///
 /// There is one at a time in the whole program (see the crate's documentation).
+///
+/// From inside its own [`Output`] every request is refused with [`Error::FromOutput`]: the thread
+/// that would answer is the one that asks.
 pub struct Player {
     commands: Sender<Command>,
     outside: Arc<Mutex<Outside>>,
@@ -119,8 +122,9 @@ impl Player {
     }
 
     /// Goes back to `state`; the present moment is lost unless [`Player::state`] was asked for it
-    /// first. A DS state brings back the save memory of its time, which then becomes the newest
-    /// save.
+    /// first. No save is lost: a DS state brings back the save memory of its time, so whatever
+    /// the game has not finished saving, then the newest finished save once the game replaces it,
+    /// are put aside ([`Output::kept`]).
     pub fn load_state(&self, state: State) -> Result<(), Error> {
         self.ask(|reply| Command::LoadState(state, reply))
     }
@@ -134,12 +138,25 @@ impl Player {
         let Some(thread) = self.thread.take() else {
             return Ok(());
         };
-        let answer = self.ask(Command::Stop);
+        if thread.thread().id() == std::thread::current().id() {
+            // Dropped by its own output: it cannot wait for itself. It stops once back in its loop.
+            let _ = self.commands.send(Command::Stop(mpsc::channel().0));
+            return Err(Error::FromOutput);
+        }
+        let answer = self.request(Command::Stop);
         let _ = thread.join();
         answer
     }
 
     fn ask<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Error> {
+        let thread = self.thread.as_ref().map(|t| t.thread().id());
+        if thread == Some(std::thread::current().id()) {
+            return Err(Error::FromOutput);
+        }
+        self.request(command)
+    }
+
+    fn request<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T, Error> {
         let (reply, answer) = mpsc::channel();
         let _ = self.commands.send(command(reply));
         answer.recv().unwrap_or(Err(Error::Stopped))

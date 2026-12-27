@@ -15,6 +15,7 @@ pub(super) enum Event {
     Frame(Vec<Picture>),
     Sound(usize, f64),
     Saved(Vec<u8>),
+    Kept(PathBuf),
     SaveFailed,
 }
 
@@ -29,6 +30,9 @@ impl Output for Events {
     }
     fn saved(&mut self, save: &[u8]) {
         let _ = self.0.send(Event::Saved(save.to_vec()));
+    }
+    fn kept(&mut self, path: &Path) {
+        let _ = self.0.send(Event::Kept(path.to_owned()));
     }
     fn save_failed(&mut self, _: &io::Error) {
         let _ = self.0.send(Event::SaveFailed);
@@ -104,6 +108,18 @@ impl Device {
 
     fn previous(&self) -> Option<Vec<u8>> {
         self.read(&format!("saves/game.sav{PREVIOUS}"))
+    }
+
+    /// What was put aside, in order.
+    fn kept(&self) -> Vec<Vec<u8>> {
+        (1..)
+            .map_while(|n| self.read(&format!("saves/game.sav.kept-{n}")))
+            .collect()
+    }
+
+    fn has_save(&self, save: &[u8]) {
+        std::fs::create_dir_all(self.path("saves")).unwrap();
+        std::fs::write(self.path("saves/game.sav"), save).unwrap();
     }
 
     fn log(&self) -> String {
@@ -183,8 +199,7 @@ fn a_ds_save_still_being_written_is_not_stored() {
 fn a_ds_game_stopped_while_it_saves_keeps_the_finished_save() {
     let mut device = Device::new();
     let whole = vec![1; 300];
-    std::fs::create_dir(device.path("saves")).unwrap();
-    std::fs::write(device.path("saves/game.sav"), &whole).unwrap();
+    device.has_save(&whole);
     let setup = device.game("a.nds", "save=300\nwrite=0-300\nscreen=ds");
 
     let mut game = device.start(setup.clone());
@@ -293,6 +308,14 @@ fn a_state_of_another_core_version_is_refused_with_its_reason() {
     );
     assert!(!device.log().contains("back to frame"));
 
+    let other = State {
+        game: "another".into(),
+        ..state.clone()
+    };
+    let refused = game.engine.load_state(&other, device.now);
+    assert!(matches!(refused, Err(Error::OtherGame)));
+    assert!(!device.log().contains("back to frame"));
+
     let cut = State {
         data: state.data[..5].to_vec(),
         ..state
@@ -396,10 +419,143 @@ fn a_reset_restarts_the_game_and_keeps_its_save() {
 }
 
 #[test]
+fn a_reset_never_turns_a_half_written_save_into_a_finished_one() {
+    let mut device = Device::new();
+    let whole = vec![1; 300];
+    device.has_save(&whole);
+    let setup = device.game("a.nds", "save=300\nwrite=200-500\nscreen=ds");
+    let mut game = device.start(setup);
+    device.play(&mut game, 300);
+    game.engine.reset(device.now).unwrap();
+    device.play(&mut game, 120);
+    assert_eq!(device.save().as_ref(), Some(&whole));
+    assert!(device.saved().is_empty());
+
+    // The game then saves again, over the half: finished at last. What was there is put aside,
+    // since the memory it comes from was never whole.
+    device.play(&mut game, 450);
+    assert_eq!(device.save(), Some(vec![0x5a; 300]));
+    assert_eq!(device.kept(), [whole]);
+}
+
+#[test]
+fn a_gba_state_never_turns_a_half_written_save_into_a_finished_one() {
+    let mut device = Device::new();
+    let whole = vec![1; 300];
+    device.has_save(&whole);
+    let script = "save=300\nwrite=200-500\nstate=without-save";
+    let setup = device.game("a.gba", script);
+    let mut game = device.start(setup);
+    device.play(&mut game, 10);
+    let state = game.engine.state().unwrap();
+    device.play(&mut game, 290);
+    game.engine.load_state(&state, device.now).unwrap();
+    device.play(&mut game, 120);
+    assert_eq!(device.save(), Some(whole));
+    assert!(device.saved().is_empty());
+}
+
+#[test]
+fn a_restart_never_turns_a_half_written_save_into_a_finished_one() {
+    let mut device = Device::new();
+    device.has_save(&[1; 300]);
+    let setup = device.game("a.nds", "save=300\nwrite=0-300\nscreen=ds");
+    let mut game = device.start(setup);
+    device.play(&mut game, 100);
+    game.engine.flush(device.now).unwrap();
+    drop(game);
+
+    let idle = device.game("a.nds", "save=300\nscreen=ds");
+    let mut game = device.start(idle);
+    device.play(&mut game, 200);
+    assert_eq!(device.save(), Some(vec![1; 300]));
+    assert!(device.saved().is_empty());
+}
+
+#[test]
+fn a_kill_in_the_middle_of_a_save_never_costs_the_good_one() {
+    let mut device = Device::new();
+    device.has_save(&[1; 300]);
+    let setup = device.game("a.nds", "save=300\nwrite=0-300\nscreen=ds");
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 100);
+    game.engine.flush(device.now).unwrap();
+    drop(game);
+
+    // The game finds it corrupt, starts anew, and finishes three saves.
+    device.events.clear();
+    let mut game = device.start(setup.clone());
+    assert_eq!(device.kept(), [[1; 300]]);
+    device.play(&mut game, 1);
+    let path = device.path("saves/game.sav.kept-1");
+    assert!(matches!(&device.events[0], Event::Kept(p) if *p == path));
+    for fill in 2..5 {
+        game.engine.core.save_memory().unwrap()[10..].fill(fill);
+        device.play(&mut game, 500);
+    }
+    assert_eq!(device.saved().len(), 3);
+    assert_eq!(device.kept(), [[1; 300]]);
+
+    // A second accident does not overwrite the first.
+    let second = device.save().unwrap();
+    game.engine.core.save_memory().unwrap()[0] = 9;
+    game.engine.flush(device.now).unwrap();
+    drop(game);
+    let game = device.start(setup.clone());
+    assert_eq!(device.kept(), [vec![1; 300], second.clone()]);
+    // Nor is the same save put aside each time the game starts.
+    drop(game);
+    device.start(setup);
+    assert_eq!(device.kept(), [vec![1; 300], second]);
+}
+
+#[test]
+fn loading_a_state_keeps_a_save_that_was_not_finished_yet() {
+    let mut device = Device::new();
+    let setup = device.game("a.nds", "save=8\nwrite=20-28\nscreen=ds");
+    let mut game = device.start(setup);
+    device.play(&mut game, 10);
+    let state = game.engine.state().unwrap();
+    // The save is whole, but not for a second yet.
+    device.play(&mut game, 30);
+    game.engine.load_state(&state, device.now).unwrap();
+    assert_eq!(device.kept(), [[0x5a; 8]]);
+    assert_eq!(game.engine.core.save_memory().unwrap(), [0xff; 8]);
+}
+
+#[test]
+fn saves_made_after_going_back_leave_the_newer_one() {
+    let mut device = Device::new();
+    let setup = device.game("a.nds", "save=8\nscreen=ds");
+    let mut game = device.start(setup);
+    let state = game.engine.state().unwrap();
+    game.engine.core.save_memory().unwrap().fill(1);
+    device.play(&mut game, 100);
+    game.engine.load_state(&state, device.now).unwrap();
+    for fill in 2..5 {
+        game.engine.core.save_memory().unwrap().fill(fill);
+        device.play(&mut game, 100);
+    }
+    assert_eq!(device.save(), Some(vec![4; 8]));
+    assert_eq!(device.kept(), [[1; 8]]);
+}
+
+#[test]
+fn a_picture_with_impossible_rows_is_dropped() {
+    let mut device = Device::new();
+    let setup = device.game("a.gba", "save=8\nwrite=0-8\npitch=100");
+    let mut game = device.start(setup);
+    device.play(&mut game, 100);
+    assert!(!device.events.iter().any(|e| matches!(e, Event::Frame(_))));
+    assert_eq!(device.saved().len(), 1);
+}
+
+#[test]
 fn a_game_unloads_and_another_one_loads() {
     let mut device = Device::new();
     let first = device.game("a.gba", "save=8\nwrite=0-8");
-    let second = device.game("b.nds", "screen=ds");
+    let mut second = device.game("b.nds", "screen=ds");
+    second.save.set_file_name("second.sav");
     let mut game = device.start(first.clone());
     device.play(&mut game, 3);
 
@@ -454,10 +610,10 @@ mod player {
         assert_eq!(caught[0], 0x5a);
         assert_eq!(device.save(), None);
 
-        // Nothing moves until it resumes.
+        // Nothing moves until it resumes. Only time can show it: six frames' worth.
         let _ = events.try_iter().count();
-        player.state().unwrap();
-        assert_eq!(events.try_iter().count(), 0);
+        let next = events.recv_timeout(Duration::from_millis(100));
+        assert!(next.is_err(), "the game still runs: {next:?}");
         player.resume();
         assert!(matches!(events.recv().unwrap(), Event::Frame(_)));
         player.stop().unwrap();
@@ -478,6 +634,52 @@ mod player {
         }
         player.stop().unwrap();
         assert!(device.log().contains("input 256 pointer "));
+    }
+
+    /// An output that does something at its first picture.
+    struct AtFirstPicture<F>(Option<F>);
+
+    impl<F: FnOnce() + Send + 'static> Output for AtFirstPicture<F> {
+        fn frame(&mut self, _: Vec<Picture>) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+        fn sound(&mut self, _: &[i16], _: f64) {}
+        fn saved(&mut self, _: &[u8]) {}
+        fn kept(&mut self, _: &Path) {}
+        fn save_failed(&mut self, _: &io::Error) {}
+    }
+
+    #[test]
+    fn a_panic_of_the_output_still_writes_the_save() {
+        let device = Device::new();
+        let setup = device.game("a.nds", "save=8\nwrite=0-8\nscreen=ds");
+        let output = AtFirstPicture(Some(|| panic!("made up by the test")));
+        let player = Player::start(setup, output).unwrap();
+        assert!(matches!(player.stop(), Err(Error::Stopped)));
+        assert_eq!(device.unsettled(), Some(half_written(8, 1)));
+        assert!(device.log().ends_with("unload\ndeinit\n"));
+    }
+
+    #[test]
+    fn its_own_output_cannot_wait_for_it() {
+        let device = Device::new();
+        let (give, given) = mpsc::channel::<Player>();
+        let (tell, told) = mpsc::channel();
+        let output = AtFirstPicture(Some(move || {
+            let player = given.recv().unwrap();
+            let _ = tell.send((player.pause(), player.stop()));
+        }));
+        give.send(Player::start(device.game("a.gba", ""), output).unwrap())
+            .unwrap();
+        let answers = told.recv().unwrap();
+        assert!(matches!(
+            answers,
+            (Err(Error::FromOutput), Err(Error::FromOutput))
+        ));
+        // It stopped all the same: its channel closes with its output.
+        assert!(told.recv().is_err());
     }
 
     #[test]

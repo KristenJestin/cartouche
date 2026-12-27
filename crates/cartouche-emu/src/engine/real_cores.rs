@@ -4,7 +4,7 @@
 
 use super::tests::{Device, Event};
 use super::*;
-use crate::libretro::{DS_OPTIONS, offered};
+use crate::libretro::{DS_OPTIONS, options};
 
 /// Fills the screen's first pixel with red, writes 0x5A at the start of the save, and stops there.
 const GBA_PROGRAM: [u32; 12] = [
@@ -166,12 +166,14 @@ fn mgba_gives_back_the_save_it_was_given() {
 
 #[test]
 #[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
-fn melonds_ds_knows_the_options_it_is_given() {
+fn melonds_ds_knows_and_reads_the_options_it_is_given() {
     let device = Device::new();
     let setup = with_pinned_core(&device, "a.nds", &ds_rom());
     let _game = device.start(setup);
-    let offered = offered();
-    for (key, value) in DS_OPTIONS.map(|(k, v)| (k.to_str().unwrap(), v.to_str().unwrap())) {
+    let (offered, read) = options();
+    for (key, value) in DS_OPTIONS {
+        assert!(read.contains(&key), "{key:?} was never read");
+        let (key, value) = (key.to_str().unwrap(), value.to_str().unwrap());
         // "What it is; one value|another|a third"
         let values = offered.iter().find(|(k, _)| k == key);
         let (_, values) = values.unwrap_or_else(|| panic!("no option {key} in {offered:?}"));

@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 libloading = "0.9"
+sha2 = "0.10"
 # Reading is all that is needed, in pure Rust: it builds for the four systems without a C compiler.
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

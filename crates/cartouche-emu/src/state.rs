@@ -2,16 +2,20 @@ use std::io;
 use std::path::Path;
 
 use crate::Error;
+use crate::libretro::Core;
 use crate::save::write_atomic;
 
 /// A moment of a game, to go back to. Only the very version of the emulator that made it can load
-/// it, so that version is kept with it, in the same file: one can never be lost without the other.
+/// it, and only in the same game, so both are kept with it, in the same file: one can never be lost
+/// without the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
     /// The emulator's name, as it says it.
     pub core: String,
     /// The emulator's version, as it says it.
     pub version: String,
+    /// The sha256 of the game it was made in, in hexadecimal.
+    pub game: String,
     /// The emulator's own bytes.
     pub data: Vec<u8>,
 }
@@ -21,20 +25,22 @@ const FIRST_LINE: &str = "cartouche state 1";
 impl State {
     /// Writes the state at once or not at all: a stop in the middle leaves what was there before.
     pub fn write(&self, path: &Path) -> io::Result<()> {
-        let mut bytes = format!("{FIRST_LINE}\n{}\n{}\n", self.core, self.version).into_bytes();
+        let (core, version, game) = (&self.core, &self.version, &self.game);
+        let mut bytes = format!("{FIRST_LINE}\n{core}\n{version}\n{game}\n").into_bytes();
         bytes.extend_from_slice(&self.data);
         write_atomic(path, &bytes)
     }
 
     pub fn read(path: &Path) -> io::Result<State> {
         let bytes = std::fs::read(path)?;
-        let mut parts = bytes.splitn(4, |b| *b == b'\n');
+        let mut parts = bytes.splitn(5, |b| *b == b'\n');
         let mut line = || parts.next().and_then(|l| std::str::from_utf8(l).ok());
-        let (first, core, version) = (line(), line(), line());
-        match (first, core, version, parts.next()) {
-            (Some(FIRST_LINE), Some(core), Some(version), Some(data)) => Ok(State {
+        let (first, core, version, game) = (line(), line(), line(), line());
+        match (first, core, version, game, parts.next()) {
+            (Some(FIRST_LINE), Some(core), Some(version), Some(game), Some(data)) => Ok(State {
                 core: core.to_owned(),
                 version: version.to_owned(),
+                game: game.to_owned(),
                 data: data.to_vec(),
             }),
             _ => Err(io::Error::new(
@@ -44,15 +50,18 @@ impl State {
         }
     }
 
-    /// Whether the emulator that runs, this one, can load it.
-    pub(crate) fn check(&self, core: &str, version: &str) -> Result<(), Error> {
-        if (&*self.core, &*self.version) == (core, version) {
-            return Ok(());
+    /// Whether what runs in `core` can load it.
+    pub(crate) fn check(&self, core: &Core) -> Result<(), Error> {
+        if self.game != core.game {
+            return Err(Error::OtherGame);
         }
-        Err(Error::OtherCore {
-            made_by: format!("{} {}", self.core, self.version),
-            running: format!("{core} {version}"),
-        })
+        if (&self.core, &self.version) != (&core.name, &core.version) {
+            return Err(Error::OtherCore {
+                made_by: format!("{} {}", self.core, self.version),
+                running: format!("{} {}", core.name, core.version),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -61,12 +70,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_state_keeps_the_name_and_version_of_its_core() {
+    fn a_state_keeps_its_game_and_the_version_of_its_core() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a.state");
         let state = State {
             core: "a core".into(),
             version: "1.2 beta".into(),
+            game: "0123abcd".into(),
             data: b"\nbytes\n\nwith lines\0".to_vec(),
         };
         state.write(&path).unwrap();

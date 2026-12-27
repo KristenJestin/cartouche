@@ -5,11 +5,15 @@
 //! - `save=N`: N bytes of save memory, 0xFF at first;
 //! - `room=N`: until the first frame, or a state, says how much that is, the save memory is N bytes,
 //!   as mGBA's is before it knows the game;
-//! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
+//! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save,
+//!   over and over, with another value each time; `write=held`: so does every frame with a button
+//!   held;
+//! - `quiet=A-B`: from frame A to frame B, it writes nothing all the same;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
-//! - `state=without-save`: a state leaves the save memory alone. mGBA does so until
-//!   the game writes, then brings the whole save of the state's time; melonDS DS does it at once;
+//! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
+//!   writes, when `Core::load_state` finds no save in it;
+//! - `load=refuse`: no state loads; `state=refuse`: none is made;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.
@@ -38,6 +42,10 @@ struct Fake {
     /// The size of the save, while the memory is still larger.
     real_size: Option<usize>,
     write: std::ops::Range<u32>,
+    write_held: bool,
+    quiet: std::ops::Range<u32>,
+    refuses_states: bool,
+    makes_states: bool,
     ds: bool,
     wide: bool,
     scene: bool,
@@ -140,6 +148,10 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         save: Vec::new(),
         real_size: None,
         write: 0..0,
+        write_held: false,
+        quiet: 0..0,
+        refuses_states: false,
+        makes_states: true,
         ds: false,
         wide: false,
         scene: false,
@@ -196,10 +208,17 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     fake.real_size = Some(fake.save.len());
                     fake.save.resize(n.parse().unwrap(), 0xff);
                 }
-                ("write", range) => {
+                ("write", "held") => fake.write_held = true,
+                (key @ ("write" | "quiet"), range) => {
                     let (from, to) = range.split_once('-').unwrap();
-                    fake.write = from.parse().unwrap()..to.parse().unwrap();
+                    let range = from.parse().unwrap()..to.parse().unwrap();
+                    *(if key == "write" {
+                        &mut fake.write
+                    } else {
+                        &mut fake.quiet
+                    }) = range;
                 }
+                ("load", _) => fake.refuses_states = true,
                 ("screen", screen) => fake.ds = screen == "ds",
                 ("format", format) => {
                     fake.wide = format == "8888";
@@ -207,6 +226,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     assert!((fake.environment)(10, (&raw mut id).cast()));
                 }
                 ("picture", what) => fake.scene = what == "scene",
+                ("state", "refuse") => fake.makes_states = false,
                 ("state", what) => fake.state_has_save = what != "without-save",
                 ("pitch", n) => fake.pitch = n.parse().unwrap(),
                 ("ask", keys) => {
@@ -238,12 +258,14 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
 pub extern "C" fn retro_run() {
     with(|fake| unsafe {
         fake.know_the_size();
-        if fake.write.contains(&fake.frame) {
-            let at = (fake.frame - fake.write.start) as usize % fake.save.len();
-            fake.save[at] = 0x5a;
+        let ask = fake.input.unwrap();
+        let writes = fake.write.contains(&fake.frame) && !fake.quiet.contains(&fake.frame);
+        if writes || fake.write_held && ask(0, 1, 0, 256) != 0 {
+            let since = (fake.frame - fake.write.start) as usize;
+            let (pass, at) = (since / fake.save.len(), since % fake.save.len());
+            fake.save[at] = 0x5a ^ pass as u8;
         }
 
-        let ask = fake.input.unwrap();
         let input = [
             ask(0, 1, 0, 256),
             ask(0, 6, 0, 0),
@@ -345,7 +367,7 @@ pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
         let data = unsafe { std::slice::from_raw_parts_mut(data, size) };
         data[..4].copy_from_slice(&fake.frame.to_le_bytes());
         data[4..].copy_from_slice(&fake.save);
-        true
+        fake.makes_states
     })
 }
 
@@ -354,7 +376,7 @@ pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool
     with(|fake| {
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         fake.know_the_size();
-        if size != 4 + fake.save.len() {
+        if fake.refuses_states || size != 4 + fake.save.len() {
             // Refused halfway, as an emulator that finds the damage while it loads.
             fake.save.fill(0xbd);
             return false;

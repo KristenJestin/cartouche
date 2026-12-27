@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use super::tests::{Device, Event};
+use super::tests::{Device, Event, LONG};
 use super::*;
 use crate::libretro::{DS_OPTIONS, options};
 use crate::{Buttons, UNSETTLED};
@@ -125,6 +125,39 @@ const DS_SAVE_PROGRAM: [u32; 50] = [
     0xe12f_ff1e, // bx   lr
 ];
 
+/// Writes 0x5A at the start of the save, and 0xA5 while A is held, on a flash chip: three bytes at
+/// two places come before each.
+const GBA_FLASH_PROGRAM: [u32; 19] = [
+    0xe3a0_0301, // mov  r0, #0x04000000
+    0xe3a0_440e, // mov  r4, #0x0e000000  the save memory
+    0xe284_6c55, // add  r6, r4, #0x5500
+    0xe286_6055, // add  r6, r6, #0x55
+    0xe284_7c2a, // add  r7, r4, #0x2a00
+    0xe287_70aa, // add  r7, r7, #0xaa
+    0xe3a0_805a, // mov  r8, #0x5a
+    0xe3a0_50aa, // write: mov r5, #0xaa
+    0xe5c6_5000, // strb r5, [r6]
+    0xe3a0_5055, // mov  r5, #0x55
+    0xe5c7_5000, // strb r5, [r7]
+    0xe3a0_50a0, // mov  r5, #0xa0        "write a byte"
+    0xe5c6_5000, // strb r5, [r6]
+    0xe5c4_8000, // strb r8, [r4]
+    0xe590_5130, // again: ldr r5, [r0, #0x130]  the buttons, 0 when held
+    0xe315_0001, // tst  r5, #1
+    0x03a0_80a5, // moveq r8, #0xa5
+    0x0aff_fff4, // beq  write
+    0xeaff_fffa, // b    again
+];
+
+/// Counts at the start of its save, and never stops.
+const GBA_RESTLESS_PROGRAM: [u32; 5] = [
+    0xe3a0_440e, // mov  r4, #0x0e000000  the save memory
+    0xe3a0_5000, // mov  r5, #0
+    0xe285_5001, // again: add r5, r5, #1
+    0xe5c4_5000, // strb r5, [r4]
+    0xeaff_fffc, // b    again
+];
+
 /// Fills the DS's memory with noise, up to the other processor's program.
 const DS_NOISE_PROGRAM: [u32; 12] = [
     0xe3a0_0402, // mov  r0, #0x02000000
@@ -172,10 +205,14 @@ fn ds_rom() -> Vec<u8> {
     rom
 }
 
-fn gba_save_rom() -> Vec<u8> {
+fn gba_rom_of(program: &[u32]) -> Vec<u8> {
     let mut rom = gba_rom();
-    put(&mut rom, 0xc0, &GBA_SAVE_PROGRAM);
+    put(&mut rom, 0xc0, program);
     rom
+}
+
+fn gba_save_rom() -> Vec<u8> {
+    gba_rom_of(&GBA_SAVE_PROGRAM)
 }
 
 /// melonDS gives a game it does not know 8 KB to save in, unless it looks like homebrew, as
@@ -261,10 +298,15 @@ impl Seen {
     }
 
     fn frames(&mut self, tap: Option<Buttons>) -> Option<u8> {
-        let mut left = 100;
+        self.some_frames(100, tap)
+    }
+
+    /// The tap is in the first five.
+    fn some_frames(&mut self, count: u32, tap: Option<Buttons>) -> Option<u8> {
+        let mut left = count;
         while left > 0 {
             let input = Input {
-                buttons: tap.filter(|_| left > 95).unwrap_or_default(),
+                buttons: tap.filter(|_| count - left < 5).unwrap_or_default(),
                 stylus: None,
             };
             match self.engine.step(self.now, None, || input) {
@@ -355,8 +397,7 @@ fn the_pinned_cores_begin_from_a_state_with_the_save_of_its_time() {
         let mut again = Seen::from(&setup, Beginning::Snapshot(state));
         let (seen, memory) = again.play(None);
         assert_eq!(seen, red(b't'), "{name}");
-        println!("{name}: until the game writes, the memory begins with {memory:x?}");
-        // Whatever the core shows until then, what the game saves is on top of its own save.
+        assert_eq!(memory, b"\x5athen", "{name}");
         assert_eq!(
             again.play(Some(Buttons::A)),
             (red(b't'), b"\xa5then".to_vec()),
@@ -365,8 +406,92 @@ fn the_pinned_cores_begin_from_a_state_with_the_save_of_its_time() {
         drop(again);
         let save = std::fs::read(&setup.save).unwrap();
         assert_eq!((save.len(), &save[..5]), (size, &b"\xa5then"[..]), "{name}");
+        // The save it replaces comes from elsewhere: it is put aside.
+        let kept = std::fs::read(setup.save.with_file_name("game.sav.kept-1")).unwrap();
+        assert_eq!(kept[..5], *b"\x5anow!", "{name}");
         std::fs::remove_dir_all(setup.save.parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn the_pinned_cores_finish_on_leaving_a_save_made_after_a_state() {
+    let device = Device::new();
+    for (name, rom, size) in [
+        ("sram.gba", gba_save_rom(), 32 << 10),
+        ("flash.gba", gba_rom_of(&GBA_FLASH_PROGRAM), 64 << 10),
+        ("a.nds", ds_save_rom(), 8 << 10),
+    ] {
+        let setup = with_pinned_core(&device, name, &rom);
+        let on_disk = |suffix: &str| {
+            let path = setup.save.with_file_name(format!("game.sav{suffix}"));
+            let save = std::fs::read(path).ok()?;
+            assert_eq!(save.len(), size, "{name}");
+            Some(save[0])
+        };
+        let mut first = Seen::from(&setup, Beginning::Newest);
+        first.play(None);
+        let state = first.engine.state().unwrap();
+        drop(first);
+        assert_eq!(on_disk(""), Some(0x5a), "{name}");
+
+        let mut again = Seen::from(&setup, Beginning::Snapshot(state));
+        again.some_frames(6, Some(Buttons::A));
+        again.engine.flush(again.now).unwrap();
+        assert_eq!(
+            (on_disk(""), on_disk(UNSETTLED)),
+            (Some(0x5a), Some(0xa5)),
+            "{name}"
+        );
+        let left = again.engine.state().unwrap();
+        let started = Instant::now();
+        // The first time it has none to do it in: the program was killed, say.
+        again.engine.finish_save(again.now, || false).unwrap();
+        println!("{name}: there and back in {:?}", started.elapsed());
+        drop(again);
+        assert_eq!(on_disk(UNSETTLED), Some(0xa5), "{name}");
+
+        let mut there = Seen::from(&setup, Beginning::Snapshot(left));
+        assert!(there.engine.keeper.is_pending(), "{name}");
+        let left = there.engine.state().unwrap();
+        let started = Instant::now();
+        there.engine.finish_save(there.now, LONG).unwrap();
+        println!("{name}: finished in {:?}", started.elapsed());
+        assert_eq!((on_disk(""), on_disk(UNSETTLED)), (Some(0xa5), None));
+        assert!(there.reds.try_iter().next().is_none(), "a picture");
+        let back = there.engine.state().unwrap();
+        let differ = back.data.iter().zip(&left.data).filter(|(a, b)| a != b);
+        assert_eq!(differ.count(), 0, "{name}");
+        // And it plays on.
+        assert_eq!(there.play(None).1[0], 0xa5, "{name}");
+        drop(there);
+        std::fs::remove_dir_all(setup.save.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn a_gba_game_that_never_stops_writing_after_a_state_has_its_save_copied() {
+    let device = Device::new();
+    let setup = with_pinned_core(&device, "a.gba", &gba_rom_of(&GBA_RESTLESS_PROGRAM));
+    let mut first = Seen::from(&setup, Beginning::Newest);
+    first.play(None);
+    let state = first.engine.state().unwrap();
+    drop(first);
+    std::fs::remove_dir_all(setup.save.parent().unwrap()).unwrap();
+
+    let mut again = Seen::from(&setup, Beginning::Snapshot(state));
+    let unsettled = setup.save.with_file_name(format!("game.sav{UNSETTLED}"));
+    for _ in 0..5 {
+        again.frames(None);
+    }
+    assert!(!unsettled.exists());
+    again.frames(None);
+    again.frames(None);
+    assert!(unsettled.exists());
+    again.engine.finish_save(again.now, LONG).unwrap();
+    drop(again);
+    assert!(!setup.save.exists(), "it never finished one");
 }
 
 #[test]

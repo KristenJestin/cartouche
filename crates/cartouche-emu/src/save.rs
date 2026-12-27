@@ -16,6 +16,10 @@
 //! without a word. Should it be a half, the game says so, or starts anew; the finished save was put
 //! aside before the game ran, so nothing the game then writes can reach it.
 //!
+//! `<save>.unsettled-in` is not a save: it names the state taken while the game was not known to have
+//! finished `<save>.unsettled`. In that state the game goes on with what it was writing, so there,
+//! and nowhere else, a quiet second still proves that the save is whole.
+//!
 //! This module alone writes the first three. Whoever wants the game to start from another save asks
 //! [`replace_save`], while no game runs on it.
 
@@ -25,6 +29,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 use crate::System;
 
 /// Added to the save's name: the finished save before this one.
@@ -33,6 +39,8 @@ pub const PREVIOUS: &str = ".previous";
 pub const UNSETTLED: &str = ".unsettled";
 /// Added to the save's name, with a number from 1: a save put aside for good.
 pub const KEPT: &str = ".kept-";
+/// Added to the save's name: the sha256 of the state the unsettled save goes on in.
+const UNSETTLED_IN: &str = ".unsettled-in";
 const PART: &str = ".part";
 
 fn beside(path: &Path, suffix: &str) -> PathBuf {
@@ -266,6 +274,10 @@ pub(crate) struct Finished {
     pub kept: Option<PathBuf>,
 }
 
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// mGBA only learns the real size of the memory while the game runs, and then gives a shorter one:
 /// that is not a change.
 fn changed(memory: &[u8], old: &[u8]) -> bool {
@@ -403,6 +415,57 @@ impl Keeper {
             pending.still_since = now;
             pending.still_frames = 0.0;
         }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// `state` was just taken. If it is of a moment whose save is in the unsettled file, the game
+    /// can finish that save when it starts from there.
+    pub fn taken(&mut self, state: &[u8]) {
+        if self.pending.as_ref().is_some_and(|p| p.copied) {
+            let path = beside(&self.files.path, UNSETTLED_IN);
+            // Without it the save only stays unfinished.
+            let _ = self
+                .files
+                .disk
+                .write_atomic(&path, sha256(state).as_bytes());
+        }
+    }
+
+    /// The game has just begun from `state`, which gave `memory`: when that is the unsettled save,
+    /// and the game was still at it in that state, the change is pending again.
+    pub fn go_on(&mut self, memory: &[u8], state: &[u8], now: Instant) {
+        let holds = |suffix: &str, bytes: &[u8]| {
+            read(&beside(&self.files.path, suffix)).is_ok_and(|f| f.as_deref() == Some(bytes))
+        };
+        if holds(UNSETTLED, memory) && holds(UNSETTLED_IN, sha256(state).as_bytes()) {
+            self.pending = Some(Pending {
+                still_since: now,
+                still_frames: 0.0,
+                copied_at: now,
+                copied: true,
+            });
+        }
+    }
+
+    /// Whether the last [`Keeper::flush`] left a change on the disk that is worth running on for.
+    pub fn runs_on(&mut self, now: Instant) -> bool {
+        let Some(pending) = self.pending.as_mut().filter(|p| p.copied) else {
+            return false;
+        };
+        // Until it is finished, the unsettled file stays what the player left.
+        pending.copied_at = now;
+        true
+    }
+
+    /// The game ran on, then went back to where the player left it, and `memory` with it. A save
+    /// it was in the middle of there, it goes on writing. The quiet it had meanwhile counts for
+    /// nothing any more: the same frames would be counted again next time.
+    pub fn is_back(&mut self, memory: &[u8], now: Instant) {
+        self.seen = memory.to_vec();
+        self.resume(now);
     }
 
     fn look(&mut self, memory: &[u8], now: Instant) {

@@ -38,6 +38,13 @@ impl Outside {
     }
 }
 
+/// What plays a game: a [`State`] only loads in the very one that made it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Emulator {
+    pub name: String,
+    pub version: String,
+}
+
 /// A running game. Its methods may be called from any thread; dropping it stops the game.
 ///
 /// There is one at a time in the whole program (see the crate's documentation).
@@ -48,6 +55,7 @@ pub struct Player {
     commands: Sender<Command>,
     outside: Arc<Mutex<Outside>>,
     thread: Option<JoinHandle<()>>,
+    emulator: Emulator,
 }
 
 fn lock(outside: &Mutex<Outside>) -> MutexGuard<'_, Outside> {
@@ -67,7 +75,7 @@ impl Player {
             .stack_size(16 << 20)
             .spawn(move || match Engine::load(setup, output) {
                 Ok(engine) => {
-                    let _ = started.send(Ok(()));
+                    let _ = started.send(Ok(engine.emulator()));
                     play(engine, &inbox, &theirs);
                 }
                 Err(e) => {
@@ -77,13 +85,22 @@ impl Player {
             .map_err(|e| Error::Core(e.to_string()))?;
         // Made before the answer is read: a refusal waits for the thread's end on its way out, and
         // the next game can start at once.
-        let player = Player {
+        let mut player = Player {
             commands,
             outside,
             thread: Some(thread),
+            emulator: Emulator {
+                name: String::new(),
+                version: String::new(),
+            },
         };
-        start.recv().unwrap_or(Err(Error::Stopped))?;
+        player.emulator = start.recv().unwrap_or(Err(Error::Stopped))?;
         Ok(player)
+    }
+
+    /// What plays this game.
+    pub fn emulator(&self) -> &Emulator {
+        &self.emulator
     }
 
     /// What is held from now on: the buttons, and the stylus in pixels of the DS's bottom screen

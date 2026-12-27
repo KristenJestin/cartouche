@@ -15,6 +15,9 @@
 //! made just before leaving is whole and looks the same, and giving the older one would lose it
 //! without a word. Should it be a half, the game says so, or starts anew; the finished save was put
 //! aside before the game ran, so nothing the game then writes can reach it.
+//!
+//! This module alone writes the first three. Whoever wants the game to start from another save asks
+//! [`replace_save`], while no game runs on it.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -39,7 +42,7 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// What is done to files, one step at a time, so that a test can stop at any of them.
-trait Disk {
+pub trait Disk: Send {
     /// Creates the file or empties it, writes it, and waits until it is on the disk.
     fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()>;
     /// Replaces `to` if it exists.
@@ -54,7 +57,21 @@ trait Disk {
     }
 }
 
-struct RealDisk;
+/// The disk itself.
+#[derive(Debug, Clone, Copy)]
+pub struct RealDisk;
+
+impl<D: Disk + ?Sized> Disk for &mut D {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        (**self).write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        (**self).rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        (**self).remove(path)
+    }
+}
 
 impl Disk for RealDisk {
     fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -165,6 +182,19 @@ impl<D: Disk> Files<D> {
         self.forget_unsettled()?;
         Ok(kept)
     }
+}
+
+/// Makes `bytes` the save the game finds next time, whole or not at all: whatever step this stops
+/// at, the game finds the save it would have found before, or this one. What the game was still
+/// writing is dropped with the rest, so whoever calls this has kept it.
+///
+/// Never while a game runs on this save: it would write its own over it.
+pub fn replace_save(disk: &mut dyn Disk, save: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut files = Files {
+        path: save.to_owned(),
+        disk,
+    };
+    files.write_finished(bytes, false).map(drop)
 }
 
 /// How long the memory must stay the same for the game to have finished writing.

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::libretro::{Core, Input, Picture};
 use crate::pace::{Display, Next, Pacer};
+use crate::player::Emulator;
 use crate::save::Keeper;
 use crate::{Error, State, game};
 
@@ -71,6 +72,13 @@ impl<O: Output> Engine<O> {
             keeper,
             output,
         })
+    }
+
+    pub fn emulator(&self) -> Emulator {
+        Emulator {
+            name: self.core.name.clone(),
+            version: self.core.version.clone(),
+        }
     }
 
     /// Computes the frame that is due, or says how long until it is. `input` is asked for only

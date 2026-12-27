@@ -19,6 +19,6 @@ pub use engine::{Output, Setup};
 pub use error::Error;
 pub use game::System;
 pub use libretro::{Buttons, Picture};
-pub use player::Player;
-pub use save::{KEPT, PREVIOUS, UNSETTLED};
+pub use player::{Emulator, Player};
+pub use save::{Disk, KEPT, PREVIOUS, RealDisk, UNSETTLED, replace_save};
 pub use state::State;

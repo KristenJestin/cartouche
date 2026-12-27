@@ -13,6 +13,7 @@ mod platform;
 pub mod play;
 mod saves;
 mod server;
+mod sharing;
 pub mod strings;
 mod theme;
 pub mod update;

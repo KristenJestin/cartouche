@@ -3,6 +3,7 @@
 
 mod gamepad;
 mod saves;
+mod sharing;
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -66,7 +67,7 @@ struct Phone {
     screen: Runtime<State>,
     app: AppHandle<State>,
     speakers: Arc<AtomicU32>,
-    folder: tempfile::TempDir,
+    folder: Arc<tempfile::TempDir>,
     now: f64,
     _one: MutexGuard<'static, ()>,
 }
@@ -104,7 +105,8 @@ impl Phone {
         let file = names
             .find(|file| file.extension().is_some_and(|e| e == "gba" || e == "nds"))
             .unwrap();
-        self.app.update(move |state, tx| state.open_game(file, tx));
+        self.app
+            .update(move |state, tx| state.open_game(file, None, tx));
         self.frame();
         self.play().unwrap().computed.start();
         self.until("the game runs again", |phone| phone.frames() > 0);
@@ -120,8 +122,21 @@ impl Phone {
         touch_buttons: bool,
         in_library: bool,
     ) -> Phone {
+        let folder = Arc::new(tempfile::tempdir().unwrap());
+        let vault = in_library.then(|| Arc::new(NoVault) as Arc<dyn cartouche_library::Vault>);
+        Phone::launch(folder, game, window, touch_buttons, vault)
+    }
+
+    /// One launch of the app on the device whose files are in `folder`. With a vault the game is one
+    /// of the library, and nothing plays yet.
+    fn launch(
+        folder: Arc<tempfile::TempDir>,
+        game: (&str, &str),
+        window: (f32, f32),
+        touch_buttons: bool,
+        vault: Option<Arc<dyn cartouche_library::Vault>>,
+    ) -> Phone {
         let one = one_at_a_time();
-        let folder = tempfile::tempdir().unwrap();
         let tests = std::env::current_exe().unwrap();
         let fake = tests.with_file_name(format!("{DLL_PREFIX}cartouche_fake_core{DLL_SUFFIX}"));
         for core in ["mgba", "melondsds"] {
@@ -140,11 +155,11 @@ impl Phone {
             speakers: Some(Arc::new(speakers)),
             touch_buttons,
         };
-        let app = if in_library {
+        let app = if let Some(vault) = vault {
             let library = folder.path().join("data/library");
             let kept = cartouche_library::Library::open(&library).unwrap();
             kept.add(&cartouche_library::Files::new([file])).unwrap();
-            let games = Games::new(library, folder.path().join("cache"), Arc::new(NoVault));
+            let games = Games::new(library, folder.path().join("cache"), vault);
             app_that_plays(Source::Games(games), None, machine, None)
         } else {
             let source = Source::Library(Library::default());

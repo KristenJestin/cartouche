@@ -15,12 +15,15 @@ pub(crate) struct Signed {
     pub source: Arc<dyn Source>,
     /// To be shown, or to sign in again.
     pub address: String,
+    /// Names the server and the player there, and is fit for a file.
+    pub account: String,
 }
 
 impl Signed {
     fn new(romm: Romm) -> Self {
         Signed {
             address: romm.address(),
+            account: romm.account(),
             source: Arc::new(romm),
         }
     }

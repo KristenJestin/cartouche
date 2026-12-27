@@ -20,11 +20,13 @@ use cartouche_core::layout::{
 use cartouche_core::{EntryId, Timeline};
 use cartouche_emu::Buttons;
 use cartouche_input::{Action, PadId};
+use cartouche_sync::Newer;
 use rune::{BackGestureEvent, Live, TouchEvent, TouchPhase, Waker};
 
 use game::Game;
+pub use game::Lent;
 pub use game::{Answer, Asked, Folders, Start, Step};
-pub(crate) use game::{left, open_saves};
+pub(crate) use game::{left, lend, open_folder, open_saves};
 use measure::{Do, Figures, Measure};
 use output::{Computed, Screens};
 use pointer::Pointer;
@@ -32,6 +34,7 @@ use sound::{Keeper, Speakers};
 
 use crate::measure::Recorder;
 use crate::platform;
+use crate::sharing::Share;
 
 /// What a game needs of the program and of the system.
 #[derive(Clone)]
@@ -68,8 +71,27 @@ pub(crate) enum Mode {
     AskingReset,
     Measuring(Measure),
     Measured(Vec<Figures>),
+    /// Nothing is here to play from: the save of the server is looked for.
+    Looking,
+    Offered(Offer),
     /// The save is being written.
     Leaving,
+}
+
+/// A save of the server that is newer than what this device has: the player says where the game goes
+/// on.
+pub(crate) struct Offer {
+    pub(crate) newer: Newer,
+    /// There is nothing else to play from.
+    pub(crate) is_first: bool,
+    /// When it came. It may come under a finger that plays: what was pressed for the game is no
+    /// answer.
+    since: f64,
+}
+
+impl Offer {
+    /// How long until it hears an answer, in seconds.
+    const DEAF: f64 = 0.5;
 }
 
 /// Where the screens and the buttons are now. The view, which knows the window, puts them there.
@@ -89,6 +111,11 @@ pub(crate) struct Play {
     stopped: Option<String>,
     /// What the game was asked and has not answered yet: nothing else is asked meanwhile.
     asked: Option<Asked>,
+    share: Option<Share>,
+    /// The last save of the server the player stayed away from: the game's thread hears it later.
+    stayed: Option<Newer>,
+    /// The player would not wait for the server.
+    goes_without: bool,
     screens: Screens,
     sound: Option<Keeper>,
     computed: Computed,
@@ -160,6 +187,7 @@ impl Play {
         let sound = machine.speakers.clone().map(Keeper::new);
         let pipe = sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default();
         let title = start.file.file_stem().unwrap_or_default().to_string_lossy();
+        let share = start.share.clone();
         let play = Play {
             title: title.into_owned(),
             game: Game::start(
@@ -174,6 +202,9 @@ impl Play {
             failure: None,
             stopped: None,
             asked: None,
+            share,
+            stayed: None,
+            goes_without: false,
             screens,
             sound,
             computed,
@@ -293,6 +324,69 @@ impl Play {
         self.ask(Asked::GoBack, |game| game.go_back(to))
     }
 
+    /// The game waits for the player, before it runs, to say from where.
+    pub(crate) fn is_asking(&self) -> bool {
+        !self.has_started() && matches!(self.mode, Mode::Looking | Mode::Offered(_))
+    }
+
+    /// What the server has that is newer, unless the player already answered.
+    fn offered(&self) -> Option<Newer> {
+        let offer = self.share.as_ref()?.offer()?;
+        (self.stayed.as_ref() != Some(&offer)).then_some(offer)
+    }
+
+    fn offer(&mut self, newer: Newer, is_first: bool, since: f64) -> Then {
+        self.turn_to(Mode::Offered(Offer {
+            newer,
+            is_first,
+            since,
+        }))
+    }
+
+    /// The offer, once it can be answered.
+    fn heard(&self, now: f64) -> Option<Newer> {
+        match &self.mode {
+            Mode::Offered(offer) if self.asked.is_none() && now >= offer.since + Offer::DEAF => {
+                Some(offer.newer.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Plays from the save of the server. Where the player is is kept first, if they are anywhere.
+    pub(crate) fn take(&mut self, now: f64) -> Then {
+        let Some(newer) = self.heard(now) else {
+            return Then::Nothing;
+        };
+        if self.has_started() {
+            if let Some(entry) = newer.entry {
+                self.go_back(entry);
+            }
+            return Then::Redraw;
+        }
+        // It is on its way: it is not offered again meanwhile.
+        self.stayed = Some(newer);
+        self.game.take();
+        self.turn_to(Mode::Playing)
+    }
+
+    /// Goes on from what is here.
+    pub(crate) fn stay(&mut self, now: f64) -> Then {
+        let Some(newer) = self.heard(now) else {
+            return Then::Nothing;
+        };
+        self.stayed = Some(newer.clone());
+        self.game.stay(newer);
+        self.turn_to(Mode::Playing)
+    }
+
+    /// Does not wait for the server.
+    pub(crate) fn go_without(&mut self) -> Then {
+        self.goes_without = true;
+        self.game.without();
+        self.turn_to(Mode::Playing)
+    }
+
     /// The end of what was asked. The game goes on from the moment it was taken to.
     pub(crate) fn take_answer(&mut self) -> Option<Answer> {
         let answer = self.game.take_answer()?;
@@ -345,6 +439,10 @@ impl Play {
         match self.mode {
             _ if matches!(self.game.step(), Step::Failed(_) | Step::Stopped(_)) => Then::Close,
             Mode::Playing | Mode::Measuring(_) => self.pause(),
+            Mode::Looking | Mode::Offered(_) if !self.has_started() => self.leave(),
+            // To the menu, without an answer: it is asked again when the game goes on.
+            Mode::Offered(_) if !self.is_moving() => self.turn_to(Mode::Paused),
+            Mode::Looking | Mode::Offered(_) => Then::Nothing,
             Mode::Paused | Mode::Measured(_) => self.resume(),
             Mode::AskingReset if self.is_moving() => Then::Nothing,
             Mode::AskingReset => self.turn_to(Mode::Paused),
@@ -394,8 +492,22 @@ impl Play {
     pub(crate) fn poll(&mut self, now: f64) -> Then {
         match self.game.step() {
             Step::Over => return Then::Close,
+            Step::Looking if matches!(self.mode, Mode::Playing) && !self.goes_without => {
+                return self.turn_to(Mode::Looking);
+            }
+            Step::Offering { newer, is_first }
+                if matches!(self.mode, Mode::Playing | Mode::Looking)
+                    && self.stayed.as_ref() != Some(&newer) =>
+            {
+                return self.offer(newer, is_first, now);
+            }
             Step::Running(console) if self.console != Some(console) => {
+                let was_asking = self.is_asking();
                 self.console = Some(console);
+                if was_asking {
+                    // The server did not answer in time.
+                    self.turn_to(Mode::Playing);
+                }
                 return Then::Redraw;
             }
             Step::Failed(error) if self.failure.is_none() => {
@@ -409,6 +521,14 @@ impl Play {
                 return self.turn_to(Mode::Paused);
             }
             _ => {}
+        }
+        if matches!(self.mode, Mode::Playing)
+            && self.has_started()
+            && !self.away
+            && self.asked.is_none()
+            && let Some(newer) = self.offered()
+        {
+            return self.offer(newer, false, now);
         }
         if let Some((hz, at)) = self.recorder.borrow().refreshed {
             self.game.display(hz, at);

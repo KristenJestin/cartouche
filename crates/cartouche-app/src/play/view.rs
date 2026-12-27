@@ -8,10 +8,11 @@ use rune::{
 };
 
 use super::measure::{Case, Figures};
-use super::{Mode, Play};
+use super::{Mode, Offer, Play};
 use crate::controls::CHANGE_KEYS_IN_GAME;
 use crate::home::State;
 use crate::saves::SAVES_IN_GAME;
+use crate::saves::list::moment;
 use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 
@@ -19,6 +20,9 @@ pub(crate) const PLAY: &str = "play";
 pub(crate) const RESUME: &str = "resume-game";
 pub(crate) const RESET: &str = "reset-game";
 pub(crate) const CANCEL_RESET: &str = "cancel-reset";
+pub(crate) const TAKE: &str = "play-from-it";
+pub(crate) const STAY: &str = "stay-here";
+pub(crate) const WITHOUT: &str = "start-without";
 pub(crate) const BACK_TO_GAMES: &str = "back-to-games";
 
 pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
@@ -110,6 +114,10 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
         Mode::AskingReset => screen
             .child(veil(window))
             .child(over(window, ask_reset(play, window.0))),
+        Mode::Looking => screen.child(over(window, looking(window.0))),
+        Mode::Offered(offer) => screen
+            .child(veil(window))
+            .child(over(window, offered(play, offer, window.0))),
         Mode::Leaving => screen.child(veil(window)),
         Mode::Measuring(measure) => match (measure.says(), measure.case) {
             (Some(case), _) => screen.child(over(window, instruction(case)).inert()),
@@ -507,6 +515,64 @@ fn ask_reset(play: &Play, width: f32) -> El {
         wide_button(CANCEL_RESET, strings::CANCEL, false)
             .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::back)),
     )
+}
+
+fn looking(width: f32) -> El {
+    question(
+        width,
+        "looking",
+        strings::LOOKING_FOR_SAVE,
+        strings::LOOKING_FOR_SAVE_TEXT,
+    )
+    .transition(motion::fade())
+    .child(
+        wide_button(WITHOUT, strings::START_WITHOUT, false)
+            .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::go_without)),
+    )
+}
+
+/// The save of the server, before the game goes on.
+fn offered(play: &Play, offer: &Offer, width: f32) -> El {
+    let (title, words, stay) = if offer.is_first {
+        (
+            strings::FIRST_SAVE,
+            strings::FIRST_SAVE_TEXT,
+            strings::START_WITHOUT,
+        )
+    } else {
+        (
+            strings::NEWER_SAVE,
+            strings::NEWER_SAVE_TEXT,
+            strings::STAY_HERE,
+        )
+    };
+    let (day, time) = moment(offer.newer.made);
+    let goes = play.asked().is_some();
+    let made = strings::made_there(&day, &time, &offer.newer.from);
+    question(width, "offered", title, made)
+        .transition(motion::rise())
+        .child(text(words).font(type_::BODY).color(colour::dim()).wrap())
+        .child(
+            wide_button(
+                TAKE,
+                if goes {
+                    strings::GOING_BACK
+                } else {
+                    strings::PLAY_FROM_IT
+                },
+                true,
+            )
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.playing(tx, |play| play.take(now));
+            }),
+        )
+        .child(
+            wide_button(STAY, stay, false).on_press(|s: &mut State, tx: &mut Tx| {
+                let now = tx.clock();
+                s.playing(tx, |play| play.stay(now));
+            }),
+        )
 }
 
 fn question(width: f32, key: &'static str, title: &'static str, words: impl Into<String>) -> El {

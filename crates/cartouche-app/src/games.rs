@@ -18,7 +18,9 @@ use cartouche_library::{
 use rune::{FileHandle, Waker};
 
 use crate::library::{Console, Game, Library, Place};
+use crate::play::Folders;
 use crate::server::{self, Accepted, Attempt, Signed};
+use crate::sharing::{One, Share, Unshared};
 
 /// The home is drawn again at most this often while games arrive: a new list costs a little, and
 /// covers come by the hundred.
@@ -62,14 +64,23 @@ pub(crate) struct Look {
     /// Why the games of the device could not be read.
     pub unreadable: Option<Error>,
     pub adding: Option<Adding>,
+    pub saves: Unshared,
 }
 
 #[derive(Default)]
-struct State {
-    library: Option<kept::Library>,
-    source: Option<Arc<dyn Source>>,
-    look: Look,
-    refreshing: bool,
+pub(crate) struct State {
+    pub library: Option<kept::Library>,
+    pub source: Option<Arc<dyn Source>>,
+    /// Of `source`.
+    pub account: Option<String>,
+    pub look: Look,
+    /// `None`: this app cannot play.
+    pub folders: Option<Folders>,
+    pub shared: HashMap<Key, One>,
+    /// The games whose saves are shared next, one after the other.
+    pub to_share: VecDeque<Key>,
+    pub is_sharing: bool,
+    pub(crate) refreshing: bool,
     /// Something changed during the refresh: another follows.
     again: bool,
     asked: Option<Instant>,
@@ -110,7 +121,7 @@ struct Page {
 #[derive(Clone)]
 pub struct Games(Arc<Shared>);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -200,12 +211,12 @@ impl Games {
         }))
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.0.state)
     }
 
     /// Changes the state, and wakes the interface.
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state();
         let done = change(&mut state);
         state.changed = true;
@@ -289,7 +300,16 @@ impl Games {
     }
 
     pub(crate) fn look(&self) -> Look {
-        self.state().look.clone()
+        let state = self.state();
+        Look {
+            saves: Unshared::of(state.shared.values()),
+            ..state.look.clone()
+        }
+    }
+
+    /// The saves of this game, for whoever plays it.
+    pub(crate) fn share_of(&self, key: Key) -> Share {
+        Share::new(self.clone(), key)
     }
 
     pub(crate) fn sign_in(&self, address: String, waker: Waker) -> Attempt {
@@ -314,6 +334,11 @@ impl Games {
 
     fn has(&self, signed: Signed) {
         self.change(|state| {
+            if state.account.as_ref() != Some(&signed.account) {
+                // What was shared with another says nothing of this one.
+                state.shared.clear();
+            }
+            state.account = Some(signed.account);
             state.source = Some(signed.source);
             state.look.address = Some(signed.address);
         });
@@ -351,7 +376,7 @@ impl Games {
             (library.clone(), source.clone())
         };
         let refreshed = library.refresh(&*source);
-        self.change(|state| {
+        let again = self.change(|state| {
             let is_current = |now: &Arc<dyn Source>| Arc::ptr_eq(now, &source);
             if state.source.as_ref().is_some_and(is_current) {
                 state.look.server = match refreshed.and_then(|refreshed| refreshed.covers) {
@@ -366,7 +391,10 @@ impl Games {
             }
             state.refreshing = state.again;
             state.again
-        })
+        });
+        // Even without an answer: what waits here is to be said.
+        self.share_everything();
+        again
     }
 
     /// The app is in front again, or there is a network again.
@@ -377,12 +405,14 @@ impl Games {
             match state.look.server {
                 Server::Unreachable => true,
                 // Asking again would only say it again.
-                Server::SignedOut => false,
+                Server::SignedOut => return,
                 _ => state.asked.is_none_or(long_ago),
             }
         };
         if is_due {
             self.refresh();
+        } else {
+            self.share_what_matters();
         }
     }
 

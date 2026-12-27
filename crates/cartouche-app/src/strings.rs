@@ -6,6 +6,7 @@ use cartouche_input::{Action, Control, Letters, Way};
 use cartouche_library::{Error, plain_text};
 use rune::LocalTime;
 
+use crate::sharing::Unshared;
 use crate::update::Version;
 
 pub const APP_NAME: &str = "Cartouche";
@@ -91,6 +92,18 @@ pub const CANCEL: &str = "Cancel";
 /// The keys, where there is only room for a word.
 pub const KEYS_CELL: &str = "Keys";
 pub const GAME_STOPPED: &str = "The game had to stop";
+
+pub const LOOKING_FOR_SAVE: &str = "Looking for your save";
+pub const LOOKING_FOR_SAVE_TEXT: &str = "Your server may have one of this game.";
+pub const START_WITHOUT: &str = "Start without it";
+pub const FIRST_SAVE: &str = "Your server has a save";
+pub const NEWER_SAVE: &str = "Your server has a newer save";
+pub const PLAY_FROM_IT: &str = "Play from it";
+pub const STAY_HERE: &str = "Stay here";
+/// After when it was made. Whatever is answered.
+pub const NEWER_SAVE_TEXT: &str = "Where you are is kept, and both stay in the saves.";
+pub const FIRST_SAVE_TEXT: &str = "Without it the game starts from its beginning. \
+     It stays in the saves.";
 
 pub const SAVES: &str = "Saves";
 pub const NOTHING_ERASED: &str = "Your saves are never erased.";
@@ -331,6 +344,39 @@ pub fn stopped_by_itself(why: &str) -> String {
     format!("Where you were is kept in the saves. {}", sentence(why))
 }
 
+/// When a save of the server was made, and by what.
+pub fn made_there(day: &str, time: &str, from: &str) -> String {
+    format!("{day} at {time}, from {}.", plain_text(from))
+}
+
+/// What of the saves is not on the player's server, on one line of the home. Empty when all is.
+pub(crate) fn unshared(saves: &Unshared) -> String {
+    let mut parts = Vec::new();
+    // The first one says what they are.
+    let mut part = |count: usize, words: &str| {
+        let noun = match (parts.is_empty(), count) {
+            (false, _) => "",
+            (true, 1) => "save ",
+            (true, _) => "saves ",
+        };
+        if count > 0 {
+            parts.push(format!("{count} {noun}{words}"));
+        }
+    };
+    let mut reasons: Vec<&str> = saves.refused.iter().map(String::as_str).collect();
+    reasons.sort_unstable();
+    reasons.dedup();
+    let refused = format!(
+        "not taken by your server: {}",
+        plain_text(&reasons.join(", "))
+    );
+    part(saves.refused.len(), &refused);
+    part(saves.waiting, "not sent yet");
+    part(saves.unfinished, "maybe not finished by the game");
+    part(saves.only_here, "kept only here");
+    parts.join(" · ")
+}
+
 /// What an entry of the saves is.
 pub fn entry_kind(entry: &Entry) -> &'static str {
     match (entry.kind, entry.cause.made_by()) {
@@ -564,6 +610,29 @@ mod tests {
         assert_eq!(named(10), "11 January 1970");
         // A clock that went backwards.
         assert_eq!(named(401), "6 February");
+    }
+
+    #[test]
+    fn the_saves_that_are_not_on_the_server_fit_on_a_line() {
+        let mut saves = Unshared::default();
+        assert_eq!(unshared(&saves), "");
+        saves.waiting = 1;
+        assert_eq!(unshared(&saves), "1 save not sent yet");
+        saves.waiting = 2;
+        saves.only_here = 1;
+        saves.unfinished = 1;
+        assert_eq!(
+            unshared(&saves),
+            "2 saves not sent yet · 1 maybe not finished by the game · 1 kept only here"
+        );
+        saves = Unshared {
+            refused: vec!["it is too large".into(), "it is too large".into()],
+            ..Unshared::default()
+        };
+        assert_eq!(
+            unshared(&saves),
+            "2 saves not taken by your server: it is too large"
+        );
     }
 
     #[test]

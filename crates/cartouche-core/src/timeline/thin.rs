@@ -11,8 +11,10 @@
 //!
 //! - an entry dated after a newer one is not believed: it counts as made when the newer one was. A
 //!   clock that goes away and comes back, as often as it likes, has then not moved;
-//! - more than eight days between two entries count for nothing. It is a clock put right or wrong, or
-//!   a game left alone, whose entries then stay longer;
+//! - more than eight days between two entries is a game left alone, or a clock put right or wrong. It
+//!   counts for four days. For nothing when an entry before it is dated after it began: the clock had
+//!   gone back, and only came back. For an entry made between, one such gap may still be a clock put
+//!   right, and another one a clock put wrong since: together they fit in the margin below;
 //! - a clock put forward by less than that looks just like days of play: the end of a line stays
 //!   that much longer.
 //!
@@ -35,6 +37,8 @@ const MONTH: i64 = 30;
 const DAY: u64 = 24 * 3600;
 /// More than this between two entries is not believed. A game played once a week is.
 const STEP: Duration = Duration::from_secs(8 * DAY);
+/// What it counts for: two of them are no more than what a clock put forward may add.
+const LONG: Duration = Duration::from_secs(4 * DAY);
 /// The end of a line is kept until it is older than both. The age is sixty days, and what a clock
 /// put forward adds.
 const END_NEWEST: usize = 30;
@@ -60,6 +64,8 @@ pub(super) fn too_many(entries: &[&Entry], loaded: Option<&EntryId>) -> Vec<Entr
     let mut lines = HashSet::new();
     let mut seen = 0;
     let mut age = Duration::ZERO;
+    // When each long gap that counts began, the oldest last.
+    let mut long: Vec<SystemTime> = Vec::new();
     // The earliest date from here to the newest entry: nothing here was made later than that.
     let mut clock: Option<SystemTime> = None;
     // The days so far, by that clock, and the last of them.
@@ -71,9 +77,13 @@ pub(super) fn too_many(entries: &[&Entry], loaded: Option<&EntryId>) -> Vec<Entr
     for entry in entries.iter().rev() {
         // The clock of another device says nothing here.
         if entry.from.is_none() {
+            while long.pop_if(|began| *began < entry.time).is_some() {}
             let time = clock.map_or(entry.time, |later| later.min(entry.time));
             let gap = clock.and_then(|later| later.duration_since(time).ok());
-            age += gap.filter(|gap| *gap <= STEP).unwrap_or_default();
+            match gap.unwrap_or_default() {
+                gap if gap > STEP => long.push(time),
+                gap => age += gap,
+            }
             clock = Some(time);
         }
         if entry.kind != Kind::Snapshot {
@@ -101,6 +111,7 @@ pub(super) fn too_many(entries: &[&Entry], loaded: Option<&EntryId>) -> Vec<Entr
         } else {
             apart(newer_month.replace(entry.time), MONTH)
         };
+        let age = age + LONG * u32::try_from(long.len()).unwrap_or(u32::MAX);
         let ends_a_line = last_of_its_line || entry.cause != Cause::Leaving;
         if seen > NEWEST
             && !first_of_its_time

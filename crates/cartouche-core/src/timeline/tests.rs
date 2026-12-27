@@ -1,5 +1,6 @@
 //! The timeline without a game: made-up saves in temporary folders.
 
+use std::collections::HashSet;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::*;
@@ -618,7 +619,7 @@ fn left_after(moments: &[(u64, u64)], line: impl Fn(usize) -> String, what: &str
 type Clock = fn(u64, u64) -> u64;
 
 const SAME_DAY: &str = "no battery at all: always the same old day";
-const CLOCKS: [(&str, Clock); 14] = [
+const CLOCKS: [(&str, Clock); 15] = [
     ("another century and back, all the time", |day, n| {
         day + n % 2 * 40_000
     }),
@@ -667,6 +668,14 @@ const CLOCKS: [(&str, Clock); 14] = [
     ("back and forth on the last evenings", |day, n| {
         day + if n >= 70 { n % 2 * 3 } else { 0 }
     }),
+    (
+        "behind at first, and ahead later for good",
+        |day, n| match n {
+            0..3 => day - 9000,
+            3..303 => day,
+            _ => day + 400,
+        },
+    ),
     ("put forward on the last evening", |day, n| {
         day + if n >= 79 { 3 } else { 0 }
     }),
@@ -675,9 +684,9 @@ const CLOCKS: [(&str, Clock); 14] = [
 #[test]
 fn a_clock_that_jumps_never_makes_an_entry_leave_earlier() {
     for (what, clock) in CLOCKS {
-        for a_day in [1, 6] {
-            // More than three months, and the end of a line each time.
-            let moments: Vec<_> = (0..100 * a_day)
+        for (a_day, days) in [(1, 100), (6, 100), (20, 40)] {
+            // The end of a line each time. Twenty a day, none may leave at all.
+            let moments: Vec<_> = (0..days * a_day)
                 .map(|n| {
                     let (day, second) = (20_000 + n / a_day, n % a_day * 60);
                     (day * DAY + second, clock(day, n) * DAY + second)
@@ -704,6 +713,53 @@ fn a_clock_that_jumps_takes_no_day_from_a_line() {
         for day in 6..20 {
             assert!(left.iter().any(|n| n / 4 == day), "{what}: day {day} left");
         }
+    }
+}
+
+/// A player who comes back `every` days for `years`, each time with `ends` ends of lines. The most
+/// entries there ever are besides the one that stays for each month: in the first half of that
+/// time, and in the second.
+fn seldom(every: u64, years: u64, ends: u64, cause: Cause) -> [usize; 2] {
+    let mut list: Vec<Entry> = Vec::new();
+    let sessions = years * 365 / every;
+    let mut most = [0, 0];
+    for session in 0..sessions {
+        for n in 0..=ends {
+            let order = session * (ends + 1) + n;
+            // The next line begins after each end, and the last one goes on in the next session.
+            let line = session * ends + n;
+            let time = at((20_000 + session * every) * DAY + n * 600);
+            let mut entry = imagined(order, time, Some(line.to_string()));
+            if n < ends {
+                entry.cause = cause;
+            }
+            list.push(entry);
+            let gone = thin::too_many(&list.iter().collect::<Vec<_>>(), None);
+            list.retain(|e| !gone.contains(e));
+        }
+        let month = |e: &Entry| e.time.duration_since(UNIX_EPOCH).unwrap().as_secs() / (30 * DAY);
+        let months: HashSet<_> = list.iter().map(month).collect();
+        let half = usize::from(session >= sessions / 2);
+        most[half] = most[half].max(list.len() - months.len());
+    }
+    most
+}
+
+#[test]
+fn a_game_played_seldom_does_not_keep_every_end_for_ever() {
+    let (reset, back) = (Cause::BeforeReset, Cause::BeforeGoingBack);
+    for (every, years, ends, cause, expected) in [
+        (10, 4, 5, reset, 95),
+        (10, 20, 5, reset, 95),
+        (10, 20, 1, back, 27),
+        (30, 20, 5, reset, 85),
+        (30, 20, 1, back, 17),
+        (182, 40, 5, reset, 85),
+        (182, 40, 1, back, 17),
+    ] {
+        let most = seldom(every, years, ends, cause);
+        let what = format!("every {every} days for {years} years, {ends} {cause:?}");
+        assert_eq!(most, [expected; 2], "{what}");
     }
 }
 

@@ -1097,6 +1097,73 @@ fn a_save_left_unfinished_is_finished_from_any_entry_of_the_moment_it_was_left()
     }
 }
 
+#[test]
+fn a_save_finished_long_after_the_game_was_left_leaves_the_player_where_they_were() {
+    let _one = one_at_a_time();
+    for fails_twice in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        device.game("save=512\nwrite=held\nscreen=ds");
+        let timeline = device.open();
+        let session = device.start(&timeline, None).unwrap();
+        session.input(Buttons::A, None);
+        let state = || session.with_player(Player::state).unwrap().data;
+        until("the game saves", || state()[4..] != [0xff; 512]);
+        // A folder in the way of the finished save, and of nothing else.
+        let in_the_way = device.saves().join("game.sav.part");
+        std::fs::create_dir(&in_the_way).unwrap();
+        assert!(session.away().is_err());
+        let first = timeline.newest_left().unwrap();
+        // Hours may go by here.
+        if !fails_twice {
+            std::fs::remove_dir(&in_the_way).unwrap();
+        }
+        assert_eq!(session.leave().is_err(), fails_twice);
+        // Whatever the clocks say, where the player is was said last.
+        let list = entries(&timeline);
+        let newest = list.iter().find(|e| e.cause == Cause::Leaving).unwrap();
+        assert_ne!(newest.id, first);
+        assert_eq!(moment(&timeline, &newest.id), moment(&timeline, &first));
+        let made = timeline.current_save().unwrap().unwrap();
+        let made = list.iter().find(|e| e.id == made).unwrap();
+        let finished = !fails_twice;
+        assert_eq!(made.cause == Cause::Saved, finished);
+        assert!(!finished || newest.time >= made.time);
+    }
+}
+
+#[test]
+fn a_game_that_cannot_be_brought_back_ends_where_the_player_left_it() {
+    let _one = one_at_a_time();
+    for away in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        device.game("save=512\nwrite=held\nload=refuse\nscreen=ds");
+        let timeline = device.open();
+        let session = device.start(&timeline, None).unwrap();
+        session.input(Buttons::A, None);
+        let state = || session.with_player(Player::state).unwrap().data;
+        until("the game saves", || state()[4..] != [0xff; 512]);
+        session.pause().unwrap();
+        let left = state();
+        if away {
+            assert!(matches!(session.away(), Err(Error::Ended(_))));
+            assert!(session.resume().is_err());
+            let _ = session.leave();
+        } else {
+            session.leave().unwrap();
+        }
+        let (frame, memory) = moment(&timeline, &timeline.newest_left().unwrap());
+        assert_eq!(
+            (&left[..4], &left[4..]),
+            (&frame.to_le_bytes()[..], &memory[..])
+        );
+        // Its save was finished on the way, and nothing of the failure is in it.
+        assert_eq!(device.game_save(), memory);
+        assert!(!device.saves().join("game.sav.unsettled").exists());
+    }
+}
+
 /// Where the player really is, as the timeline says it: the newest `Leaving`.
 fn left(timeline: &Timeline) -> (u32, Vec<u8>) {
     let all = entries(timeline);

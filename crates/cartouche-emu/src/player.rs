@@ -15,7 +15,7 @@ type Reply<T> = Sender<Result<T, Error>>;
 
 enum Command {
     Pause(Reply<()>),
-    FinishSave(Reply<()>),
+    FinishSave(Reply<bool>),
     Resume,
     Reset(Reply<()>),
     State(Reply<State>),
@@ -143,11 +143,13 @@ impl Player {
 
     /// To be called on a paused game that the player leaves. A save made just before is not known to
     /// be whole yet: the game runs on until it is, for a second at most, without a picture nor a
-    /// sound, then goes back to where it was. Returns at once when there is no such save.
+    /// sound, then goes back to where it was. Returns at once, with `false`, when there is no such
+    /// save.
     ///
     /// If the save is still not whole, it is finished when the game starts from the last state
-    /// taken since the pause.
-    pub fn finish_save(&self) -> Result<(), Error> {
+    /// taken since the pause. After [`Error::State`] the game is further than where it was left: it
+    /// must be started again from there.
+    pub fn finish_save(&self) -> Result<bool, Error> {
         self.ask(Command::FinishSave)
     }
 
@@ -224,7 +226,7 @@ fn play<O: Output>(mut engine: Engine<O>, inbox: &Receiver<Command>, outside: &M
                 let _ = reply.send(engine.flush(now));
             }
             Ok(Command::FinishSave(reply)) => {
-                let _ = reply.send(engine.finish_save(now, PATIENCE));
+                let _ = reply.send(engine.finish_save(now, || now.elapsed() < PATIENCE));
             }
             Ok(Command::Resume) => {
                 if paused {

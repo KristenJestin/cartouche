@@ -663,11 +663,11 @@ fn a_game_that_does_not_load_leaves_room_for_another() {
 }
 
 /// Leaves the game as a session does: paused, its state taken, its save finished, stopped.
-fn leave(device: &mut Device, mut game: Running, limit: Duration) -> State {
+fn leave(device: &mut Device, mut game: Running, may_go_on: fn() -> bool) -> State {
     game.engine.flush(device.now).unwrap();
     let state = game.engine.state().unwrap();
     let caught = device.unsettled();
-    game.engine.finish_save(device.now, limit).unwrap();
+    game.engine.finish_save(device.now, may_go_on).unwrap();
     // It goes away with a finished save, or stays the one of the state.
     let after = device.unsettled();
     assert!(after.is_none() || after == caught);
@@ -676,8 +676,9 @@ fn leave(device: &mut Device, mut game: Running, limit: Duration) -> State {
     state
 }
 
-/// Longer than any of it takes.
-pub(super) const LONG: Duration = Duration::from_secs(20);
+/// All the time a save needs, and none.
+pub(super) const LONG: fn() -> bool = || true;
+const NONE: fn() -> bool = || false;
 
 fn start_from(setup: Setup, state: &State) -> Running {
     let (send, events) = mpsc::channel();
@@ -806,7 +807,7 @@ fn a_save_the_wait_was_too_short_for_is_finished_from_the_snapshot_of_leaving() 
     device.play(&mut game, 5);
     let before = game.engine.state().unwrap();
     device.play(&mut game, 25);
-    let left = leave(&mut device, game, Duration::ZERO);
+    let left = leave(&mut device, game, NONE);
     assert_eq!(device.unsettled(), Some(vec![0x5a; 8]));
 
     // From the save alone nothing says that it is whole, nor from a state made there. The game
@@ -871,6 +872,39 @@ fn a_finished_save_that_cannot_be_written_on_leaving_stays_as_it_was_left() {
     std::fs::remove_dir(&in_the_way).unwrap();
     game.engine.finish_save(device.now, LONG).unwrap();
     assert_eq!(device.save(), Some(vec![0x5a; 8]));
+}
+
+#[test]
+fn a_half_is_never_finished_by_running_the_same_frames_again_and_again() {
+    let mut device = Device::new();
+    let whole = vec![1; 300];
+    device.has_save(&whole);
+    // The game stops writing for less than a second, then goes on.
+    let setup = device.game("a.nds", "save=300\nwrite=0-200\nquiet=20-70\nscreen=ds");
+    let mut game = device.start(setup);
+    device.play(&mut game, 21);
+    let left = game.engine.state().unwrap();
+    // Each time it is cut before the game goes on writing.
+    for _ in 0..10 {
+        device.now += Duration::from_secs(2);
+        let mut frames = 40;
+        let cut = || {
+            frames -= 1;
+            frames >= 0
+        };
+        assert!(game.engine.finish_save(device.now, cut).unwrap());
+        assert_eq!(device.save().as_ref(), Some(&whole));
+        assert!(device.unsettled().is_some());
+        assert!(game.engine.state().unwrap() == left);
+    }
+    device.now += Duration::from_secs(2);
+    assert!(game.engine.finish_save(device.now, LONG).unwrap());
+    let mut made = whole;
+    made[..20].fill(0x5a);
+    made[70..200].fill(0x5a);
+    assert_eq!(device.save(), Some(made));
+    assert_eq!(device.unsettled(), None);
+    assert!(!game.engine.finish_save(device.now, LONG).unwrap(), "again");
 }
 
 /// The same scenarios through the public door, on the game's own thread. What is waited for is the

@@ -461,9 +461,11 @@ impl Keeper {
     }
 
     /// The game ran on, then went back to where the player left it, and `memory` with it. A save
-    /// it was in the middle of there, it goes on writing.
-    pub fn is_back(&mut self, memory: &[u8]) {
+    /// it was in the middle of there, it goes on writing. The quiet it had meanwhile counts for
+    /// nothing any more: the same frames would be counted again next time.
+    pub fn is_back(&mut self, memory: &[u8], now: Instant) {
         self.seen = memory.to_vec();
+        self.resume(now);
     }
 
     fn look(&mut self, memory: &[u8], now: Instant) {

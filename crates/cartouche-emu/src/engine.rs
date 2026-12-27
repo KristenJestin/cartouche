@@ -185,21 +185,26 @@ impl<O: Output> Engine<O> {
     }
 
     /// When the game stopped before its save was known to be whole, lets it run on until it is,
-    /// for `limit` at most, as fast as it can and with nothing held: neither seen nor heard. The
-    /// game is then back where it was, and only its finished save remains of what it did.
+    /// for as long as `may_go_on` says, as fast as it can and with nothing held: neither seen nor
+    /// heard. The game is then back where it was, and only its finished save remains of what it did.
+    /// Says whether there was a save to finish.
+    ///
+    /// [`Error::State`]: the game could not be brought back, and is further than the player left it.
     ///
     /// What [`Engine::flush`] writes is on the disk before anything runs.
-    pub fn finish_save(&mut self, now: Instant, limit: Duration) -> Result<(), Error> {
+    pub fn finish_save(
+        &mut self,
+        now: Instant,
+        mut may_go_on: impl FnMut() -> bool,
+    ) -> Result<bool, Error> {
         self.flush(now)?;
         if !self.keeper.runs_on(now) {
-            return Ok(());
+            return Ok(false);
         }
         let left = self.core.state()?;
-        let started = Instant::now();
         let mut ran = Duration::ZERO;
         let mut done = Ok(());
-        while done.is_ok() && self.keeper.is_pending() && ran < RUN_ON && started.elapsed() < limit
-        {
+        while done.is_ok() && self.keeper.is_pending() && ran < RUN_ON && may_go_on() {
             let frame = 1.0 / self.core.timing().fps;
             self.core.run(Input::default(), false, Vec::new);
             ran += Duration::from_secs_f64(frame);
@@ -207,9 +212,9 @@ impl<O: Output> Engine<O> {
         }
         self.bring_back(&left)?;
         if let Some(memory) = self.core.save_memory() {
-            self.keeper.is_back(memory);
+            self.keeper.is_back(memory, now);
         }
-        done.map_err(Error::Save)
+        done.map(|()| true).map_err(Error::Save)
     }
 
     /// Whatever the game wrote is on the disk when this returns.

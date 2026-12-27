@@ -446,8 +446,7 @@ fn the_pinned_cores_finish_on_leaving_a_save_made_after_a_state() {
         let left = again.engine.state().unwrap();
         let started = Instant::now();
         // The first time it has none to do it in: the program was killed, say.
-        let limit = Duration::ZERO;
-        again.engine.finish_save(again.now, limit).unwrap();
+        again.engine.finish_save(again.now, || false).unwrap();
         println!("{name}: there and back in {:?}", started.elapsed());
         drop(again);
         assert_eq!(on_disk(UNSETTLED), Some(0xa5), "{name}");

@@ -368,13 +368,37 @@ impl Session {
     pub fn away(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         let paused = self.stop_time();
-        let kept = self.keep(&mut turn, Cause::Leaving);
-        self.drain();
+        let left = self.leave_there(&mut turn);
         self.timeline.thin();
-        // The last: until then everything is on the disk as it is.
+        left.and(paused)
+    }
+
+    /// Keeps the present moment of a paused game as the one the player left, then finishes a save
+    /// made just before.
+    fn leave_there(&self, present: &mut Present) -> Result<(), Error> {
+        let before = present.left_at;
+        let kept = self.keep(present, Cause::Leaving);
+        // Until here everything is on the disk as it is.
+        self.drain();
         let finished = self.with_player(Player::finish_save);
         self.drain();
-        paused.and(kept.map(drop)).and(finished)
+        if let Err(Error::Game(e @ cartouche_emu::Error::State)) = finished {
+            // The game is further than where the player left it, and cannot go back there. Another
+            // one can start from there: the moment is kept.
+            let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
+            drop(player.take());
+            return Err(Error::Ended(Box::new(e.into())));
+        }
+        let state = kept?;
+        // The moment was kept another time, maybe long ago, and its save has just been written.
+        // The newest of the two says where the game starts: it is where the player is.
+        let again = if present.left_at == before && !matches!(finished, Ok(false)) {
+            self.write_snapshot(Cause::Leaving, &state, &present.line)
+                .map(drop)
+        } else {
+            Ok(())
+        };
+        finished.map(drop).and(again)
     }
 
     /// Keeps the present moment because the player asked. It is never thinned.
@@ -572,16 +596,19 @@ impl Session {
     }
 
     fn end(&mut self) -> Result<(), Error> {
-        let Some(jobs) = self.jobs.take() else {
+        if self.jobs.is_none() {
             return Ok(());
-        };
+        }
         // Dropped by the app's own output: nobody can be waited for from here.
         let inside = INSIDE.get();
         let kept = if !inside {
             // Silent from now on. What cannot be written is said when the game stops.
             let _ = self.stop_time();
-            let mut present = lock(&self.present);
-            self.keep(&mut present, Cause::Leaving).map(drop)
+            match self.leave_there(&mut lock(&self.present)) {
+                // It was to end.
+                Err(Error::Ended(_)) => Ok(()),
+                left => left,
+            }
         } else {
             Ok(())
         };
@@ -590,14 +617,11 @@ impl Session {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let saved = match player.take() {
-            Some(player) => {
-                let finished = if inside { Ok(()) } else { player.finish_save() };
-                finished.and(player.stop()).map_err(Error::from)
-            }
+            Some(player) => player.stop().map_err(Error::from),
             None => Ok(()),
         };
         // The writer ends once nobody can give it work.
-        drop(jobs);
+        self.jobs = None;
         self.launch = None;
         let writer = self.writer.take();
         if inside {

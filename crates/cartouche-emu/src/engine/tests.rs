@@ -655,8 +655,14 @@ mod player {
     fn a_panic_of_the_output_still_writes_the_save() {
         let device = Device::new();
         let setup = device.game("a.nds", "save=8\nwrite=0-8\nscreen=ds");
-        let output = AtFirstPicture(Some(|| panic!("made up by the test")));
+        let (tell, told) = mpsc::channel();
+        let output = AtFirstPicture(Some(move || {
+            tell.send(()).unwrap();
+            panic!("made up by the test");
+        }));
         let player = Player::start(setup, output).unwrap();
+        // Not before: a stop asked before the first picture is an ordinary stop.
+        told.recv().unwrap();
         assert!(matches!(player.stop(), Err(Error::Stopped)));
         assert_eq!(device.unsettled(), Some(half_written(8, 1)));
         assert!(device.log().ends_with("unload\ndeinit\n"));

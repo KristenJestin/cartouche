@@ -352,14 +352,18 @@ impl Session {
     }
 
     /// The program goes to the background, where it may be killed without a word: stops time, and
-    /// keeps the present moment as leaving does.
+    /// keeps the present moment as leaving does. A save made just before is finished after that,
+    /// which may take a second more; the game stays where the player left it.
     pub fn away(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         let paused = self.stop_time();
         let kept = self.keep(&mut turn, Cause::Leaving);
         self.drain();
         self.timeline.thin();
-        paused.and(kept.map(drop))
+        // The last: until then everything is on the disk as it is.
+        let finished = self.with_player(Player::finish_save);
+        self.drain();
+        paused.and(kept.map(drop)).and(finished)
     }
 
     /// Keeps the present moment because the player asked. It is never thinned.
@@ -422,8 +426,8 @@ impl Session {
         Ok(())
     }
 
-    /// Ends the game, once the present moment is kept. The game ends whatever happens; the error
-    /// says what could not be kept.
+    /// Ends the game, once the present moment is kept and a save made just before is finished, which
+    /// may take a second. The game ends whatever happens; the error says what could not be kept.
     pub fn leave(mut self) -> Result<(), Error> {
         self.end()
     }
@@ -540,6 +544,8 @@ impl Session {
         // Dropped by the app's own output: nobody can be waited for from here.
         let inside = INSIDE.get();
         let kept = if !inside {
+            // Silent from now on. What cannot be written is said when the game stops.
+            let _ = self.stop_time();
             let mut present = lock(&self.present);
             self.keep(&mut present, Cause::Leaving).map(drop)
         } else {
@@ -550,7 +556,10 @@ impl Session {
             .get_mut()
             .unwrap_or_else(PoisonError::into_inner);
         let saved = match player.take() {
-            Some(player) => player.stop().map_err(Error::from),
+            Some(player) => {
+                let finished = if inside { Ok(()) } else { player.finish_save() };
+                finished.and(player.stop()).map_err(Error::from)
+            }
             None => Ok(()),
         };
         // The writer ends once nobody can give it work.

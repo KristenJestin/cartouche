@@ -8,8 +8,8 @@
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
-//! - `state=without-save`: a state leaves the save memory alone. mGBA does so until
-//!   the game writes, then brings the whole save of the state's time; melonDS DS does it at once;
+//! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
+//!   writes, when `Core::load_state` finds no save in it;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted.

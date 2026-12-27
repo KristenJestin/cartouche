@@ -640,6 +640,52 @@ fn half_a_save_that_stays_the_same_in_the_next_game_is_still_unfinished() {
     );
 }
 
+/// Says, when a save is finished, what the timeline already holds.
+struct AtTheSave(Timeline, Sender<Vec<Cause>>);
+
+impl Output for AtTheSave {
+    fn frame(&mut self, _: Vec<Picture>) {}
+    fn sound(&mut self, _: &[i16], _: f64) {}
+    fn saved(&mut self, _: &[u8]) {
+        let _ = self.1.send(causes(&self.0));
+    }
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &io::Error) {}
+}
+
+#[test]
+fn a_save_made_just_before_leaving_is_finished_once_the_moment_is_kept() {
+    let _one = one_at_a_time();
+    for away in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        device.game("save=512\nwrite=0-1\nscreen=ds");
+        let timeline = device.open();
+        let (tell, told) = mpsc::channel();
+        let output = AtTheSave(timeline.clone(), tell);
+        let session = Session::start(&timeline, device.place(), None, output, |_| {}).unwrap();
+        let state = || session.with_player(Player::state).unwrap().data;
+        until("the game saves", || state()[4] == 0x5a);
+        if away {
+            session.away().unwrap();
+            // The game may be killed from now on, or go on from where it was left.
+            let list = entries(&timeline);
+            assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
+            assert_eq!(state()[..4], moment(&timeline, &list[1].id).0.to_le_bytes());
+        }
+        session.leave().unwrap();
+        assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
+        // The game had not moved since the moment that is kept.
+        let (frame, _) = moment(&timeline, &entries(&timeline)[1].id);
+        let back = format!("back to frame {frame}\n");
+        assert!(device.log().contains(&back), "{back}{}", device.log());
+        // What was there was kept first.
+        assert_eq!(told.recv().unwrap(), [Cause::Leaving]);
+        assert_eq!(device.game_save()[..2], [0x5a, 0xff]);
+        assert!(!device.saves().join("game.sav.unsettled").exists());
+    }
+}
+
 #[test]
 fn a_start_that_is_refused_leaves_the_games_save_as_it_was() {
     let _one = one_at_a_time();
@@ -944,4 +990,75 @@ fn the_app_killed_at_any_step_loses_no_entry() {
         steps += 1;
     }
     assert!(steps > 20, "{steps}");
+}
+
+/// A program for the real emulator: it writes 0x5A at the start of its save, then 0xA5 whenever A
+/// is held.
+fn gba_program() -> Vec<u8> {
+    let mut rom = vec![0; 0x8000];
+    let mut put = |at: usize, words: &[u32]| {
+        for (place, word) in rom[at..].as_chunks_mut().0.iter_mut().zip(words) {
+            *place = word.to_le_bytes();
+        }
+    };
+    put(0, &[0xea00_002e]); // b 0xc0, over the header
+    let program = [
+        0xe3a0_0301, // mov   r0, #0x04000000  the display and the buttons
+        0xe3a0_440e, // mov   r4, #0x0e000000  the save memory
+        0xe3a0_505a, // mov   r5, #0x5a
+        0xe5c4_5000, // strb  r5, [r4]
+        0xe590_5130, // again: ldr r5, [r0, #0x130]  0 when held
+        0xe315_0001, // tst   r5, #1
+        0x03a0_50a5, // moveq r5, #0xa5
+        0x05c4_5000, // strbeq r5, [r4]
+        0xeaff_fffa, // b     again
+    ];
+    put(0xc0, &program);
+    rom[0xb2] = 0x96; // what says it is a GBA game
+    rom
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn a_gba_save_made_after_a_snapshot_just_before_leaving_is_finished() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    std::fs::write(folder.path().join("a.gba"), gba_program()).unwrap();
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    let cores = format!("../../cores/{}-{arch}", std::env::consts::OS);
+    let place = Place {
+        game: folder.path().join("a.gba"),
+        cores: Path::new(env!("CARGO_MANIFEST_DIR")).join(cores),
+        folder: folder.path().join("emulators"),
+    };
+    let timeline = Timeline::open(&device.saves(), System::Gba).unwrap();
+    let start = |from: Option<&EntryId>| {
+        let app = App(device.seen.clone());
+        Session::start(&timeline, place.clone(), from, app, |_| {}).unwrap()
+    };
+    let session = start(None);
+    until("the first save is finished", || {
+        device.saves().join("game.sav").exists()
+    });
+    let snapshot = session.snapshot().unwrap();
+    session.leave().unwrap();
+    assert_eq!(device.game_save()[0], 0x5a);
+
+    let session = start(Some(&snapshot));
+    session.input(Buttons::A, None);
+    device.play();
+    session.input(Buttons::default(), None);
+    session.leave().unwrap();
+    let list = entries(&timeline);
+    let saves: Vec<_> = list
+        .iter()
+        .filter(|e| e.kind == Kind::Save)
+        .map(|e| (e.cause, timeline.export(&e.id).unwrap()[0]))
+        .collect();
+    assert_eq!(device.game_save()[0], 0xa5);
+    assert_eq!(saves, [(Cause::Saved, 0xa5), (Cause::Saved, 0x5a)]);
 }

@@ -5,12 +5,13 @@
 //! at a time in the program ([`PLAYING`]), it stays on the thread that loaded it, and what the
 //! callbacks need waits for them in that thread's [`HOST`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::ffi::{CStr, CString, c_char, c_uint, c_void};
 use std::io;
 use std::marker::PhantomData;
-use std::ops::{BitOr, BitOrAssign};
+use std::ops::{BitOr, BitOrAssign, Range};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -612,10 +613,58 @@ impl Core {
         }
     }
 
+    /// Brings the save memory of the state's time back too.
+    ///
+    /// Left to itself, mGBA gives the game the save of the state and goes on showing the one from
+    /// before, until the game has written and then stopped for a quarter of a second: a save made
+    /// in between, or by a game that never stops writing, would not be seen. So it is not told of
+    /// the save in the state, which goes into the memory from here, as a save does at the start.
     pub fn load_state(&mut self, state: &State) -> Result<(), Error> {
-        let data = &state.data;
+        let mut data = Cow::Borrowed(&state.data[..]);
+        let is_gba = with_host(|host| host.system == System::Gba).unwrap_or_default();
+        let save = is_gba.then(|| mgba_save(&data)).flatten();
+        if let Some((tag, _)) = &save {
+            data.to_mut()[tag.clone()].copy_from_slice(&MGBA_SKIPPED.to_le_bytes());
+        }
         let done = unsafe { (self.functions.retro_unserialize)(data.as_ptr().cast(), data.len()) };
-        done.then_some(()).ok_or(Error::State)
+        if !done {
+            return Err(Error::State);
+        }
+        if let Some((_, save)) = save
+            && let Some(memory) = self.save_memory()
+        {
+            let save = &state.data[save];
+            let n = save.len().min(memory.len());
+            memory[..n].copy_from_slice(&save[..n]);
+        }
+        Ok(())
+    }
+}
+
+/// How long the console's own part of an mGBA state is. After it comes a list of what else there
+/// is, each with a tag (4 bytes), its size (4) and where it is (8), up to a tag 0.
+const MGBA_CONSOLE: usize = 0x61000;
+const MGBA_SAVE: u32 = 2;
+/// A tag mGBA does not know, and passes over.
+const MGBA_SKIPPED: u32 = 0x7fff_0000;
+
+/// Where the tag of the save is in a state of mGBA's, and where the save is.
+fn mgba_save(state: &[u8]) -> Option<(Range<usize>, Range<usize>)> {
+    let mut at = MGBA_CONSOLE;
+    loop {
+        let header: &[u8; 16] = state.get(at..at + 16)?.try_into().ok()?;
+        let number = |from: usize| u32::from_le_bytes(std::array::from_fn(|i| header[from + i]));
+        match number(0) {
+            0 => return None,
+            MGBA_SAVE => {
+                // The upper half of where it is: no state is that long.
+                let (size, start) = (number(4) as usize, number(8) as usize);
+                let save = start..start.checked_add(size)?;
+                let is_there = number(12) == 0 && state.get(save.clone()).is_some();
+                return is_there.then_some((at..at + 4, save));
+            }
+            _ => at += 16,
+        }
     }
 }
 
@@ -640,6 +689,37 @@ pub(crate) fn options() -> (Vec<(String, String)>, Vec<&'static CStr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_save_is_found_in_a_state_of_mgba_or_left_alone() {
+        let state = |headers: &[[u32; 4]]| {
+            let mut state = vec![0; MGBA_CONSOLE];
+            state.extend(headers.iter().flatten().flat_map(|n| n.to_le_bytes()));
+            state.extend(b"clock save");
+            state
+        };
+        let end = [0; 4];
+        let at = MGBA_CONSOLE as u32 + 48;
+        let whole = state(&[[4, 5, at, 0], [2, 4, at + 6, 0], end]);
+        let (tag, save) = mgba_save(&whole).unwrap();
+        assert_eq!(
+            (&whole[tag], &whole[save]),
+            (&[2, 0, 0, 0][..], &b"save"[..])
+        );
+        for other in [
+            state(&[[4, 5, at, 0], end, end]),
+            // Longer than the state, or far beyond it.
+            state(&[[2, 5, at + 6, 0], end, end]),
+            state(&[[2, 4, at + 6, 1], end, end]),
+            state(&[[2, u32::MAX, u32::MAX, 0], end, end]),
+            // No end to the list, no list, nothing.
+            vec![1; MGBA_CONSOLE + 40],
+            vec![0; MGBA_CONSOLE],
+            Vec::new(),
+        ] {
+            assert_eq!(mgba_save(&other), None);
+        }
+    }
 
     #[test]
     fn both_formats_give_the_same_colours() {

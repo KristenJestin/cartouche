@@ -662,6 +662,217 @@ fn a_game_that_does_not_load_leaves_room_for_another() {
     device.start(device.game("d.gba", ""));
 }
 
+/// Leaves the game as a session does: paused, its state taken, its save finished, stopped.
+fn leave(device: &mut Device, mut game: Running, limit: Duration) -> State {
+    game.engine.flush(device.now).unwrap();
+    let state = game.engine.state().unwrap();
+    let caught = device.unsettled();
+    game.engine.finish_save(device.now, limit).unwrap();
+    // It goes away with a finished save, or stays the one of the state.
+    let after = device.unsettled();
+    assert!(after.is_none() || after == caught);
+    device.events.extend(game.events.try_iter());
+    drop(game);
+    state
+}
+
+/// Longer than any of it takes.
+pub(super) const LONG: Duration = Duration::from_secs(20);
+
+fn start_from(setup: Setup, state: &State) -> Running {
+    let (send, events) = mpsc::channel();
+    let engine = Engine::load_from(setup, Beginning::Snapshot(state.clone()), Events(send));
+    Running {
+        engine: engine.unwrap(),
+        events,
+    }
+}
+
+#[test]
+fn a_save_finished_just_before_leaving_is_written_as_finished() {
+    let mut device = Device::new();
+    device.has_save(&[1; 8]);
+    let setup = device.game("a.nds", "save=8\nwrite=10-18\nscreen=ds");
+    let mut game = device.start(setup.clone());
+    let held = Input {
+        buttons: Buttons::A,
+        stylus: Some((3, 4)),
+    };
+    device.play_with(&mut game, 20, held);
+    device.events.clear();
+    game.engine.flush(device.now).unwrap();
+    assert_eq!(device.unsettled(), Some(vec![0x5a; 8]));
+    let left = game.engine.state().unwrap();
+    game.engine.finish_save(device.now, LONG).unwrap();
+    assert_eq!(device.save(), Some(vec![0x5a; 8]));
+    assert_eq!(device.previous(), Some(vec![1; 8]));
+    assert_eq!(device.unsettled(), None);
+    // It says so, and is neither seen nor heard, and nothing is held meanwhile.
+    device.events.extend(game.events.try_iter());
+    let [Event::Saved(save)] = &device.events[..] else {
+        panic!("{:?}", device.events);
+    };
+    assert_eq!(*save, [0x5a; 8]);
+    let log = device.log();
+    let (_, after) = log.split_once("input 256").unwrap();
+    assert!(
+        after.contains("input 0 pointer 0 0 0\nframe 20 not drawn\n"),
+        "{after}"
+    );
+    // The quiet second had begun two frames before.
+    assert!(
+        log.contains("frame 77 not drawn") && !log.contains("frame 80 "),
+        "{log}"
+    );
+    // The game is where the player left it.
+    assert!(game.engine.state().unwrap() == left);
+    device.events.clear();
+    device.play(&mut game, 100);
+    assert!(device.saved().is_empty(), "the same save twice");
+    assert_eq!(device.unsettled(), None);
+}
+
+#[test]
+fn leaving_runs_nothing_when_no_save_is_pending() {
+    let mut device = Device::new();
+    device.has_save(&[1; 8]);
+    let setup = device.game("a.nds", "save=8\nwrite=0-8\nscreen=ds");
+    let mut game = device.start(setup);
+    device.play(&mut game, 100);
+    leave(&mut device, game, LONG);
+    assert!(!device.log().contains("not drawn"));
+    assert!(!device.log().contains("back to"));
+}
+
+#[test]
+fn a_save_left_in_the_middle_is_finished_and_the_game_goes_on_from_there() {
+    let mut device = Device::new();
+    let whole = vec![1; 300];
+    device.has_save(&whole);
+    let setup = device.game("a.nds", "save=300\nwrite=0-300\nscreen=ds");
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 100);
+    let state = leave(&mut device, game, LONG);
+    assert_eq!(device.save(), Some(vec![0x5a; 300]));
+    assert_eq!(device.previous(), Some(whole));
+    assert_eq!(device.unsettled(), None);
+
+    // There the game was in the middle of it, and it still is.
+    let mut game = start_from(setup, &state);
+    let mut half = vec![1; 300];
+    half[..100].fill(0x5a);
+    assert_eq!(game.engine.core.save_memory().unwrap(), half);
+    device.events.clear();
+    device.play(&mut game, 300);
+    drop(game);
+    assert_eq!(device.save(), Some(vec![0x5a; 300]));
+    assert_eq!(device.unsettled(), None);
+    assert!(device.saved().is_empty());
+}
+
+#[test]
+fn a_save_that_never_stops_being_written_is_left_unfinished() {
+    for name in ["a.nds", "a.gba"] {
+        let mut device = Device::new();
+        let whole = vec![1; 4000];
+        device.has_save(&whole);
+        let setup = device.game(name, "save=4000\nwrite=0-100000");
+        let mut game = device.start(setup);
+        device.play(&mut game, 100);
+        // Paused for long: a GBA game's memory would be due for a copy.
+        device.now += Duration::from_secs(60);
+        leave(&mut device, game, LONG);
+        let mut caught = whole.clone();
+        caught[..100].fill(0x5a);
+        assert_eq!(device.save(), Some(whole), "{name}");
+        assert!(device.unsettled() == Some(caught), "{name}");
+        assert!(device.saved().is_empty());
+        // Five seconds of the game, and not one more.
+        let log = device.log();
+        assert!(
+            log.contains("frame 398 ") && !log.contains("frame 402 "),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn a_save_the_wait_was_too_short_for_is_finished_from_the_snapshot_of_leaving() {
+    let mut device = Device::new();
+    let whole = vec![1; 8];
+    device.has_save(&whole);
+    let setup = device.game("a.nds", "save=8\nwrite=10-18\nscreen=ds");
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 5);
+    let before = game.engine.state().unwrap();
+    device.play(&mut game, 25);
+    let left = leave(&mut device, game, Duration::ZERO);
+    assert_eq!(device.unsettled(), Some(vec![0x5a; 8]));
+
+    // From the save alone nothing says that it is whole, nor from a state made there. The game
+    // writes the same bytes over it: nothing changes.
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 200);
+    let cold = leave(&mut device, game, LONG);
+    let other = {
+        // Of the same game, with the very same save, but not where it was being written.
+        let mut data = left.data.clone();
+        data[..4].copy_from_slice(&100_u32.to_le_bytes());
+        State {
+            data,
+            ..left.clone()
+        }
+    };
+    for state in [&cold, &other] {
+        let mut game = start_from(setup.clone(), state);
+        device.play(&mut game, 200);
+        leave(&mut device, game, LONG);
+    }
+    assert_eq!(device.save().as_ref(), Some(&whole));
+    assert!(device.saved().is_empty());
+
+    // Where the game was at it, a second of quiet says it.
+    let mut game = start_from(setup.clone(), &left);
+    device.play(&mut game, 50);
+    assert!(device.saved().is_empty());
+    device.play(&mut game, 20);
+    assert_eq!(device.saved(), [[0x5a; 8]]);
+    assert_eq!(device.save(), Some(vec![0x5a; 8]));
+    assert_eq!(device.unsettled(), None);
+    drop(game);
+
+    // That state no longer says anything of another save.
+    std::fs::write(device.path("saves/game.sav.unsettled"), [7; 8]).unwrap();
+    device.events.clear();
+    for state in [&left, &before] {
+        let mut game = start_from(setup.clone(), state);
+        device.play(&mut game, 1);
+        assert!(!game.engine.keeper.is_pending());
+    }
+}
+
+#[test]
+fn a_finished_save_that_cannot_be_written_on_leaving_stays_as_it_was_left() {
+    let mut device = Device::new();
+    device.has_save(&[1; 8]);
+    let setup = device.game("a.nds", "save=8\nwrite=0-8\nscreen=ds");
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 20);
+    game.engine.flush(device.now).unwrap();
+    let left = game.engine.state().unwrap();
+    // A folder in the way of the file the finished save is written in.
+    let in_the_way = device.path("saves/game.sav.part");
+    std::fs::create_dir(&in_the_way).unwrap();
+    let refused = game.engine.finish_save(device.now, LONG);
+    assert!(matches!(refused, Err(Error::Save(_))));
+    assert!(game.engine.state().unwrap() == left);
+    assert_eq!(device.save(), Some(vec![1; 8]));
+    assert_eq!(device.unsettled(), Some(vec![0x5a; 8]));
+    std::fs::remove_dir(&in_the_way).unwrap();
+    game.engine.finish_save(device.now, LONG).unwrap();
+    assert_eq!(device.save(), Some(vec![0x5a; 8]));
+}
+
 /// The same scenarios through the public door, on the game's own thread. What is waited for is the
 /// game's own answer, never a length of time.
 mod player {

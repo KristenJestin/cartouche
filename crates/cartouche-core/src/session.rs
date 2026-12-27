@@ -363,14 +363,43 @@ impl Session {
     }
 
     /// The program goes to the background, where it may be killed without a word: stops time, and
-    /// keeps the present moment as leaving does.
+    /// keeps the present moment as leaving does. A save made just before is finished after that,
+    /// which may take a second more; the game stays where the player left it.
     pub fn away(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         let paused = self.stop_time();
-        let kept = self.keep(&mut turn, Cause::Leaving);
-        self.drain();
+        let left = self.leave_there(&mut turn);
         self.timeline.thin();
-        paused.and(kept.map(drop))
+        left.and(paused)
+    }
+
+    /// Keeps the present moment of a paused game as the one the player left, then finishes a save
+    /// made just before.
+    fn leave_there(&self, present: &mut Present) -> Result<(), Error> {
+        let before = present.left_at;
+        let kept = self.keep(present, Cause::Leaving);
+        // Until here everything is on the disk as it is.
+        self.drain();
+        let finished = self.with_player(Player::finish_save);
+        self.drain();
+        // Nothing else holds the moment then: whatever became of the save, the game stays.
+        let state = kept?;
+        if let Err(Error::Game(e @ cartouche_emu::Error::State)) = finished {
+            // The game is further than where the player left it, and cannot go back there. Another
+            // one can start from there: the moment is kept.
+            let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
+            drop(player.take());
+            return Err(Error::Ended(Box::new(e.into())));
+        }
+        // The moment was kept another time, maybe long ago, and its save has just been written.
+        // The newest of the two says where the game starts: it is where the player is.
+        let again = if present.left_at == before && !matches!(finished, Ok(false)) {
+            self.write_snapshot(Cause::Leaving, &state, &present.line)
+                .map(drop)
+        } else {
+            Ok(())
+        };
+        finished.map(drop).and(again)
     }
 
     /// Keeps the present moment because the player asked. It is never thinned.
@@ -438,8 +467,8 @@ impl Session {
         Ok(())
     }
 
-    /// Ends the game, once the present moment is kept. The game ends whatever happens; the error
-    /// says what could not be kept.
+    /// Ends the game, once the present moment is kept and a save made just before is finished, which
+    /// may take a second. The game ends whatever happens; the error says what could not be kept.
     pub fn leave(mut self) -> Result<(), Error> {
         self.end()
     }
@@ -568,14 +597,19 @@ impl Session {
     }
 
     fn end(&mut self) -> Result<(), Error> {
-        let Some(jobs) = self.jobs.take() else {
+        if self.jobs.is_none() {
             return Ok(());
-        };
+        }
         // Dropped by the app's own output: nobody can be waited for from here.
         let inside = INSIDE.get();
         let kept = if !inside {
-            let mut present = lock(&self.present);
-            self.keep(&mut present, Cause::Leaving).map(drop)
+            // Silent from now on. What cannot be written is said when the game stops.
+            let _ = self.stop_time();
+            match self.leave_there(&mut lock(&self.present)) {
+                // It was to end.
+                Err(Error::Ended(_)) => Ok(()),
+                left => left,
+            }
         } else {
             Ok(())
         };
@@ -588,7 +622,7 @@ impl Session {
             None => Ok(()),
         };
         // The writer ends once nobody can give it work.
-        drop(jobs);
+        self.jobs = None;
         self.launch = None;
         let writer = self.writer.take();
         if inside {

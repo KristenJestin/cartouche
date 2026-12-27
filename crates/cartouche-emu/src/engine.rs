@@ -75,6 +75,10 @@ pub enum Beginning {
     Snapshot(State),
 }
 
+/// How far the game may run on, at most, to finish a save: a DS game takes seconds to write one, and
+/// they are computed much faster than they are played.
+const RUN_ON: Duration = Duration::from_secs(5);
+
 pub(crate) struct Engine<O> {
     core: Core,
     pacer: Pacer,
@@ -122,7 +126,11 @@ impl<O: Output> Engine<O> {
             output,
         };
         if let Some(state) = state {
-            engine.load_state(&state, Instant::now())?;
+            let now = Instant::now();
+            engine.load_state(&state, now)?;
+            if let Some(memory) = engine.core.save_memory() {
+                engine.keeper.go_on(memory, &state.data, now);
+            }
         }
         Ok(engine)
     }
@@ -157,19 +165,56 @@ impl<O: Output> Engine<O> {
             let rate = timing.sample_rate * Pacer::speed(timing.fps, display);
             self.output.sound(&played.sound, rate);
         }
-        if let Some(memory) = self.core.save_memory() {
-            match self.keeper.watch(memory, now, 1.0 / timing.fps) {
-                Ok(Some(finished)) => {
-                    if let Some(path) = finished.kept {
-                        self.output.kept(&path);
-                    }
-                    self.output.saved(memory);
-                }
-                Ok(None) => {}
-                Err(e) => self.output.save_failed(&e),
-            }
+        if let Err(e) = self.watch(now, 1.0 / timing.fps) {
+            self.output.save_failed(&e);
         }
         None
+    }
+
+    /// After each frame, `frame` seconds long.
+    fn watch(&mut self, now: Instant, frame: f64) -> io::Result<()> {
+        if let Some(memory) = self.core.save_memory()
+            && let Some(finished) = self.keeper.watch(memory, now, frame)?
+        {
+            if let Some(path) = finished.kept {
+                self.output.kept(&path);
+            }
+            self.output.saved(memory);
+        }
+        Ok(())
+    }
+
+    /// When the game stopped before its save was known to be whole, lets it run on until it is,
+    /// for as long as `may_go_on` says, as fast as it can and with nothing held: neither seen nor
+    /// heard. The game is then back where it was, and only its finished save remains of what it did.
+    /// Says whether there was a save to finish.
+    ///
+    /// [`Error::State`]: the game could not be brought back, and is further than the player left it.
+    ///
+    /// What [`Engine::flush`] writes is on the disk before anything runs.
+    pub fn finish_save(
+        &mut self,
+        now: Instant,
+        mut may_go_on: impl FnMut() -> bool,
+    ) -> Result<bool, Error> {
+        self.flush(now)?;
+        if !self.keeper.runs_on(now) {
+            return Ok(false);
+        }
+        let left = self.core.state()?;
+        let mut ran = Duration::ZERO;
+        let mut done = Ok(());
+        while done.is_ok() && self.keeper.is_pending() && ran < RUN_ON && may_go_on() {
+            let frame = 1.0 / self.core.timing().fps;
+            self.core.run(Input::default(), false, Vec::new);
+            ran += Duration::from_secs_f64(frame);
+            done = self.watch(now + ran, frame);
+        }
+        self.bring_back(&left)?;
+        if let Some(memory) = self.core.save_memory() {
+            self.keeper.is_back(memory, now);
+        }
+        done.map(|()| true).map_err(Error::Save)
     }
 
     /// Whatever the game wrote is on the disk when this returns.
@@ -211,7 +256,9 @@ impl<O: Output> Engine<O> {
     }
 
     pub fn state(&mut self) -> Result<State, Error> {
-        self.core.state()
+        let state = self.core.state()?;
+        self.keeper.taken(&state.data);
+        Ok(state)
     }
 
     pub fn load_state(&mut self, state: &State, now: Instant) -> Result<(), Error> {
@@ -219,6 +266,13 @@ impl<O: Output> Engine<O> {
         self.flush(now)?;
         // A state brings its own save memory back with it.
         self.keep()?;
+        let loaded = self.bring_back(state);
+        self.stray();
+        loaded
+    }
+
+    /// Loads `state`, or leaves the save memory as it is.
+    fn bring_back(&mut self, state: &State) -> Result<(), Error> {
         let before = self.core.save_memory().map(|memory| memory.to_vec());
         let loaded = self.core.load_state(state);
         if loaded.is_err()
@@ -228,7 +282,6 @@ impl<O: Output> Engine<O> {
             let n = memory.len().min(before.len());
             memory[..n].copy_from_slice(&before[..n]);
         }
-        self.stray();
         loaded
     }
 }

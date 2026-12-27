@@ -376,13 +376,28 @@ fn a_game_of_the_library_plays_and_is_then_the_one_the_home_resumes() {
 
 #[test]
 fn a_game_starts_where_it_was_left_and_from_its_save_when_it_saved_since() {
-    let mut phone = Phone::playing(GBA, PORTRAIT);
-    phone.until("the game saved", |phone| phone.frames() > 30);
+    // Always in the middle of a save, on however slow a machine.
+    let mut phone = Phone::playing((GBA.0, "save=8\nwrite=0-1000000"), PORTRAIT);
     phone.back();
     phone.screen.click("leave-game");
     phone.until("the home is back", |phone| phone.play().is_none());
+    // The game ran on to finish its save, and went back.
+    let left = phone
+        .log()
+        .split("back to frame ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .map(str::to_owned);
     phone.open_again();
-    assert_eq!(phone.log().matches("back to frame").count(), 1);
+    let log = phone.log();
+    let (_, started) = log.rsplit_once("load ").unwrap();
+    let began = started
+        .split("back to frame ")
+        .nth(1)
+        .and_then(|rest| rest.lines().next());
+    assert_eq!(began, left.as_deref());
 
     // Killed long after it was left: what the game wrote since is newer.
     phone.app.update(|state, tx| state.close_game(tx));
@@ -396,7 +411,9 @@ fn a_game_starts_where_it_was_left_and_from_its_save_when_it_saved_since() {
     let file = std::fs::File::options().write(true).open(&save).unwrap();
     file.set_modified(later).unwrap();
     phone.open_again();
-    assert_eq!(phone.log().matches("back to frame").count(), 1);
+    let log = phone.log();
+    let (_, started) = log.rsplit_once("load ").unwrap();
+    assert!(!started.contains("back to frame"), "{started}");
 }
 
 #[test]

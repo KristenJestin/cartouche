@@ -1,17 +1,21 @@
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::engine::{Beginning, Engine, Output, Setup};
 use crate::libretro::{Buttons, Input};
 use crate::pace::Display;
 use crate::{Error, State};
 
+/// How long the player may wait for a save to be finished.
+const PATIENCE: Duration = Duration::from_secs(1);
+
 type Reply<T> = Sender<Result<T, Error>>;
 
 enum Command {
     Pause(Reply<()>),
+    FinishSave(Reply<bool>),
     Resume,
     Reset(Reply<()>),
     State(Reply<State>),
@@ -137,6 +141,18 @@ impl Player {
         let _ = self.commands.send(Command::Resume);
     }
 
+    /// To be called on a paused game that the player leaves. A save made just before is not known to
+    /// be whole yet: the game runs on until it is, for a second at most, without a picture nor a
+    /// sound, then goes back to where it was. Returns at once, with `false`, when there is no such
+    /// save.
+    ///
+    /// If the save is still not whole, it is finished when the game starts from the last state
+    /// taken since the pause. After [`Error::State`] the game is further than where it was left: it
+    /// must be started again from there.
+    pub fn finish_save(&self) -> Result<bool, Error> {
+        self.ask(Command::FinishSave)
+    }
+
     /// Restarts the console, as its power button does. The save stays.
     pub fn reset(&self) -> Result<(), Error> {
         self.ask(Command::Reset)
@@ -208,6 +224,9 @@ fn play<O: Output>(mut engine: Engine<O>, inbox: &Receiver<Command>, outside: &M
             Ok(Command::Pause(reply)) => {
                 paused = true;
                 let _ = reply.send(engine.flush(now));
+            }
+            Ok(Command::FinishSave(reply)) => {
+                let _ = reply.send(engine.finish_save(now, || now.elapsed() < PATIENCE));
             }
             Ok(Command::Resume) => {
                 if paused {

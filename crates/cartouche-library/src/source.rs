@@ -24,8 +24,11 @@ pub trait Source: Send + Sync {
     /// The bytes of one of them, whole.
     fn save(&self, game: &Key, save: &SaveKey) -> Result<Vec<u8>, Error>;
 
-    /// Adds a save, and never takes the place of another. One that is already there is not added
-    /// again: it is the one returned. [`Error::Conflict`] when the server holds something newer.
+    /// Adds a save, and never takes the place of another. Nothing is added, and the one there is
+    /// returned, when the newest save there has the same bytes, or when one has the same bytes and
+    /// was made at the same second: a send tried again after a cut. The bytes of an older save are
+    /// a new save: the player went back to it. [`Error::Conflict`] when the server holds something
+    /// newer.
     fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, Error>;
 }
 

@@ -262,16 +262,27 @@ impl Source for Romm {
         }
         let places = self.places(game)?;
         let md5 = md5_of(save.bytes);
-        let same = |(_, stored): &(Save, Stored)| stored.md5.as_ref() == Some(&md5);
-        if let Some((there, _)) = self.read_saves(&places)?.into_iter().find(same) {
+        let made = seconds(save.made);
+        let there = self.read_saves(&places)?;
+        let newest = there.iter().map(|(there, _)| seconds(there.made)).max();
+        // Two of the newest second, one with other bytes: which is the last is not known, and one
+        // save too many is better than one lost.
+        let is_last = there
+            .iter()
+            .filter(|(there, _)| Some(seconds(there.made)) == newest)
+            .all(|(_, stored)| stored.md5.as_ref() == Some(&md5));
+        let is_it = |(there, stored): &(Save, Stored)| {
+            let at = seconds(there.made);
+            stored.md5.as_ref() == Some(&md5) && (at == made || is_last && Some(at) == newest)
+        };
+        if let Some((there, _)) = there.into_iter().find(is_it) {
             return Ok(there);
         }
         let place = places.first().ok_or(Error::NotFound)?;
         // Without a "slot": RomM throws away the oldest saves of a slot. The name holds the hash,
         // so that only the same save could take its place.
-        let made = save.made.duration_since(UNIX_EPOCH).unwrap_or_default();
         let stem: String = place.stem.chars().take(LONGEST_STEM).collect();
-        let name = format!("{stem} {MARK}{} {md5}].sav", made.as_secs());
+        let name = format!("{stem} {MARK}{made} {md5}].sav");
         let (kind, bytes) = form("saveFile", &name, save.bytes);
         let path = format!("/api/saves?rom_id={}&device_id={}", place.rom, self.device);
         let send = Send::Form { kind: &kind, bytes };
@@ -402,6 +413,13 @@ fn made_as_named(file_name: &str) -> Option<SystemTime> {
     let (_, mark) = file_name.rsplit_once(MARK)?;
     let (seconds, _) = mark.split_once(' ')?;
     UNIX_EPOCH.checked_add(Duration::from_secs(seconds.parse().ok()?))
+}
+
+/// Since 1970: as precise as the name of a save is.
+fn seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn md5_of(bytes: &[u8]) -> String {

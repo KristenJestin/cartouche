@@ -25,7 +25,7 @@ pub use download::{Download, Progress};
 pub use error::Error;
 pub use files::Files;
 pub use key::{GameId, Key, SaveKey, Sha1};
-pub use library::{Added, Game, Library, Place};
+pub use library::{Added, Game, Library, Place, Refreshed};
 pub use rom::{Console, Format, LARGEST};
 pub use source::{Body, Listed, Listing, NewSave, Refused, Save, Source, plain_text};
 pub use vault::{Secret, Vault};

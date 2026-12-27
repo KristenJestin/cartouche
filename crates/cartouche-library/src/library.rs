@@ -17,6 +17,8 @@ use crate::{Error, GameId, Key, Progress, Sha1};
 const INDEX: &str = "library.json";
 const GAMES: &str = "games";
 const COVERS: &str = "covers";
+/// How many covers in a row may fail before the source is left alone.
+const FAILED_COVERS: usize = 3;
 /// Larger than any cover a server keeps, small enough for a phone's memory.
 const LARGEST_COVER: usize = 16 << 20;
 
@@ -48,6 +50,8 @@ struct State {
     /// What cut downloads left.
     parts: HashMap<Key, u64>,
     running: HashMap<Key, Download>,
+    /// The versions of covers that failed last time: asked for after the others.
+    failed_covers: HashSet<Key>,
 }
 
 /// A game as the interface sees it.
@@ -80,6 +84,16 @@ pub enum Place {
         progress: Progress,
         downloading: bool,
     },
+}
+
+/// What a [`Library::refresh`] that had its list did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refreshed {
+    /// The files Cartouche does not play.
+    pub refused: Vec<Refused>,
+    /// What stopped the covers before the last one, if anything did: the next refresh goes on. A
+    /// cover that failed alone is not said.
+    pub covers: Result<(), Error>,
 }
 
 /// What became of a file given to [`Library::add`].
@@ -124,9 +138,42 @@ enum Image {
     Webp,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize)]
 struct Index {
     games: Vec<Entry>,
+}
+
+/// The index as it is on the disk: each game is read by itself.
+#[derive(Deserialize)]
+struct Written {
+    games: Vec<serde_json::Value>,
+}
+
+/// The games of an index, and whether that is all of them.
+fn read_index(bytes: &[u8]) -> (Vec<Entry>, bool) {
+    let Ok(written) = serde_json::from_slice::<Written>(bytes) else {
+        return (Vec::new(), false);
+    };
+    let count = written.games.len();
+    let games = written.games.into_iter();
+    let games: Vec<Entry> = games
+        .filter_map(|game| serde_json::from_value(game).ok())
+        .collect();
+    let is_whole = games.len() == count;
+    (games, is_whole)
+}
+
+/// Keeps an index that could not be read, beside those kept before it.
+fn set_aside(folder: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let names = (2..).map(|n| format!("library.broken-{n}"));
+    for name in std::iter::once("library.broken".to_owned()).chain(names) {
+        let aside = folder.join(name);
+        if !aside.try_exists()? {
+            disk::write_atomic(&aside, bytes)?;
+            break;
+        }
+    }
+    Ok(())
 }
 
 impl Local {
@@ -282,16 +329,15 @@ impl Library {
         fs::create_dir_all(folder.join(GAMES))?;
         fs::create_dir_all(folder.join(COVERS))?;
         let index = folder.join(INDEX);
-        let entries = match fs::read(&index) {
-            Ok(bytes) => match serde_json::from_slice::<Index>(&bytes) {
-                Ok(index) => index.games,
-                // The games are still there, and say most of it again. This one is kept aside.
-                Err(_) => {
-                    disk::rename(&index, &folder.join("library.broken"))?;
-                    Vec::new()
+        let (entries, is_whole) = match fs::read(&index) {
+            Ok(bytes) => {
+                let (entries, is_whole) = read_index(&bytes);
+                if !is_whole {
+                    set_aside(folder, &bytes)?;
                 }
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                (entries, is_whole)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
             Err(error) => return Err(error.into()),
         };
         let before = entries.clone();
@@ -299,9 +345,12 @@ impl Library {
             entries,
             ..State::default()
         };
-        find_games(&folder.join(GAMES), &mut state)?;
-        clean_covers(&folder.join(COVERS), &state)?;
-        let changed = state.entries != before;
+        // What no game wants may belong to one that could not be read: it stays, this time.
+        find_games(&folder.join(GAMES), &mut state, is_whole)?;
+        if is_whole {
+            clean_covers(&folder.join(COVERS), &state)?;
+        }
+        let changed = !is_whole || state.entries != before;
         let library = Library(Arc::new(Shared {
             folder: folder.to_owned(),
             state: Mutex::new(state),
@@ -333,18 +382,20 @@ impl Library {
     }
 
     /// Asks the source for its list, then for the covers that are missing. When it does not
-    /// answer, everything stays as it was. Returns the files Cartouche does not play.
+    /// answer, everything stays as it was, and that is the error.
     ///
     /// It waits for the network: not from the thread of the interface.
-    pub fn refresh(&self, source: &dyn Source) -> Result<Vec<Refused>, Error> {
+    pub fn refresh(&self, source: &dyn Source) -> Result<Refreshed, Error> {
         let listing = source.list()?;
         self.state().list(listing.games);
         self.write()?;
         self.changed();
         let covers = self.fetch_covers(source);
-        self.write()?;
-        covers?;
-        Ok(listing.refused)
+        let written = self.write();
+        Ok(Refreshed {
+            refused: listing.refused,
+            covers: covers.and(written),
+        })
     }
 
     /// Copies every game of the source to the device, one after the other: the files the player
@@ -364,7 +415,9 @@ impl Library {
             let result = match self.start(key, listed.size) {
                 Start::OnDevice => Ok(key),
                 Start::Running(download) => download.wait().map(|()| key),
-                Start::New(download) => self.bring(source, key, &listed, &download),
+                Start::New(download, stopped) => {
+                    self.bring(source, key, &listed, &download, stopped.as_ref())
+                }
             };
             added.push(Added { name, result });
         }
@@ -372,27 +425,31 @@ impl Library {
     }
 
     /// Brings a game to the device, on a thread of its own, going on from what an earlier try left.
-    /// A second call while it runs gives the same download.
+    /// A second call while it runs gives the same download; one after [`Download::stop`] gives a new
+    /// one, which starts when the first has ended.
     pub fn download(&self, source: Arc<dyn Source>, key: &Key) -> Download {
         let key = *key;
         let listed = self
             .state()
             .entry(&key)
             .and_then(|entry| entry.listed.clone());
-        let size = listed.as_ref().map_or(0, |listed| listed.size);
-        match (self.start(key, size), listed) {
-            (Start::OnDevice, _) => Download::ended(Ok(())),
-            (Start::Running(download), _) => download,
-            (Start::New(download), None) => {
-                self.state().running.remove(&key);
-                download.end(Err(Error::NotFound));
-                download
-            }
-            (Start::New(download), Some(listed)) => {
+        let Some(listed) = listed else {
+            let is_here = |entry: &mut Entry| entry.local.is_some();
+            let is_here = self.state().entry(&key).is_some_and(is_here);
+            return Download::ended(if is_here {
+                Ok(())
+            } else {
+                Err(Error::NotFound)
+            });
+        };
+        match self.start(key, listed.size) {
+            Start::OnDevice => Download::ended(Ok(())),
+            Start::Running(download) => download,
+            Start::New(download, stopped) => {
                 let (library, running) = (self.clone(), download.clone());
                 thread::spawn(move || {
                     // Its result is in `running`.
-                    let _ = library.bring(&*source, key, &listed, &running);
+                    let _ = library.bring(&*source, key, &listed, &running, stopped.as_ref());
                 });
                 download
             }
@@ -480,28 +537,48 @@ impl Library {
         if state.entry(&key).is_some_and(|entry| entry.local.is_some()) {
             return Start::OnDevice;
         }
-        if let Some(running) = state.running.get(&key) {
-            return Start::Running(running.clone());
-        }
-        let download = Download::new(size);
+        let stopped = match state.running.get(&key) {
+            Some(running) if !running.is_stopped() => return Start::Running(running.clone()),
+            stopped => stopped.cloned(),
+        };
+        let download = match &stopped {
+            Some(stopped) => Download::after(size, stopped),
+            None => Download::new(size),
+        };
         state.running.insert(key, download.clone());
-        Start::New(download)
+        Start::New(download, stopped)
     }
 
-    /// Does a download from its start to its end, and returns the key the game has then.
+    /// Does a download from its start to its end, and returns the key the game has then. `stopped`
+    /// still writes the same file: it is waited for.
     fn bring(
         &self,
         source: &dyn Source,
         key: Key,
         listed: &Listed,
         download: &Download,
+        stopped: Option<&Download>,
     ) -> Result<Key, Error> {
         let part = self.part_file(&key);
-        let brought = fetch(source, listed, &part, download, &|| self.changed())
-            .and_then(|rom| self.keep(key, listed, &rom, &part));
+        let brought = if stopped.is_some_and(|stopped| stopped.wait().is_ok()) {
+            // It was asked to stop too late: the game is here.
+            Ok(self.state().known(listed).unwrap_or(key))
+        } else if download.is_stopped() {
+            Err(Error::Stopped)
+        } else {
+            fetch(source, listed, &part, download, &|| self.changed())
+                .and_then(|rom| self.keep(key, listed, &rom, &part))
+        };
         {
             let mut state = self.state();
-            state.running.remove(&key);
+            // Another may already wait in its place.
+            if state
+                .running
+                .get(&key)
+                .is_some_and(|running| running.is(download))
+            {
+                state.running.remove(&key);
+            }
             match fs::metadata(&part) {
                 Ok(part) => state.parts.insert(key, part.len()),
                 Err(_) => state.parts.remove(&key),
@@ -537,21 +614,34 @@ impl Library {
                 let has = entry.cover.map(|cover| cover.version);
                 (has != listed.cover).then_some((entry.key, listed.key, listed.cover))
             });
-            listed.collect()
+            let mut wanted: Vec<_> = listed.collect();
+            // Else the same few, always first, would cost all the others at each refresh.
+            wanted.sort_by_key(|(.., version)| {
+                version.is_some_and(|version| state.failed_covers.contains(&version))
+            });
+            wanted
         };
+        let mut in_a_row = 0;
         for (key, listed, version) in wanted {
             let cover = match version {
                 Some(version) => match self.fetch_cover(source, &listed, version) {
-                    Ok(cover) => Some(cover),
-                    // Nothing more will come now.
-                    Err(
-                        error @ (Error::Offline
-                        | Error::Cut
-                        | Error::SignedOut
-                        | Error::Unavailable
-                        | Error::DiskFull
-                        | Error::Disk(_)),
-                    ) => return Err(error),
+                    Ok(cover) => {
+                        in_a_row = 0;
+                        self.state().failed_covers.remove(&version);
+                        Some(cover)
+                    }
+                    // This cover alone, or the whole source: the next ones tell.
+                    Err(error @ (Error::Offline | Error::Cut | Error::Unavailable)) => {
+                        self.state().failed_covers.insert(version);
+                        in_a_row += 1;
+                        if in_a_row == FAILED_COVERS {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    Err(error @ (Error::SignedOut | Error::DiskFull | Error::Disk(_))) => {
+                        return Err(error);
+                    }
                     // A game does without its cover, or keeps the last one.
                     Err(_) => continue,
                 },
@@ -584,7 +674,8 @@ impl Library {
 enum Start {
     OnDevice,
     Running(Download),
-    New(Download),
+    /// With the one it takes the place of, which was stopped but has not ended.
+    New(Download, Option<Download>),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -592,8 +683,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Compares what the index says with the files that are really there: the app may have been killed
-/// between the two, or a file taken away.
-fn find_games(folder: &Path, state: &mut State) -> Result<(), Error> {
+/// between the two, or a file taken away. `clean` removes the cut downloads no game wants.
+fn find_games(folder: &Path, state: &mut State, clean: bool) -> Result<(), Error> {
     let (mut here, mut parts) = (HashSet::new(), Vec::new());
     for (path, name) in disk::files_of(folder)? {
         if let Some(local) = Local::of(&name) {
@@ -625,15 +716,15 @@ fn find_games(folder: &Path, state: &mut State) -> Result<(), Error> {
     }
     for (path, key) in parts {
         let wanted = key.ok().filter(|key| {
-            state
-                .entry(key)
-                .is_some_and(|entry| entry.local.is_none() && entry.listed.is_some())
+            let entry = state.entry(key);
+            !clean || entry.is_some_and(|entry| entry.local.is_none() && entry.listed.is_some())
         });
         match wanted {
             Some(key) => {
                 state.parts.insert(key, fs::metadata(&path)?.len());
             }
-            None => fs::remove_file(path)?,
+            None if clean => fs::remove_file(path)?,
+            None => {}
         }
     }
     Ok(())

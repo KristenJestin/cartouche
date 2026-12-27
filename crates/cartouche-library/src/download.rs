@@ -57,8 +57,26 @@ impl Download {
     }
 
     /// Asks it to stop; it ends with [`Error::Stopped`], and the next download goes on from there.
+    /// On a network that says nothing it ends only when the source gives up, and the next one waits
+    /// for that.
     pub fn stop(&self) {
         self.0.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn is(&self, other: &Download) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Takes the place of one that was stopped: it shows what that one brought.
+    pub(crate) fn after(total: u64, stopped: &Download) -> Self {
+        let download = Self::new(total);
+        let done = stopped.0.done.load(Ordering::Relaxed);
+        download.0.done.store(done, Ordering::Relaxed);
+        download
     }
 
     /// `None` while it runs.
@@ -149,7 +167,7 @@ fn receive(
         if told.replace(percent) != Some(percent) {
             tell();
         }
-        if download.0.stopped.load(Ordering::Relaxed) {
+        if download.is_stopped() {
             file.sync_all()?;
             return Err(Error::Stopped);
         }

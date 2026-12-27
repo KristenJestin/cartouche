@@ -10,8 +10,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use cartouche_library::{
-    Body, Console, Error, Files, Format, Game, Key, Library, Listed, Listing, NewSave, Place, Save,
-    SaveKey, Sha1, Source,
+    Body, Console, Error, Files, Format, Game, Key, Library, Listed, Listing, NewSave, Place,
+    Refused, Save, SaveKey, Sha1, Source,
 };
 use sha1::Digest;
 
@@ -35,6 +35,8 @@ struct Fake {
     listing: Mutex<Listing>,
     files: Mutex<HashMap<Key, Vec<u8>>>,
     covers: Mutex<HashMap<Key, Vec<u8>>>,
+    /// The covers that cannot be had, and why.
+    bad_covers: Mutex<HashMap<Key, Error>>,
     /// The connection stops after this many bytes, once.
     cut_after: Mutex<Option<usize>>,
     offline: Mutex<bool>,
@@ -88,6 +90,14 @@ impl Fake {
         key
     }
 
+    fn has_with_cover(&self, title: &str, bytes: &[u8]) -> Key {
+        let key = self.has(title, bytes);
+        let mut listing = self.listing.lock().unwrap();
+        listing.games.last_mut().unwrap().cover = Some(Key::of_place(&["cover", title]));
+        self.covers.lock().unwrap().insert(key, PNG.to_vec());
+        key
+    }
+
     fn cut(&self, after: usize) {
         *self.cut_after.lock().unwrap() = Some(after);
     }
@@ -129,6 +139,9 @@ impl Source for Fake {
     fn cover(&self, game: &Key) -> Result<Vec<u8>, Error> {
         self.check()?;
         self.covers_asked.fetch_add(1, Ordering::Relaxed);
+        if let Some(error) = self.bad_covers.lock().unwrap().get(game) {
+            return Err(error.clone());
+        }
         let covers = self.covers.lock().unwrap();
         covers.get(game).cloned().ok_or(Error::NotFound)
     }
@@ -618,4 +631,196 @@ fn the_interface_is_told_of_every_change() {
     assert_eq!(told.load(Ordering::Relaxed), 1);
     library.download(source.clone(), &key).wait().unwrap();
     assert!(told.load(Ordering::Relaxed) > 2);
+}
+
+#[test]
+fn a_download_asked_after_a_stop_goes_on_once_the_first_has_ended() {
+    let folder = tempfile::tempdir().unwrap();
+    let library = Library::open(folder.path()).unwrap();
+    let gate = Arc::new(Barrier::new(2));
+    let source = Arc::new(Fake {
+        gate: Some(gate.clone()),
+        ..Fake::default()
+    });
+    let key = source.has("Comet Drift", &game_bytes(1));
+    library.refresh(&*source).unwrap();
+
+    // The first is held in the middle of a read, as on a network that says nothing.
+    let first = library.download(source.clone(), &key);
+    gate.wait();
+    first.stop();
+    let second = library.download(source.clone(), &key);
+    second.stop();
+    let third = library.download(source.clone(), &key);
+    assert_eq!(source.asked(), [0], "two never write at once");
+    gate.wait();
+    assert_eq!(first.wait(), Err(Error::Stopped));
+    assert_eq!(second.wait(), Err(Error::Stopped));
+    assert_ne!(third.result(), Some(Err(Error::Stopped)));
+    // Once the third asks, it is the only one, and what the first brought serves.
+    gate.wait();
+    let asked = source.asked();
+    assert!(asked.len() == 2 && asked[1] > 0, "{asked:?}");
+    let running = only(&library).place;
+    assert!(
+        matches!(
+            running,
+            Place::Elsewhere {
+                downloading: true,
+                ..
+            }
+        ),
+        "{running:?}"
+    );
+    gate.wait();
+    third.wait().unwrap();
+    assert_eq!(file(&only(&library)), game_bytes(1));
+}
+
+/// A library with two games, their covers, one played and the other half downloaded.
+fn lived_in(folder: &Path, source: &Arc<Fake>) -> (Key, Key) {
+    let played = source.has_with_cover("Comet Drift", &game_bytes(1));
+    let half = source.has_with_cover("Low Tide", &game_bytes(2));
+    let library = Library::open(folder).unwrap();
+    library.refresh(&**source).unwrap();
+    library.download(source.clone(), &played).wait().unwrap();
+    library
+        .set_played(&played, UNIX_EPOCH + Duration::from_secs(1000))
+        .unwrap();
+    source.cut(150_000);
+    assert_eq!(
+        library.download(source.clone(), &half).wait(),
+        Err(Error::Cut)
+    );
+    (played, half)
+}
+
+fn count(folder: &Path) -> usize {
+    fs::read_dir(folder).unwrap().count()
+}
+
+#[test]
+fn a_game_that_cannot_be_read_in_the_index_does_not_take_the_others_away() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Arc::new(Fake::default());
+    let (played, half) = lived_in(folder.path(), &source);
+    let index = folder.path().join("library.json");
+    let written = fs::read(&index).unwrap();
+    let break_one = |key: Key| {
+        let mut json: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        let games = json["games"].as_array_mut().unwrap();
+        let one = games.iter_mut().find(|game| game["key"] == key.to_string());
+        one.unwrap()["console"] = "a later one".into();
+        let broken = json.to_string();
+        fs::write(&index, &broken).unwrap();
+        broken.into_bytes()
+    };
+
+    let broken = break_one(half);
+    let library = Library::open(folder.path()).unwrap();
+    let game = only(&library);
+    assert_eq!((game.key, &*game.title), (played, "Comet Drift"));
+    assert_eq!(
+        game.last_played,
+        Some(UNIX_EPOCH + Duration::from_secs(1000))
+    );
+    assert_eq!(fs::read(game.cover.unwrap()).unwrap(), PNG);
+    assert_eq!(
+        fs::read(folder.path().join("library.broken")).unwrap(),
+        broken
+    );
+    // What belongs to the other waits for the source to list it again.
+    library.refresh(&*source).unwrap();
+    assert_eq!(source.covers_asked.load(Ordering::Relaxed), 2);
+    library.download(source.clone(), &half).wait().unwrap();
+    assert_eq!(source.asked().last(), Some(&150_000));
+
+    let before = count(folder.path());
+    Library::open(folder.path()).unwrap();
+    assert_eq!(count(folder.path()), before, "it is set aside once");
+}
+
+#[test]
+fn an_index_that_cannot_be_read_cleans_nothing_and_keeps_every_broken_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Arc::new(Fake::default());
+    let (_, half) = lived_in(folder.path(), &source);
+    let index = folder.path().join("library.json");
+    fs::write(&index, b"{ first").unwrap();
+    let library = Library::open(folder.path()).unwrap();
+    assert_eq!(count(&folder.path().join("covers")), 2);
+    assert_eq!(parts(folder.path()), 1);
+    library.refresh(&*source).unwrap();
+    assert_eq!(source.covers_asked.load(Ordering::Relaxed), 2);
+    library.download(source.clone(), &half).wait().unwrap();
+    assert_eq!(source.asked().last(), Some(&150_000));
+    drop(library);
+
+    fs::write(&index, b"{ second").unwrap();
+    Library::open(folder.path()).unwrap();
+    let files = fs::read_dir(folder.path()).unwrap();
+    let files = files
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.is_file());
+    let kept: Vec<Vec<u8>> = files.map(|path| fs::read(path).unwrap()).collect();
+    for broken in [&b"{ first"[..], b"{ second"] {
+        assert!(kept.iter().any(|kept| kept == broken));
+    }
+}
+
+#[test]
+fn a_cover_that_never_comes_does_not_cost_the_others() {
+    let folder = tempfile::tempdir().unwrap();
+    let library = Library::open(folder.path()).unwrap();
+    let source = Fake::default();
+    let games: Vec<Key> = (0..9)
+        .map(|i| source.has_with_cover(&format!("Game {i}"), &game_bytes(i)))
+        .collect();
+    for (bad, error) in [
+        (0, Error::Unavailable),
+        (4, Error::Cut),
+        (6, Error::Offline),
+    ] {
+        source.bad_covers.lock().unwrap().insert(games[bad], error);
+    }
+    let refused = Refused {
+        name: "Small Garden.7z".into(),
+        why: Error::NotAGame("made up"),
+    };
+    source.listing.lock().unwrap().refused.push(refused.clone());
+    let refreshed = library.refresh(&source).unwrap();
+    assert_eq!(with_cover(&library), 6);
+    assert_eq!(refreshed.covers, Ok(()));
+    assert_eq!(refreshed.refused, [refused]);
+}
+
+fn with_cover(library: &Library) -> usize {
+    let games = library.games();
+    games.iter().filter(|game| game.cover.is_some()).count()
+}
+
+#[test]
+fn a_source_that_is_gone_is_not_asked_for_every_cover() {
+    let folder = tempfile::tempdir().unwrap();
+    let library = Library::open(folder.path()).unwrap();
+    let source = Fake::default();
+    let refused = Refused {
+        name: "Small Garden.7z".into(),
+        why: Error::NotAGame("made up"),
+    };
+    source.listing.lock().unwrap().refused.push(refused.clone());
+    for i in 0..9 {
+        let key = source.has_with_cover(&format!("Game {i}"), &game_bytes(i));
+        if i < 3 {
+            let mut bad = source.bad_covers.lock().unwrap();
+            bad.insert(key, Error::Unavailable);
+        }
+    }
+    let refreshed = library.refresh(&source).unwrap();
+    assert_eq!(source.covers_asked.load(Ordering::Relaxed), 3);
+    assert_eq!(refreshed.covers, Err(Error::Unavailable));
+    assert_eq!(refreshed.refused, [refused]);
+    // Only those three were bad: the next refresh starts with the others.
+    library.refresh(&source).unwrap();
+    assert_eq!(with_cover(&library), 6);
 }

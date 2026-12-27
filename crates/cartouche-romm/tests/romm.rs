@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use cartouche_library::{Error, Game, Library, NewSave, Place, Source, Vault};
+use cartouche_library::{Error, Game, Key, Library, NewSave, Place, Source, Vault};
 use cartouche_romm::{Answer, Device, Romm, Server, SignIn};
 use fake::{Answer as Reply, COVER, DEVICE, FakeRomm, Memory, Player, TOKEN, rom, sha1_of};
 use serde_json::{Value, json};
@@ -469,22 +469,41 @@ fn a_save_sent_never_replaces_another() {
     assert_eq!(kept, [&b"theirs"[..], b"mine", b"your"]);
 }
 
+/// Sends these bytes, made at this second, and gives the second the save there says.
+fn send(romm: &Romm, game: &Key, bytes: &[u8], seconds: u64) -> u64 {
+    let made = UNIX_EPOCH + Duration::from_secs(seconds);
+    let sent = romm.send_save(game, &NewSave { bytes, made }).unwrap();
+    sent.made.duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+#[test]
+fn a_save_sent_again_after_going_back_is_a_new_save() {
+    let server = FakeRomm::start();
+    server.has(7, "Comet Drift.gba", &game_bytes(1));
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    assert_eq!(send(&romm, &game, b"a", 100), 100);
+    assert_eq!(send(&romm, &game, b"b", 200), 200);
+    assert_eq!(send(&romm, &game, b"a", 300), 300);
+    let saves = romm.saves(&game).unwrap();
+    assert_eq!(saves.len(), 3);
+    let newest = saves.iter().max_by_key(|save| save.made).unwrap();
+    assert_eq!(romm.save(&game, &newest.key).unwrap(), b"a");
+}
+
 #[test]
 fn the_same_save_sent_twice_is_one_save() {
     let server = FakeRomm::start();
     server.has(7, "Comet Drift.gba", &game_bytes(1));
     let romm = romm(&server);
     let game = romm.list().unwrap().games[0].key;
-    let send = |seconds| {
-        let made = UNIX_EPOCH + Duration::from_secs(seconds);
-        let save = NewSave {
-            bytes: b"mine",
-            made,
-        };
-        romm.send_save(&game, &save).unwrap()
-    };
-    assert_eq!(send(1_750_000_000), send(1_750_000_100));
-    assert_eq!(server.state().saves.len(), 1);
+    // The newest there already holds these bytes.
+    assert_eq!(send(&romm, &game, b"a", 100), 100);
+    assert_eq!(send(&romm, &game, b"a", 150), 100);
+    // Tried again after a cut, while another one arrived.
+    assert_eq!(send(&romm, &game, b"b", 200), 200);
+    assert_eq!(send(&romm, &game, b"a", 100), 100);
+    assert_eq!(server.state().saves.len(), 2);
 }
 
 #[test]

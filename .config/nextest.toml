@@ -6,7 +6,6 @@
 # that it is fixed, never silently absorbed. One that fails every attempt fails the run.
 [profile.ci]
 retries = 2
-success-output = "final"
 # A run says all that fails, not only its first failure.
 fail-fast = false
 

@@ -340,11 +340,6 @@ impl Library {
             Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), true),
             Err(error) => return Err(error.into()),
         };
-        eprintln!(
-            "DIAG {:?} opened: {:?}",
-            SystemTime::now(),
-            entries.iter().map(|e| e.last_played).collect::<Vec<_>>()
-        );
         let before = entries.clone();
         let mut state = State {
             entries,

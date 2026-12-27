@@ -1,0 +1,175 @@
+//! The "Étagère" look: every colour, size, text style and motion of the app.
+
+use rune::tok::TextStyle;
+use rune::{Color, Family, Icon, Spring, SpringPair, Transition};
+
+/// The fonts the app brings, each with its licence beside it.
+pub(crate) const FONTS: &[&[u8]] = &[
+    include_bytes!("../fonts/figtree/Figtree-Regular.ttf"),
+    include_bytes!("../fonts/figtree/Figtree-SemiBold.ttf"),
+    include_bytes!("../fonts/figtree/Figtree-Bold.ttf"),
+    TITLE_FONT,
+];
+pub(crate) const TITLE_FONT: &[u8] = include_bytes!("../fonts/bricolage/BricolageGrotesque.ttf");
+pub(crate) const FAMILIES: (&str, &str) = ("Figtree", "ui-monospace");
+pub(crate) const TITLE_FAMILY: &str = "Bricolage Grotesque";
+
+pub(crate) mod colour {
+    use super::Color;
+
+    pub(crate) fn background() -> Color {
+        Color::srgb(0x14120f)
+    }
+    pub(crate) fn text() -> Color {
+        Color::srgb(0xece5d8)
+    }
+    pub(crate) fn dim() -> Color {
+        Color::srgb(0xa99f90)
+    }
+    pub(crate) fn card() -> Color {
+        Color::srgb(0x1e1b17)
+    }
+    /// A second button on a card, the search field, a cover that is not there yet.
+    pub(crate) fn raised() -> Color {
+        Color::srgb(0x2b2721)
+    }
+    pub(crate) fn raised_pressed() -> Color {
+        Color::srgb(0x3a352d)
+    }
+    pub(crate) fn accent() -> Color {
+        Color::srgb(0x8fcf8a)
+    }
+    pub(crate) fn accent_pressed() -> Color {
+        Color::srgb(0x7cbb77)
+    }
+    pub(crate) fn on_accent() -> Color {
+        Color::srgb(0x13210f)
+    }
+}
+
+pub(crate) mod type_ {
+    use super::{Family, TITLE_FAMILY, TextStyle};
+
+    const fn figtree(size: f32, weight: f32, line_height: f32) -> TextStyle {
+        TextStyle {
+            line_height,
+            ..TextStyle::new(size, weight)
+        }
+    }
+
+    pub(crate) const APP: TextStyle = TextStyle {
+        tracking: 0.17,
+        ..figtree(17.0, 600.0, 24.0)
+    };
+    /// The title of the last game, alone in the display face.
+    pub(crate) const TITLE: TextStyle = TextStyle {
+        family: Family::Named(TITLE_FAMILY),
+        tracking: -0.46,
+        variations: "'wght' 700, 'wdth' 100, 'opsz' 48",
+        ..figtree(23.0, 700.0, 25.0)
+    };
+    pub(crate) const BODY: TextStyle = figtree(14.0, 400.0, 20.0);
+    pub(crate) const INPUT: TextStyle = figtree(17.0, 400.0, 24.0);
+    pub(crate) const BUTTON: TextStyle = figtree(17.0, 700.0, 24.0);
+    pub(crate) const SHELF: TextStyle = figtree(17.0, 700.0, 24.0);
+    pub(crate) const COUNT: TextStyle = figtree(14.0, 600.0, 20.0);
+    pub(crate) const COVER: TextStyle = figtree(13.0, 600.0, 16.0);
+    pub(crate) const FIGURE: TextStyle = figtree(20.0, 700.0, 26.0);
+}
+
+/// Points. What a finger touches is at least `TOUCH` on both sides.
+pub(crate) mod size {
+    pub(crate) const TOUCH: f32 = 48.0;
+    pub(crate) const ICON: f32 = 24.0;
+    pub(crate) const PLAY_ICON: f32 = 22.0;
+
+    /// From the edge of the screen to a card, and to a text or a cover.
+    pub(crate) const CARD_MARGIN: f32 = 16.0;
+    pub(crate) const MARGIN: f32 = 20.0;
+
+    pub(crate) const BAR_TOP: f32 = 12.0;
+    pub(crate) const BAR: f32 = TOUCH;
+    pub(crate) const BAR_BOTTOM: f32 = 10.0;
+
+    pub(crate) const CARD_RADIUS: f32 = 16.0;
+    pub(crate) const PICTURE: f32 = 186.0;
+    pub(crate) const CARD_PADDING_TOP: f32 = 14.0;
+    pub(crate) const CARD_PADDING: f32 = 16.0;
+    pub(crate) const BUTTON: f32 = 52.0;
+    pub(crate) const BUTTON_GAP: f32 = 10.0;
+    /// The card under its picture: title, line, buttons.
+    pub(crate) const CARD_BODY: f32 =
+        CARD_PADDING_TOP + 25.0 + 4.0 + 20.0 + 14.0 + BUTTON + CARD_PADDING;
+
+    pub(crate) const SHELF_TOP: f32 = 22.0;
+    pub(crate) const SHELF_NAME: f32 = 24.0;
+    pub(crate) const SHELF_NAME_BOTTOM: f32 = 10.0;
+
+    pub(crate) const COVER_GAP: f32 = 12.0;
+    pub(crate) const COVER_RADIUS: f32 = 8.0;
+    /// Height over width.
+    pub(crate) const COVER_RATIO: f32 = 4.0 / 3.0;
+    pub(crate) const COVER: f32 = 100.0;
+    pub(crate) const COVER_NAME_TOP: f32 = 6.0;
+    /// Two lines.
+    pub(crate) const COVER_NAME: f32 = 32.0;
+
+    /// The keyboard's focus.
+    pub(crate) const RING: f32 = 2.0;
+    pub(crate) const RING_OFFSET: f32 = 3.0;
+}
+
+/// Everything moves on these, briefly. Rune turns them into short fades when the system asks for
+/// less motion.
+pub(crate) mod motion {
+    use super::{Spring, SpringPair, Transition};
+
+    pub(crate) const MOVE: Spring = rune::tok::motion::GLIDE;
+    const FADE: Spring = Spring::new(0.2, 0.0);
+    pub(crate) const PRESSED: f32 = 0.96;
+    /// A notice stays this long, in seconds.
+    pub(crate) const NOTICE: f64 = 2.5;
+
+    /// A cover that has just been read, a screen that takes the place of another.
+    pub(crate) fn fade() -> Transition {
+        Transition::opacity().springs(SpringPair::new(FADE, FADE))
+    }
+    /// A block that comes from slightly below.
+    pub(crate) fn rise() -> Transition {
+        Transition::offset(0.0, 12.0).combined(Transition::opacity())
+    }
+}
+
+/// The icons of the mock-ups, 24 points wide, drawn with a line of 2.
+pub(crate) mod icon {
+    use super::Icon;
+
+    const fn line(name: &'static str, body: &'static str) -> Icon {
+        Icon {
+            name,
+            view: 24.0,
+            body,
+        }
+    }
+
+    pub(crate) static SEARCH: Icon = line(
+        "search",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g>"#,
+    );
+    pub(crate) static ADD: Icon = line(
+        "add",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>"#,
+    );
+    pub(crate) static CLOSE: Icon = line(
+        "close",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></g>"#,
+    );
+    pub(crate) static CLOCK: Icon = line(
+        "clock",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></g>"#,
+    );
+    pub(crate) static PLAY: Icon = line(
+        "play",
+        r#"<path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/>"#,
+    );
+}

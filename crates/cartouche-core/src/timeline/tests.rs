@@ -1,0 +1,627 @@
+//! The timeline without a game: made-up saves in temporary folders.
+
+use std::time::{Duration, UNIX_EPOCH};
+
+use super::*;
+
+/// A disk whose program dies at step `left`: nothing works from there on, as after a kill. A write
+/// that dies has written half.
+struct Dying {
+    left: usize,
+    dead: bool,
+}
+
+impl Dying {
+    fn step(&mut self) -> io::Result<()> {
+        self.dead |= self.left == 0;
+        if self.dead {
+            return Err(io::Error::other("stopped here"));
+        }
+        self.left -= 1;
+        Ok(())
+    }
+}
+
+impl Disk for Dying {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let was_dead = self.dead;
+        if let Err(stopped) = self.step() {
+            if !was_dead {
+                std::fs::write(path, &bytes[..bytes.len() / 2])?;
+            }
+            return Err(stopped);
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.step()?;
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        self.step()?;
+        RealDisk.remove(path)
+    }
+}
+
+/// A disk that has no space left until told otherwise.
+struct Full(Arc<AtomicBool>);
+
+impl Disk for Full {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.0.load(Ordering::Relaxed) {
+            std::fs::write(path, &bytes[..bytes.len() / 2])?;
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+/// A made-up save of 512 bytes.
+fn save(n: u8) -> Vec<u8> {
+    vec![n; 512]
+}
+
+fn emulator(version: &str) -> Emulator {
+    Emulator {
+        name: "Fake core".into(),
+        version: version.into(),
+    }
+}
+
+fn state(n: u8) -> State {
+    State {
+        core: "Fake core".into(),
+        version: "2.0".into(),
+        game: "0123abcd".into(),
+        data: vec![n; 700],
+    }
+}
+
+fn picture(red: u8) -> Vec<Picture> {
+    vec![Picture {
+        width: 2,
+        height: 1,
+        rgba: vec![red, 0, 0, 255, red, 0, 0, 255],
+    }]
+}
+
+fn at(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
+}
+
+const DAY: u64 = 24 * 3600;
+
+fn folder() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+fn open(folder: &tempfile::TempDir) -> Timeline {
+    Timeline::open(folder.path(), System::Ds).unwrap()
+}
+
+fn put(folder: &tempfile::TempDir, name: &str, bytes: &[u8]) {
+    std::fs::write(folder.path().join(name), bytes).unwrap();
+}
+
+impl Timeline {
+    fn snapshot_at(&self, cause: Cause, time: SystemTime, version: &str, n: u8) -> EntryId {
+        let (emulator, state) = (emulator(version), state(n));
+        let mut new = New::snapshot(cause, &emulator, &state);
+        new.time = time;
+        self.add(new).unwrap().id
+    }
+
+    fn game_saves(&self, bytes: &[u8]) -> Option<Entry> {
+        let found = Found {
+            save: bytes.to_vec(),
+            cause: Cause::Saved,
+            time: SystemTime::now(),
+            pictures: picture(9),
+            new: true,
+        };
+        self.add_found(&found, Some(&emulator("2.0"))).unwrap()
+    }
+
+    /// The first byte of each entry, the oldest first. Fails if one cannot be read.
+    fn contents(&self) -> Vec<u8> {
+        let mut list = self.list();
+        list.reverse();
+        let content = |listed: &Listed| listed.entry().expect("readable").content().unwrap()[0];
+        list.iter().map(content).collect()
+    }
+
+    fn ids(&self) -> Vec<EntryId> {
+        let list = self.list();
+        let entries = list.iter().filter_map(Listed::entry);
+        entries.map(|e| e.id.clone()).collect()
+    }
+}
+
+#[test]
+fn one_list_mixes_the_saves_of_the_game_and_the_snapshots() {
+    let folder = folder();
+    let timeline = open(&folder);
+    timeline.game_saves(&save(1)).unwrap();
+    let (core, moment) = (emulator("2.0"), state(2));
+    let mut new = New::snapshot(Cause::Asked, &core, &moment);
+    new.time = at(1_000);
+    let red = picture(200);
+    new.pictures = &red;
+    timeline.add(new).unwrap();
+    timeline.snapshot_at(Cause::Leaving, at(2_000), "2.0", 3);
+
+    let before = timeline.list();
+    drop(timeline);
+    let timeline = open(&folder);
+    assert_eq!(
+        timeline.list(),
+        before,
+        "the list is the same after a restart"
+    );
+    let entries: Vec<_> = before.iter().map(|l| l.entry().unwrap()).collect();
+    let said: Vec<_> = entries
+        .iter()
+        .map(|e| (e.kind, e.cause.made_by()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Kind::Snapshot, MadeBy::Automatic),
+            (Kind::Snapshot, MadeBy::Player),
+            (Kind::Save, MadeBy::Game),
+        ]
+    );
+    assert_eq!(entries[1].time, at(1_000));
+    for entry in &entries {
+        assert_eq!(entry.emulator, Some(emulator("2.0")));
+    }
+    assert_eq!(timeline.picture(&entries[1].id).unwrap(), picture(200));
+    assert_eq!(timeline.picture(&entries[2].id).unwrap(), picture(9));
+    match timeline.content(&entries[1].id).unwrap() {
+        Content::Snapshot(found) => assert_eq!(found, state(2)),
+        Content::Save(_) => panic!("a snapshot"),
+    }
+}
+
+#[test]
+fn the_same_save_twice_in_a_row_is_one_entry() {
+    let folder = folder();
+    let timeline = open(&folder);
+    assert!(timeline.game_saves(&save(1)).is_some());
+    assert!(timeline.game_saves(&save(1)).is_none());
+    assert!(timeline.game_saves(&save(2)).is_some());
+    // Made again after another one: the newest must be on top.
+    assert!(timeline.game_saves(&save(1)).is_some());
+    assert_eq!(timeline.contents(), [1, 2, 1]);
+}
+
+#[test]
+fn a_clock_that_goes_backwards_does_not_change_the_order() {
+    let folder = folder();
+    let timeline = open(&folder);
+    for (n, time) in [(1, at(50 * DAY)), (2, at(3)), (3, at(40 * DAY))] {
+        timeline.snapshot_at(Cause::Asked, time, "2.0", n);
+    }
+    let before_1970 = UNIX_EPOCH - Duration::from_millis(1_500);
+    timeline.snapshot_at(Cause::Asked, before_1970, "2.0", 4);
+    drop(timeline);
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 2, 3, 4]);
+    assert_eq!(timeline.list()[0].entry().unwrap().time, before_1970);
+}
+
+#[test]
+fn an_unreadable_entry_is_kept_and_shown_and_hides_no_other() {
+    let folder = folder();
+    let timeline = open(&folder);
+    timeline.game_saves(&save(1)).unwrap();
+    let broken = timeline.game_saves(&save(2)).unwrap();
+    let newer = timeline.game_saves(&save(3)).unwrap();
+    timeline.game_saves(&save(4)).unwrap();
+    drop(timeline);
+    std::fs::write(&broken.path, b"not a zip").unwrap();
+    // What a newer version could write.
+    let mut zip = zip::ZipWriter::new(File::create(&newer.path).unwrap());
+    zip.start_file("entry.txt", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    io::Write::write_all(&mut zip, b"cartouche entry 2\nsomething=new\n").unwrap();
+    zip.finish().unwrap();
+    let stranger = folder.path().join("entries/a file from elsewhere");
+    std::fs::write(&stranger, b"?").unwrap();
+    let files = [&broken.path, &newer.path, &stranger].map(|p| std::fs::read(p).unwrap());
+
+    let timeline = open(&folder);
+    let list = timeline.list();
+    let shape: Vec<_> = list.iter().map(|l| l.entry().map(|e| e.order)).collect();
+    assert_eq!(shape, [Some(4), None, None, Some(1), None]);
+    match &list[1] {
+        Listed::Unreadable { why, .. } => assert!(why.contains("another version"), "{why}"),
+        Listed::Entry(_) => panic!("unreadable"),
+    }
+    // Life goes on around them, and they stay as they were.
+    assert_eq!(timeline.game_saves(&save(5)).unwrap().order, 5);
+    timeline.thin();
+    drop(timeline);
+    assert_eq!(open(&folder).list().len(), 6);
+    let after = [&broken.path, &newer.path, &stranger].map(|p| std::fs::read(p).unwrap());
+    assert_eq!(files, after);
+}
+
+#[test]
+fn an_entry_damaged_inside_says_so_and_does_not_count_as_a_copy() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let entry = timeline.game_saves(&save(1)).unwrap();
+    // The same header, with another content.
+    let bytes = entry::encode(&entry, &save(7), &[]).unwrap();
+    std::fs::write(&entry.path, bytes).unwrap();
+    assert!(matches!(timeline.export(&entry.id), Err(Error::Damaged(_))));
+    // The game's own file is then the only good copy: it gets an entry, and is not removed before.
+    put(&folder, "game.sav.kept-1", &save(1));
+    timeline.adopt(None, &[]);
+    assert_eq!(timeline.export(&timeline.ids()[0]).unwrap(), save(1));
+}
+
+#[test]
+fn a_key_from_a_newer_version_does_not_make_an_entry_unreadable() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let entry = timeline.game_saves(&save(1)).unwrap();
+    drop(timeline);
+    let mut zip = zip::ZipWriter::new(File::create(&entry.path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    let header = format!(
+        "cartouche entry 1\nid={}\nmood=happy\ntime=5\nkind=save\ncause=saved\nsha256={}\nsize=512\n",
+        entry.id, entry.sha256
+    );
+    for (name, bytes) in [("entry.txt", header.as_bytes()), ("game.sav", &save(1))] {
+        zip.start_file(name, options).unwrap();
+        io::Write::write_all(&mut zip, bytes).unwrap();
+    }
+    zip.finish().unwrap();
+    assert_eq!(open(&folder).export(&entry.id).unwrap(), save(1));
+}
+
+#[test]
+fn what_the_game_left_without_an_entry_gets_one() {
+    let folder = folder();
+    put(&folder, "game.sav.kept-1", &save(1));
+    put(&folder, "game.sav.kept-2", &save(3));
+    put(&folder, "game.sav.previous", &save(2));
+    put(&folder, "game.sav", &save(3));
+    put(&folder, "game.sav.unsettled", &save(4));
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 3, 2, 4]);
+    let causes: Vec<_> = timeline
+        .list()
+        .iter()
+        .map(|l| l.entry().unwrap().cause)
+        .collect();
+    assert_eq!(causes[0], Cause::Unfinished);
+    assert_eq!(causes[1], Cause::Saved);
+    // What was put aside has an entry now; the rest is the game's.
+    let left = |name: &str| folder.path().join(name).exists();
+    assert!(!left("game.sav.kept-1") && !left("game.sav.kept-2"));
+    assert!(left("game.sav") && left("game.sav.previous") && left("game.sav.unsettled"));
+    // And only once.
+    drop(timeline);
+    assert_eq!(open(&folder).contents().len(), 4);
+}
+
+#[test]
+fn going_back_to_a_save_drops_what_would_bring_the_later_one_back() {
+    let folder = folder();
+    put(&folder, "game.sav.previous", &save(1));
+    put(&folder, "game.sav", &save(2));
+    put(&folder, "game.sav.unsettled", &save(3));
+    let timeline = open(&folder);
+    let ids = timeline.ids();
+    assert_eq!(timeline.current_save().unwrap().as_ref(), Some(&ids[0]));
+    for (n, id) in [(1, &ids[2]), (2, &ids[1]), (3, &ids[0]), (1, &ids[2])] {
+        timeline.replace(&save(n)).unwrap();
+        assert_eq!(std::fs::read(timeline.save_path()).unwrap(), save(n));
+        assert!(!folder.path().join("game.sav.unsettled").exists());
+        assert_eq!(timeline.current_save().unwrap().as_ref(), Some(id));
+    }
+    timeline.adopt(None, &[]);
+    assert_eq!(timeline.contents(), [1, 2, 3]);
+}
+
+/// Runs `act` on a timeline that is stopped at each step in turn, then opens what is left as the
+/// next start does. No entry and no save may be missing, whatever the step, and the game finds the
+/// save it had or `after`. Says how many steps there are.
+fn stopped_everywhere(after: u8, act: impl Fn(&Timeline)) -> usize {
+    for left in 0.. {
+        let folder = folder();
+        {
+            let timeline = open(&folder);
+            timeline.game_saves(&save(1)).unwrap();
+            for n in 0..11 {
+                timeline.snapshot_at(Cause::Leaving, at(DAY), "2.0", 100 + n);
+            }
+            timeline.snapshot_at(Cause::Asked, at(DAY), "2.0", 2);
+        }
+        // None of these has an entry yet: the program was killed before.
+        put(&folder, "game.sav.kept-1", &save(3));
+        put(&folder, "game.sav.previous", &save(4));
+        put(&folder, "game.sav", &save(5));
+        put(&folder, "game.sav.unsettled", &save(6));
+        let dead = {
+            let disk = Dying { left, dead: false };
+            let timeline = Timeline::open_on(folder.path(), System::Ds, Box::new(disk)).unwrap();
+            act(&timeline);
+            // One more step, which is not one of `act`, says whether it was still alive.
+            lock(&timeline.0.disk)
+                .remove(Path::new(""))
+                .is_err_and(|e| e.to_string() == "stopped here")
+        };
+        let timeline = open(&folder);
+        let contents = timeline.contents();
+        for n in [1, 2, 3, 4, 5, 6] {
+            assert!(contents.contains(&n), "step {left}: {n} is lost");
+        }
+        // The first automatic one is what thinning may take.
+        for n in 101..111 {
+            assert!(contents.contains(&n), "step {left}: {n} is lost");
+        }
+        let current = timeline.current_save().unwrap().expect("a save");
+        let current = timeline.export(&current).unwrap()[0];
+        assert!(current == 6 || current == after, "step {left}: {current}");
+        let entries = std::fs::read_dir(folder.path().join("entries")).unwrap();
+        assert_eq!(
+            entries.count(),
+            contents.len(),
+            "step {left}: something is left behind"
+        );
+        if !dead {
+            assert_eq!(current, after);
+            return left - 1;
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn the_app_stopped_at_any_step_of_a_write_loses_no_entry() {
+    // Four entries for the game's saves, of two steps each, and the one put aside removed.
+    let opening = 9;
+    let steps = stopped_everywhere(6, |_| {});
+    assert_eq!(steps, opening);
+
+    let steps = stopped_everywhere(6, |timeline| {
+        let (core, moment) = (emulator("2.0"), state(50));
+        let _ = timeline.add(New::snapshot(Cause::Leaving, &core, &moment));
+    });
+    assert_eq!(steps, opening + 2);
+
+    let steps = stopped_everywhere(6, |timeline| {
+        let _ = timeline.import(&save(51));
+    });
+    assert_eq!(steps, opening + 2);
+}
+
+#[test]
+fn the_app_stopped_at_any_step_of_going_back_loses_no_entry() {
+    let steps = stopped_everywhere(1, |timeline| {
+        // As a session does it: what has no entry first.
+        if timeline.adopt(None, &[]).1.is_none() {
+            let _ = timeline.replace(&save(1));
+        }
+    });
+    assert_eq!(steps, 9 + 7);
+}
+
+#[test]
+fn the_app_stopped_at_any_step_of_thinning_loses_no_other_entry() {
+    let steps = stopped_everywhere(6, |timeline| {
+        let ids = timeline.ids();
+        timeline.loaded(&ids[ids.len() - 3]);
+        timeline.thin();
+        timeline.snapshot_at_if_alive();
+    });
+    assert!(steps > 9 + 2, "{steps}");
+}
+
+impl Timeline {
+    fn snapshot_at_if_alive(&self) {
+        let (core, moment) = (emulator("2.0"), state(60));
+        let _ = self.add(New::snapshot(Cause::Leaving, &core, &moment));
+        self.thin();
+    }
+}
+
+#[test]
+fn an_entry_without_space_fails_says_so_and_leaves_the_others() {
+    let folder = folder();
+    put(&folder, "game.sav", &save(1));
+    let full = Arc::new(AtomicBool::new(false));
+    let disk = Box::new(Full(full.clone()));
+    let timeline = Timeline::open_on(folder.path(), System::Ds, disk).unwrap();
+    let before = timeline.list();
+    full.store(true, Ordering::Relaxed);
+    let error = timeline.import(&save(2)).unwrap_err();
+    assert_eq!(error.to_string(), "there is no space left on this device");
+    assert_eq!(timeline.list(), before);
+    assert_eq!(timeline.contents(), [1]);
+    // The half that was written does not hold the space.
+    let entries = std::fs::read_dir(folder.path().join("entries")).unwrap();
+    assert_eq!(entries.count(), 1);
+
+    // A save the game left has no entry: it is said, and done when there is space again.
+    put(&folder, "game.sav", &save(3));
+    let (left, _) = timeline.adopt(None, &[]);
+    assert_eq!(left.len(), 1);
+    assert!(timeline.trouble().unwrap().contains("no space"));
+    full.store(false, Ordering::Relaxed);
+    timeline.adopt(None, &[]);
+    assert_eq!(timeline.trouble(), None);
+    assert_eq!(timeline.contents(), [1, 3]);
+}
+
+#[test]
+fn automatic_snapshots_are_thinned_with_age_and_nothing_else_is() {
+    let folder = folder();
+    let timeline = open(&folder);
+    // Twenty days, with four automatic snapshots a day, a save and a snapshot that was asked for.
+    for day in 0..20u64 {
+        timeline.game_saves(&save(day as u8)).unwrap();
+        timeline.snapshot_at(Cause::Asked, at(day * DAY + 1), "2.0", 0);
+        for (hour, cause) in [
+            Cause::Leaving,
+            Cause::BeforeReset,
+            Cause::BeforeGoingBack,
+            Cause::Leaving,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let time = at(day * DAY + 3600 * (hour as u64 + 1));
+            timeline.snapshot_at(cause, time, "2.0", 0);
+        }
+        timeline.thin();
+    }
+    let list = timeline.list();
+    let entries: Vec<_> = list.iter().filter_map(Listed::entry).collect();
+    let made_by = |who| entries.iter().filter(move |e| e.cause.made_by() == who);
+    assert_eq!(made_by(MadeBy::Game).count(), 20);
+    assert_eq!(made_by(MadeBy::Player).count(), 20);
+    let automatic: Vec<_> = made_by(MadeBy::Automatic).collect();
+    // The ten newest, then the last of a day, then the last of a month.
+    assert!(automatic.len() <= 10 + 14 + 1, "{}", automatic.len());
+    let newest: Vec<_> = automatic[..10].iter().map(|e| e.order).collect();
+    assert!(newest[0] - newest[9] < 6 * 3, "{newest:?}");
+    let older: Vec<_> = automatic[10..].iter().map(|e| e.time).collect();
+    for time in &older {
+        let seconds = time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        assert_eq!(seconds % DAY, 4 * 3600, "the last one of its day");
+    }
+    // Gone from the disk too.
+    let count = list.len();
+    drop(timeline);
+    assert_eq!(open(&folder).list().len(), count);
+}
+
+#[test]
+fn the_last_good_snapshot_is_never_thinned() {
+    let folder = folder();
+    let timeline = open(&folder);
+    // All on the same day, so that only the ten newest have a reason to stay.
+    let other_version = timeline.snapshot_at(Cause::Leaving, at(1), "1.0", 1);
+    let good = timeline.snapshot_at(Cause::Leaving, at(2), "2.0", 2);
+    let plain = timeline.snapshot_at(Cause::Leaving, at(3), "2.0", 3);
+    timeline.loaded(&good);
+    drop(timeline);
+    let timeline = open(&folder);
+    // The game then shows an error, and is left again and again.
+    for n in 0..30 {
+        timeline.snapshot_at(Cause::Leaving, at(10 + n), "2.0", 66);
+        timeline.thin();
+    }
+    let ids = timeline.ids();
+    assert!(ids.contains(&good), "the last one that loaded");
+    assert!(ids.contains(&other_version), "the last one of its emulator");
+    assert!(!ids.contains(&plain));
+}
+
+#[test]
+fn a_game_with_snapshots_only_reminds_to_save_in_the_game() {
+    let folder = folder();
+    let timeline = open(&folder);
+    assert!(!timeline.should_save_in_game());
+    timeline.snapshot_at(Cause::Leaving, at(1), "2.0", 1);
+    assert!(timeline.should_save_in_game());
+    timeline.game_saves(&save(1)).unwrap();
+    assert!(!timeline.should_save_in_game());
+}
+
+#[test]
+fn a_plain_sav_or_srm_comes_in_and_out_as_it_is() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let id = timeline.import(&save(1)).unwrap();
+    assert_eq!(timeline.export(&id).unwrap(), save(1));
+    assert_eq!(timeline.import(&save(1)).unwrap(), id, "once");
+    let list = timeline.list();
+    let entry = list[0].entry().unwrap();
+    assert_eq!(
+        (entry.cause, entry.cause.made_by()),
+        (Cause::Imported, MadeBy::Player)
+    );
+    let snapshot = timeline.snapshot_at(Cause::Asked, at(1), "2.0", 1);
+    assert!(matches!(timeline.export(&snapshot), Err(Error::NotASave)));
+}
+
+#[test]
+fn an_imported_save_of_the_wrong_size_is_refused_in_plain_words() {
+    let folder = folder();
+    let timeline = open(&folder);
+    // Nothing is known of this game yet.
+    let error = timeline.import(&[0; 100]).unwrap_err().to_string();
+    assert!(
+        error.starts_with(
+            "this file is not a save of this game: it is 100 bytes, \
+             and a Nintendo DS save is one of 512 bytes, 8 KB"
+        ),
+        "{error}"
+    );
+    // The game has saved: its size is known.
+    timeline.game_saves(&save(1)).unwrap();
+    let error = timeline.import(&[0; 8192]).unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "this file is not a save of this game: it is 8 KB, and this game's saves are 512 bytes"
+    );
+    assert_eq!(timeline.contents(), [1]);
+}
+
+#[test]
+fn a_gba_save_with_the_time_of_its_clock_is_a_save() {
+    let folder = folder();
+    let timeline = Timeline::open(folder.path(), System::Gba).unwrap();
+    let id = timeline.import(&[7; 131_072 + 16]).unwrap();
+    assert_eq!(timeline.export(&id).unwrap(), [7; 131_072]);
+}
+
+#[test]
+fn a_save_from_another_device_keeps_its_id_and_says_where_it_comes_from() {
+    let folder = folder();
+    let timeline = open(&folder);
+    timeline.game_saves(&save(1)).unwrap();
+    let id = EntryId::parse("0123456789abcdef0123456789abcdef").unwrap();
+    let received = Received {
+        id: id.clone(),
+        from: "a tablet\nid=evil".into(),
+        time: at(5),
+        save: save(2),
+    };
+    timeline.receive(received.clone()).unwrap();
+    timeline.receive(received).unwrap();
+    drop(timeline);
+    let timeline = open(&folder);
+    assert_eq!(timeline.contents(), [1, 2]);
+    let list = timeline.list();
+    let entry = list[0].entry().unwrap();
+    assert_eq!((&entry.id, entry.time), (&id, at(5)));
+    assert_eq!(entry.from.as_deref(), Some("a tablet id=evil"));
+    assert_eq!(entry.sha256, entry::sha256(&save(2)));
+    assert_eq!(list[1].entry().unwrap().from, None);
+    for wrong in ["", "../../../../../../../../etc/passwd1", "0123"] {
+        assert_eq!(EntryId::parse(wrong), None);
+    }
+}
+
+#[test]
+fn a_timeline_opens_once_at_a_time() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let again = Timeline::open(folder.path(), System::Ds);
+    assert!(matches!(again, Err(Error::InUse)));
+    drop(timeline);
+    open(&folder);
+}

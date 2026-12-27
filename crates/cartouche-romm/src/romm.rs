@@ -78,6 +78,12 @@ impl Romm {
         self.http.address().as_text()
     }
 
+    /// Names this server and the player signed in to it, the same at each sign-in, and tells nothing
+    /// of either: what was shared with one of them is kept apart from what was with another.
+    pub fn account(&self) -> String {
+        Key::of_place(&["account", &self.address(), &self.device]).to_string()
+    }
+
     /// Whether the connection is encrypted.
     pub fn is_encrypted(&self) -> bool {
         self.http.address().is_encrypted()

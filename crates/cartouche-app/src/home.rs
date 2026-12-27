@@ -1,0 +1,394 @@
+//! The home screen's state: what is open, where the lists are, and what goes on by itself.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rune::{Key, KeyEvent, ScrollPos, TextEdit, Tx, Waker};
+
+use crate::covers::Covers;
+use crate::invented;
+use crate::layout::{Grid, GridPlace, Layout, Place};
+use crate::library::Library;
+use crate::measure::{self, Pass, Recorder};
+use crate::theme::motion;
+
+/// The scrolling lists, by their name on the screen.
+pub(crate) const HOME: &str = "home";
+pub(crate) const RESULTS: &str = "results";
+pub(crate) const MEASURED: &str = "measured";
+pub(crate) const SEARCH_FIELD: &str = "search-field";
+
+/// Where the games come from.
+#[derive(Clone)]
+pub enum Source {
+    Library(Library),
+    /// The invented games, drawn into this folder the first time.
+    Invented {
+        cache: PathBuf,
+    },
+    InventedMany {
+        cache: PathBuf,
+    },
+}
+
+impl Source {
+    fn cache(&self) -> PathBuf {
+        match self {
+            Source::Library(_) => std::env::temp_dir(),
+            Source::Invented { cache } | Source::InventedMany { cache } => cache.clone(),
+        }
+    }
+}
+
+pub(crate) enum Screen {
+    Home,
+    Search,
+    Measure(Measure),
+}
+
+pub(crate) enum Measure {
+    /// The covers are being drawn; this many are.
+    Preparing { ready: usize },
+    Running {
+        /// `None` until the first image of the pass.
+        since: Option<f64>,
+        /// The first pass, once the second runs.
+        down: Option<Pass>,
+    },
+    Done {
+        down: Option<Pass>,
+        up: Option<Pass>,
+    },
+}
+
+/// What another thread hands over.
+type Arriving = Arc<Mutex<Option<std::io::Result<Library>>>>;
+
+pub struct State {
+    source: Source,
+    waker: Option<Waker>,
+    /// `None` until it is read.
+    pub(crate) library: Option<Rc<Library>>,
+    arriving: Arriving,
+    pub(crate) covers: Option<Rc<Covers>>,
+    pub(crate) screen: Screen,
+
+    /// The layout the view last used. The view only has `&State`.
+    pub(crate) layout: Cell<Option<(Layout, Grid)>>,
+    placed: Placed<Place>,
+    placed_results: Placed<GridPlace>,
+
+    pub(crate) query: TextEdit,
+    pub(crate) found: Rc<Vec<usize>>,
+    searched: String,
+
+    pub(crate) notice: Option<&'static str>,
+    notice_until: f64,
+
+    /// How many times in a row the app's name was pressed, and when it last was.
+    name_presses: (u32, f64),
+    /// How far the measured list scrolls, once it is laid out.
+    pub(crate) measured_end: f32,
+    pub(crate) many: Option<Rc<Library>>,
+    many_arriving: Arriving,
+    pub(crate) many_ready: Arc<AtomicUsize>,
+    pub(crate) recorder: Rc<RefCell<Recorder>>,
+}
+
+/// A place in a list, and the layout the list is at that place in.
+#[derive(Default)]
+struct Placed<P> {
+    place: P,
+    layout: Option<(Layout, Grid)>,
+    /// The list is being put at `place`: what it says next is not the player's scroll, and may
+    /// be short of it when the list ends before.
+    putting: bool,
+}
+
+impl<P: Copy> Placed<P> {
+    /// The list moved, or its window changed. The place follows the player's scroll, and the
+    /// list goes back to the place after a rotation.
+    fn scrolled(&mut self, layout: (Layout, Grid), read: impl FnOnce() -> P, put: impl FnOnce(P)) {
+        if self.layout.is_some_and(|before| before != layout) {
+            self.layout = Some(layout);
+            self.putting = true;
+            put(self.place);
+        } else {
+            self.layout = Some(layout);
+            if !std::mem::take(&mut self.putting) {
+                self.place = read();
+            }
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn new(source: Source, recorder: Rc<RefCell<Recorder>>) -> Self {
+        let library = match &source {
+            Source::Library(library) => Some(Rc::new(library.clone())),
+            _ => None,
+        };
+        State {
+            source,
+            waker: None,
+            library,
+            arriving: Arriving::default(),
+            covers: None,
+            screen: Screen::Home,
+            layout: Cell::new(None),
+            placed: Placed::default(),
+            placed_results: Placed::default(),
+            query: TextEdit::new(""),
+            found: Rc::default(),
+            searched: String::new(),
+            notice: None,
+            notice_until: 0.0,
+            name_presses: (0, 0.0),
+            measured_end: 0.0,
+            many: None,
+            many_arriving: Arriving::default(),
+            many_ready: Arc::default(),
+            recorder,
+        }
+    }
+
+    pub(crate) fn setup(&mut self, waker: Waker) {
+        self.covers = Some(Rc::new(Covers::new(waker.clone())));
+        self.waker = Some(waker.clone());
+        let into = self.arriving.clone();
+        match &self.source {
+            Source::Library(_) => {}
+            Source::Invented { cache } => {
+                let cache = cache.clone();
+                bring(into, waker, move || invented::few(&cache));
+            }
+            Source::InventedMany { cache } => {
+                let cache = cache.clone();
+                bring(into, waker, move || invented::many(&cache, |_| {}));
+            }
+        }
+    }
+
+    /// Nothing is being read any more: what is on the screen will stay as it is.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.library.is_some()
+            && self
+                .covers
+                .as_ref()
+                .is_some_and(|covers| covers.is_settled())
+    }
+
+    /// Called at each image; returns whether the view changed.
+    pub(crate) fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(library) = take(&self.arriving) {
+            self.library = Some(Rc::new(library));
+            self.search();
+            changed = true;
+        }
+        if let Some(covers) = &self.covers {
+            let progress = covers.advance(now);
+            changed |= progress.arrived;
+            if progress.hurry {
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        if self.notice.is_some() && now >= self.notice_until {
+            self.notice = None;
+            changed = true;
+        }
+        if matches!(self.screen, Screen::Search) && self.query.text != self.searched {
+            self.searched = self.query.text.to_owned();
+            self.search();
+            tx.scroll_to_y(RESULTS, 0.0);
+            changed = true;
+        }
+        changed | self.poll_measure(now, tx)
+    }
+
+    pub(crate) fn say(&mut self, notice: &'static str, tx: &mut Tx) {
+        self.notice = Some(notice);
+        self.notice_until = tx.clock() + motion::NOTICE;
+        tx.wake_at(self.notice_until);
+    }
+
+    pub(crate) fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        match (&key.key, &self.screen) {
+            (Key::Text(text), Screen::Home) if text == "/" => {
+                self.open_search(tx);
+                true
+            }
+            (Key::Command('f'), Screen::Home) => {
+                self.open_search(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn open_search(&mut self, tx: &mut Tx) {
+        self.query = TextEdit::new("");
+        self.searched.clear();
+        self.placed_results = Placed::default();
+        self.search();
+        self.screen = Screen::Search;
+        tx.focus_when_shown(SEARCH_FIELD, false);
+    }
+
+    fn search(&mut self) {
+        if let Some(library) = &self.library {
+            self.found = Rc::new(library.search(&self.searched));
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        self.recorder.borrow_mut().stop();
+        self.screen = Screen::Home;
+    }
+
+    pub(crate) fn home_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
+        tx.live_only();
+        let (Some((layout, grid)), Some(library)) = (self.layout.get(), &self.library) else {
+            return;
+        };
+        let shelves: Vec<usize> = library.shelves().iter().map(|(_, on)| on.len()).collect();
+        let has_card = library.last_played().is_some();
+        self.placed.scrolled(
+            (layout, grid),
+            || Place::at(at.offset[1], &layout, has_card, &shelves),
+            |place| tx.scroll_to_y(HOME, place.y(&layout, has_card, &shelves)),
+        );
+    }
+
+    pub(crate) fn results_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
+        tx.live_only();
+        let Some((layout, grid)) = self.layout.get() else {
+            return;
+        };
+        self.placed_results.scrolled(
+            (layout, grid),
+            || GridPlace::at(at.offset[1], grid),
+            |place| tx.scroll_to_y(RESULTS, place.y(grid)),
+        );
+    }
+
+    /// Five presses in a row, and not a long one: in a real window Rune did not report those.
+    pub(crate) fn name_pressed(&mut self, tx: &mut Tx) {
+        let (count, last) = self.name_presses;
+        let now = tx.clock();
+        let count = if now - last < 1.0 { count + 1 } else { 1 };
+        self.name_presses = (count, now);
+        if count == 5 {
+            self.open_measure(tx);
+        }
+    }
+
+    fn open_measure(&mut self, tx: &mut Tx) {
+        self.notice = None;
+        if self.many.is_some() {
+            self.run_measure(tx);
+            return;
+        }
+        self.screen = Screen::Measure(Measure::Preparing { ready: 0 });
+        let already = self.many_ready.fetch_max(1, Ordering::Relaxed) > 0;
+        if let (false, Some(waker)) = (already, self.waker.clone()) {
+            let (cache, ready) = (self.source.cache(), self.many_ready.clone());
+            bring(self.many_arriving.clone(), waker, move || {
+                invented::many(&cache, |n| ready.store(n, Ordering::Relaxed))
+            });
+        }
+        tx.wake_after(Duration::ZERO);
+    }
+
+    pub(crate) fn run_measure(&mut self, tx: &mut Tx) {
+        if let Some(covers) = &self.covers {
+            covers.clear();
+        }
+        self.measured_end = 0.0;
+        self.screen = Screen::Measure(Measure::Running {
+            since: None,
+            down: None,
+        });
+        tx.scroll_to_y(MEASURED, 0.0);
+        tx.wake_after(Duration::ZERO);
+    }
+
+    fn poll_measure(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if let Some(many) = take(&self.many_arriving) {
+            self.many = Some(Rc::new(many));
+        }
+        let Screen::Measure(measure) = &mut self.screen else {
+            return false;
+        };
+        match measure {
+            Measure::Preparing { .. } if self.many.is_some() => {
+                self.run_measure(tx);
+                true
+            }
+            Measure::Preparing { ready } => {
+                // How far it is, four times a second.
+                tx.wake_after(Duration::from_millis(250));
+                let before = std::mem::replace(ready, self.many_ready.load(Ordering::Relaxed));
+                *ready != before
+            }
+            Measure::Running { since, down } => {
+                tx.wake_after(Duration::ZERO);
+                let distance = self.measured_end;
+                if distance == 0.0 {
+                    return false;
+                }
+                let Some(start) = *since else {
+                    *since = Some(now);
+                    self.recorder.borrow_mut().start();
+                    return false;
+                };
+                let gone = (now - start) as f32 * measure::SPEED;
+                if gone < distance {
+                    let y = if down.is_none() {
+                        gone
+                    } else {
+                        distance - gone
+                    };
+                    tx.scroll_to_y(MEASURED, y);
+                    return false;
+                }
+                let pass = self.recorder.borrow_mut().stop();
+                if down.is_none() && pass.is_some() {
+                    (*since, *down) = (None, pass);
+                    return false;
+                }
+                *measure = Measure::Done {
+                    down: *down,
+                    up: pass,
+                };
+                true
+            }
+            Measure::Done { .. } => false,
+        }
+    }
+}
+
+fn take(from: &Arriving) -> Option<Library> {
+    let arrived = from.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    // Without its drawings (a full disk) the invented library is empty, and says so.
+    Some(arrived.unwrap_or_else(|error| {
+        eprintln!("the invented games were not drawn: {error}");
+        Library::default()
+    }))
+}
+
+fn bring(
+    into: Arriving,
+    waker: Waker,
+    work: impl FnOnce() -> std::io::Result<Library> + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        let library = work();
+        *into.lock().unwrap_or_else(|e| e.into_inner()) = Some(library);
+        waker();
+    });
+}

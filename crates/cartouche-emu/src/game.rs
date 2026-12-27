@@ -26,6 +26,20 @@ impl System {
             _ => None,
         }
     }
+
+    pub(crate) fn screens(self) -> usize {
+        match self {
+            System::Gba => 1,
+            System::Ds => 2,
+        }
+    }
+}
+
+/// Which system a game's file is for, and what tells the game from any other: its sha256, the same
+/// in a zip or out of it. Reads the whole file.
+pub fn identify(path: &Path) -> Result<(System, String), Error> {
+    let game = open(path)?;
+    Ok((game.system, game.sha256()))
 }
 
 pub(crate) struct Game {
@@ -137,6 +151,9 @@ pub(crate) mod tests {
                 ("__MACOSX/folder/._Game.nds", b"junk"),
             ],
         );
+        let alone = folder.path().join("b.nds");
+        std::fs::write(&alone, b"made up").unwrap();
+        assert_eq!(identify(&path).unwrap(), identify(&alone).unwrap());
         let game = open(&path).unwrap();
         assert_eq!(game.system, System::Ds);
         assert_eq!(game.name, "Game.nds");

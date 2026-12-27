@@ -705,3 +705,47 @@ mod player {
         player.stop().unwrap();
     }
 }
+
+/// An output that gives back the memory of the pictures it was shown.
+#[derive(Default)]
+struct Recycles {
+    free: Vec<Vec<u8>>,
+    seen: Vec<usize>,
+    drawn: Vec<bool>,
+}
+
+impl Output for Recycles {
+    fn frame(&mut self, screens: Vec<Picture>) {
+        for screen in screens {
+            self.seen.push(screen.rgba.as_ptr() as usize);
+            self.free.push(screen.rgba);
+        }
+    }
+    fn sound(&mut self, _: &[i16], _: f64) {}
+    fn saved(&mut self, _: &[u8]) {}
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &io::Error) {}
+    fn spare(&mut self) -> Vec<u8> {
+        self.free.pop().unwrap_or_default()
+    }
+    fn computed(&mut self, _: Duration, drawn: bool) {
+        self.drawn.push(drawn);
+    }
+}
+
+#[test]
+fn pictures_are_written_in_the_memory_the_output_gives_back() {
+    let device = Device::new();
+    let setup = device.game("a.nds", "screen=ds");
+    let mut engine = Engine::load(setup, Recycles::default()).unwrap();
+    let mut now = device.now;
+    while engine.output.drawn.len() < 10 {
+        now += engine.step(now, None, Input::default).unwrap_or_default();
+    }
+    assert_eq!(engine.output.drawn, [true; 10]);
+    let mut seen = engine.output.seen.clone();
+    assert_eq!(seen.len(), 20);
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen.len(), 2, "two screens, the same memory each time");
+}

@@ -17,7 +17,7 @@ mod state;
 
 pub use engine::{Output, Setup};
 pub use error::Error;
-pub use game::System;
+pub use game::{System, identify};
 pub use libretro::{Buttons, Picture};
 pub use player::Player;
 pub use save::{KEPT, PREVIOUS, UNSETTLED};

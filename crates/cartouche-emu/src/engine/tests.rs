@@ -279,6 +279,15 @@ fn the_ds_always_gets_the_built_in_system_files() {
 }
 
 #[test]
+fn the_ds_is_given_no_network() {
+    let device = Device::new();
+    device.start(device.game("a.nds", "ask=melonds_network_mode"));
+    let log = device.log();
+    let line = "option melonds_network_mode=disabled";
+    assert!(log.lines().any(|l| l == line), "{log}");
+}
+
+#[test]
 fn a_state_brings_the_game_back() {
     let mut device = Device::new();
     let setup = device.game("a.gba", "save=8\nwrite=20-28");

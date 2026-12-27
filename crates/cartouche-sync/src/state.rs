@@ -94,3 +94,15 @@ impl State {
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 }
+
+/// The saves of the server the player stayed away from, with the time each had then.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Stayed(pub BTreeSet<(SaveKey, u64)>);
+
+impl Stayed {
+    /// Empty when it cannot be read: a save is then offered once more.
+    pub fn read(file: &Path) -> Stayed {
+        let bytes = std::fs::read(file).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+}

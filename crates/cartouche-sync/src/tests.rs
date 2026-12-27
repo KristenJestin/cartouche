@@ -7,8 +7,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cartouche_core::{Entry, EntryId, Kind, Listed as Line, Timeline};
-use cartouche_emu::{Disk, RealDisk, System};
+use cartouche_core::{Entry, EntryId, Kind, Listed as Line, Place, Session, Timeline};
+use cartouche_emu::{Disk, Output, Picture, RealDisk, System};
 use cartouche_library::{
     Body, Error as SourceError, Key, Listing, NewSave, Save, SaveId, SaveKey, Source,
 };
@@ -865,6 +865,144 @@ fn the_newest_save_of_the_server_is_offered_when_it_is_later() {
     // The game saved here since, with a clock that is behind: it is not offered for ever.
     device.plays(45, &save(7));
     assert_eq!(newer(&device), None);
+}
+
+struct Silent;
+
+impl Output for Silent {
+    fn frame(&mut self, _: Vec<Picture>) {}
+    fn sound(&mut self, _: &[i16], _: f64) {}
+    fn saved(&mut self, _: &[u8]) {}
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &io::Error) {}
+}
+
+/// Plays a game that never saves, and keeps this many snapshots of it.
+fn plays_without_saving(device: &Device, snapshots: usize) {
+    let folder = device.0.path().join("program");
+    std::fs::create_dir_all(&folder).unwrap();
+    let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    let tests = std::env::current_exe().unwrap();
+    let fake = tests.with_file_name(format!("{prefix}cartouche_fake_core{suffix}"));
+    std::fs::copy(
+        fake,
+        folder.join(format!("{prefix}melondsds_libretro{suffix}")),
+    )
+    .unwrap();
+    std::fs::write(folder.join("a.nds"), "save=512\nscreen=ds").unwrap();
+    let place = Place {
+        game: folder.join("a.nds"),
+        cores: folder.clone(),
+        folder: folder.join("emulators"),
+    };
+    let timeline = device.timeline();
+    let session = Session::start(&timeline, place, None, Silent, |_| ()).unwrap();
+    for _ in 1..snapshots {
+        session.snapshot().unwrap();
+    }
+    session.leave().unwrap();
+}
+
+#[test]
+fn the_save_of_the_server_is_offered_where_the_game_was_never_opened() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("weeks.sav", 1000, &save(7));
+    device.shares(&server);
+    let newer = device.sync().newer().unwrap().unwrap();
+    assert_eq!(newer.made, at(1000));
+    assert_eq!(
+        device.timeline().export(&newer.entry.unwrap()).unwrap(),
+        save(7)
+    );
+}
+
+/// The game was opened here from nothing, and left: the later snapshots hide nothing.
+#[test]
+fn the_save_of_the_server_is_offered_where_there_are_only_snapshots() {
+    let (server, device) = (Server::default(), Device::new());
+    plays_without_saving(&device, 5);
+    let entries = device.entries();
+    assert_eq!(entries.len(), 5);
+    assert!(entries.iter().all(|entry| entry.kind == Kind::Snapshot));
+    // Long before those snapshots.
+    server.has("weeks.sav", 1000, &save(7));
+    assert_eq!(
+        device.shares(&server),
+        Done {
+            received: 1,
+            sent: 0
+        }
+    );
+    let newer = device.sync().newer().unwrap().unwrap();
+    assert_eq!(newer.made, at(1000));
+    assert!(newer.entry.is_some());
+}
+
+#[test]
+fn a_save_the_player_stayed_away_from_is_not_offered_again() {
+    let (server, device) = (Server::default(), Device::new());
+    let newer = |device: &Device| device.sync().newer().unwrap().map(|newer| newer.made);
+    device.plays(5, &save(1));
+    server.has("older.sav", 20, &save(2));
+    server.has("newest.sav", 30, &save(3));
+    device.shares(&server);
+    let sync = device.sync();
+    let offered = sync.newer().unwrap().unwrap();
+    sync.stay(&offered).unwrap();
+    assert_eq!(sync.newer().unwrap(), None, "nor the ones before it");
+    drop(sync);
+    device.shares(&server);
+    assert_eq!(newer(&device), None, "after a restart too");
+    assert_eq!(device.contents(), [1, 2, 3], "all are in the list");
+
+    // The server reads its files again, and calls them something else.
+    let forgotten = std::mem::take(&mut server.inner().saves);
+    for (n, mut there) in forgotten.into_iter().enumerate() {
+        there.save.key = SaveKey::of(&["again", &n.to_string()]);
+        server.inner().saves.push(there);
+    }
+    device.shares(&server);
+    assert_eq!(newer(&device), None);
+
+    // Another one is news.
+    server.has("later.sav", 40, &save(4));
+    device.shares(&server);
+    assert_eq!(newer(&device), Some(at(40)));
+}
+
+#[test]
+fn staying_does_not_hide_an_earlier_save_that_comes_later() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(5, &save(1));
+    // Made with a clock that was wrong.
+    server.has("future.sav", 4_000_000_000, &save(2));
+    device.shares(&server);
+    let sync = device.sync();
+    sync.stay(&sync.newer().unwrap().unwrap()).unwrap();
+    drop(sync);
+    server.has("true.sav", 40, &save(3));
+    device.shares(&server);
+    assert_eq!(device.sync().newer().unwrap().unwrap().made, at(40));
+}
+
+/// A run may wait for the network for a minute: the player's answer does not.
+#[test]
+fn staying_does_not_wait_for_a_run() {
+    let (server, device) = (Server::default(), Device::new());
+    device.plays(5, &save(1));
+    server.has("new.sav", 30, &save(3));
+    device.shares(&server);
+    device.plays(6, &save(2));
+    server.has("newer.sav", 40, &save(4));
+    let sync = device.sync();
+    // Called from inside a run, which holds all that a run holds.
+    let stay = || {
+        if let Some(newer) = sync.newer().unwrap() {
+            sync.stay(&newer).unwrap();
+        }
+    };
+    sync.run(&server, &game(), &stay).unwrap();
+    assert_eq!(sync.newer().unwrap(), None);
 }
 
 #[test]

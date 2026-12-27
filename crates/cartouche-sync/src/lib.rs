@@ -20,6 +20,9 @@
 //! **What the server no longer has** is not sent again: the player may have removed it. Except the
 //! save the game starts from, once. [`Status::only_here`] counts all that will not leave.
 //!
+//! **What is offered** ([`Sync::newer`]) starts nothing by itself. Once the player stays with what
+//! they have ([`Sync::stay`]), that save is not offered again: it is only in the list.
+//!
 //! **The id of an entry** travels with the save when the source keeps it. A save without one, made
 //! by another app, gets the same id on every device: a digest of its bytes and of its time.
 //!

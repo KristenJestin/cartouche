@@ -5,14 +5,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cartouche_core::{Cause, Entry, EntryId, Kind, Listed, Received, Timeline};
 use cartouche_emu::{Disk, RealDisk};
-use cartouche_library::{Error as SourceError, Key, NewSave, Save, SaveId, Source};
+use cartouche_library::{Error as SourceError, Key, NewSave, Save, SaveId, SaveKey, Source};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
-use crate::state::{Failed, Fate, READER, State, There, turn};
+use crate::state::{Failed, Fate, READER, State, Stayed, There, turn};
 use crate::unpack::unpack;
 
 const FILE: &str = "sync.json";
+const STAYED: &str = "stayed.json";
 /// How many saves in a row may fail before the server is left alone.
 const FAILED_IN_A_ROW: usize = 3;
 
@@ -20,6 +21,8 @@ const FAILED_IN_A_ROW: usize = 3;
 pub struct Sync {
     timeline: Timeline,
     file: PathBuf,
+    /// What the player answered: a file of its own, since a run alone writes the other.
+    stayed: PathBuf,
     /// What the file holds.
     state: Mutex<State>,
     now: Mutex<Now>,
@@ -113,6 +116,7 @@ impl Sync {
             timeline: timeline.clone(),
             state: Mutex::new(State::read(&file)),
             file,
+            stayed: folder.join(STAYED),
             now: Mutex::default(),
             disk: Mutex::new(disk),
         }
@@ -191,9 +195,53 @@ impl Sync {
     /// nothing starts from it by itself. It reads the disk, and asks nothing of the network.
     ///
     /// The clocks of two devices differ, so this may be wrong: that is why it is only an offer. It is
-    /// not made again once the game has saved here after the save was seen.
+    /// not made again once the game has saved here after the save was seen, nor after
+    /// [`Sync::stay`].
     pub fn newer(&self) -> Result<Option<Newer>, Error> {
+        let news = self.news()?;
+        let newest = news
+            .found
+            .into_iter()
+            .max_by_key(|(_, there, _)| there.made);
+        let Some((_, there, entry)) = newest else {
+            return Ok(None);
+        };
+        if entry.as_ref().map(|entry| &entry.sha256) == news.current.as_ref() && entry.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Newer {
+            entry: entry.map(|entry| entry.id),
+            made: time(there.made),
+            from: there.from,
+        }))
+    }
+
+    /// The player goes on from what is here: neither this save nor those before it are offered
+    /// again. They stay in the list. It waits for the disk, and for no run.
+    pub fn stay(&self, offered: &Newer) -> Result<(), Error> {
+        let mut stayed = Stayed::read(&self.stayed);
+        let before = stayed.0.len();
+        let news = self.news()?.found.into_iter();
+        let refused = news.filter(|(_, there, _)| there.made <= seconds(offered.made));
+        stayed
+            .0
+            .extend(refused.map(|(key, there, _)| (key, there.made)));
+        if stayed.0.len() == before {
+            return Ok(());
+        }
+        if let Some(folder) = self.stayed.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let bytes = serde_json::to_vec(&stayed).map_err(std::io::Error::from)?;
+        // Not the disk of the runs, which one of them may hold for as long as the network takes.
+        RealDisk.write_atomic(&self.stayed, &bytes)?;
+        Ok(())
+    }
+
+    /// The saves of the server that are later than all this device made, and not refused.
+    fn news(&self) -> Result<News, Error> {
         let current = self.timeline.current_save()?;
+        let stayed = Stayed::read(&self.stayed);
         let entries = self.entries();
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
         let current = current.as_ref().and_then(find);
@@ -204,29 +252,33 @@ impl Sync {
             Fate::Here(id) | Fate::Ours(id) => entry_id(id).as_ref().and_then(find),
             _ => None,
         };
+        // The server may call the same save something else since.
+        let refused = |(key, made): &(SaveKey, u64)| {
+            let there = state.there.get(key).filter(|there| there.made == *made)?;
+            Some((*made, &holder(there)?.id))
+        };
+        let refused: HashSet<_> = stayed.0.iter().filter_map(refused).collect();
+        let is_refused = |key: &SaveKey, there: &There| {
+            stayed.0.contains(&(*key, there.made))
+                || holder(there).is_some_and(|entry| refused.contains(&(there.made, &entry.id)))
+        };
         // All that is no news goes first: a save dated in the future must hide no other.
-        let is_news = |there: &&There| {
+        let is_news = |(key, there): &(&SaveKey, &There)| {
             let is_later = |entry: &Entry| seconds(entry.time) < there.made;
             there.listed
                 && !matches!(there.fate, Fate::Passed { .. })
                 && current.into_iter().chain(last).all(is_later)
                 && last.is_none_or(|last| last.order <= there.after)
                 && !(matches!(there.fate, Fate::Ours(_)) && !holder(there).is_some_and(is_later))
+                && !is_refused(key, there)
         };
-        let news = state.there.values().filter(is_news);
-        let Some(newest) = news.max_by_key(|there| there.made) else {
-            return Ok(None);
-        };
-        let entry = holder(newest);
-        let is_the_same = |(current, entry): (&Entry, &Entry)| current.sha256 == entry.sha256;
-        if current.zip(entry).is_some_and(is_the_same) {
-            return Ok(None);
-        }
-        Ok(Some(Newer {
-            entry: entry.map(|entry| entry.id.clone()),
-            made: time(newest.made),
-            from: newest.from.clone(),
-        }))
+        let found = state.there.iter().filter(is_news);
+        Ok(News {
+            found: found
+                .map(|(key, there)| (*key, there.clone(), holder(there).cloned()))
+                .collect(),
+            current: current.map(|entry| entry.sha256.clone()),
+        })
     }
 
     /// Every save that can be read, the oldest first.
@@ -245,6 +297,13 @@ impl Sync {
         entries.retain(is_ours);
         entries
     }
+}
+
+struct News {
+    /// With the entry that holds each, once it is here.
+    found: Vec<(SaveKey, There, Option<Entry>)>,
+    /// The sha256 of the save the game starts from.
+    current: Option<String>,
 }
 
 /// One run, which alone writes the state.

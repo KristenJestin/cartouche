@@ -20,7 +20,7 @@ use crate::library::{Console, Game, Library, Place};
 use crate::measure::Pass;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 use crate::update::{Step, Updates};
-use crate::{controls, invented, play, strings};
+use crate::{controls, invented, play, saves, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let accent = colour::accent();
@@ -63,20 +63,28 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pl(left)
         .motion(motion::MOVE);
     let keys = s.controls.screen.as_ref();
-    let home_shows = matches!(s.screen, Screen::Home) && keys.is_none();
+    let home_shows = matches!(s.screen, Screen::Home) && !s.is_covered();
     root = root.child(home(s, &frame, cx.wall_time()).hidden(!home_shows));
     match &s.screen {
         Screen::Home => {}
         Screen::Search => root = root.child(search(s, &frame)),
         Screen::Add(add) => root = root.child(add::view::add(s, add, frame.bottom)),
         Screen::Measure(measure) => root = root.child(measured(s, measure, &frame)),
-        Screen::Play(play) => root = root.child(play::view::play(play, cx).hidden(keys.is_some())),
+        Screen::Play(play) => root = root.child(play::view::play(play, cx).hidden(s.is_covered())),
     }
     if let Some(screen) = keys {
         root = root.child(controls::view::keys(s, screen, window.0, bottom_room));
     }
+    if let Some(saves) = &s.saves {
+        root = root.child(saves::view::saves(saves, window, bottom_room));
+    }
     if let Some(words) = &s.notice {
-        root = root.child(notice(words, safe, (width, height)));
+        root = root.child(notice(
+            words,
+            safe,
+            (width, height),
+            matches!(s.screen, Screen::Play(_)),
+        ));
     } else if let (true, Some(line)) = (home_shows, update) {
         root = root.child(
             // Over the shelves: beside them, the buttons of the card must stay free.
@@ -88,7 +96,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     // Not over a game being played.
     let takes_files = matches!(s.screen, Screen::Home | Screen::Search | Screen::Add(_));
-    if s.games.is_none() || !takes_files {
+    if s.games.is_none() || !takes_files || s.saves.is_some() {
         return root;
     }
     if s.is_dropping {
@@ -301,13 +309,14 @@ fn card(s: &State, game: &Game, frame: &Frame, now: SystemTime) -> El {
                 .font(type_::BUTTON)
                 .color(colour::on_accent()),
         );
-    let saves = icon_button("saves", strings::EARLIER_SAVES, &icons::CLOCK)
+    let of = game.clone();
+    let saves = icon_button(saves::SAVES, strings::EARLIER_SAVES, &icons::CLOCK)
         .size(size::BUTTON, size::BUTTON)
         .radius(size::BUTTON / 2.0)
         .fill(colour::raised())
         .hover_fill(colour::raised_pressed())
         .press_fill(colour::raised_pressed())
-        .on_press(|s: &mut State, tx: &mut Tx| s.say(strings::NO_SAVES_YET, tx));
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open_saves_of(&of, tx));
     let body = col()
         .w_full()
         .pt(size::CARD_PADDING_TOP)
@@ -944,14 +953,23 @@ fn at_the_bottom(key: &'static str, line: f32, [_, _, bottom, _]: [f32; 4], heig
         .transition(motion::rise())
 }
 
-/// A line at the bottom, for a moment. Two on a narrow phone.
-fn notice(words: &str, [_, _, bottom, _]: [f32; 4], (width, height): (f32, f32)) -> El {
-    col()
+/// A line at the bottom, for a moment. Two on a narrow phone. At the top during a game: its menu is
+/// at the bottom.
+fn notice(
+    words: &str,
+    [top, _, bottom, _]: [f32; 4],
+    (width, height): (f32, f32),
+    in_game: bool,
+) -> El {
+    let place = if in_game {
+        col().pt(top + size::MARGIN)
+    } else {
+        col().pb(bottom + size::MARGIN).justify_end()
+    };
+    place
         .key("notice-place")
         .absolute(0.0, 0.0)
         .size(width, height)
-        .pb(bottom + size::MARGIN)
-        .justify_end()
         .items_center()
         .transition(motion::rise())
         .inert()

@@ -67,6 +67,31 @@ pub(crate) mod colour {
     pub(crate) fn on_accent() -> Color {
         Color::srgb(0x13210f)
     }
+    /// Behind the promise that nothing is erased, and its words.
+    pub(crate) fn promise() -> Color {
+        Color::srgb(0x1c2a1a)
+    }
+    pub(crate) fn on_promise() -> Color {
+        Color::srgb(0xcfe8c9)
+    }
+    /// The kinds of entries of the saves.
+    pub(crate) fn game_save() -> Color {
+        Color::srgb(0xe6c37a)
+    }
+    pub(crate) fn snapshot() -> Color {
+        Color::srgb(0xa8c7e8)
+    }
+    /// Around the entry where the player is.
+    pub(crate) fn outline() -> Color {
+        Color::srgb(0x2f2a23)
+    }
+    /// What ends the game, and the handle of a sheet.
+    pub(crate) fn quit() -> Color {
+        Color::srgb(0xf0a48f)
+    }
+    pub(crate) fn handle() -> Color {
+        Color::srgb(0x4a443b)
+    }
 }
 
 pub(crate) mod type_ {
@@ -105,6 +130,11 @@ pub(crate) mod type_ {
     pub(crate) const TOUCH_FACE: TextStyle = figtree(18.0, 600.0, 18.0);
     pub(crate) const TOUCH_SHOULDER: TextStyle = figtree(16.0, 600.0, 16.0);
     pub(crate) const TOUCH_PILL: TextStyle = figtree(14.0, 600.0, 14.0);
+    /// The time of an entry, what the player can do with it, and what is said of it.
+    pub(crate) const TIME: TextStyle = figtree(18.0, 600.0, 22.0);
+    pub(crate) const GO_BACK: TextStyle = figtree(14.0, 700.0, 20.0);
+    pub(crate) const DETAIL: TextStyle = figtree(13.0, 400.0, 18.0);
+    pub(crate) const MENU_LINE: TextStyle = figtree(16.0, 600.0, 22.0);
     pub(crate) const FIGURE: TextStyle = figtree(20.0, 700.0, 26.0);
 }
 
@@ -173,6 +203,29 @@ pub(crate) mod size {
     /// The stylus moved by a stick.
     pub(crate) const POINTER: f32 = 16.0;
 
+    /// The menu of a game.
+    pub(crate) const SHEET_PADDING: f32 = 12.0;
+    pub(crate) const SHEET_BOTTOM: f32 = 20.0;
+    pub(crate) const HANDLE: (f32, f32) = (40.0, 4.0);
+    pub(crate) const MENU_PICTURE: (f32, f32) = (64.0, 48.0);
+    pub(crate) const MENU_LINE: f32 = 56.0;
+    pub(crate) const MENU_CELL: f32 = 72.0;
+    pub(crate) const MENU_RADIUS: f32 = 14.0;
+    pub(crate) const MENU_GAP: f32 = 8.0;
+    /// Under this height the menu is laid out in width.
+    pub(crate) const MENU_TALL: f32 = 460.0;
+    pub(crate) const MENU_WIDE: f32 = 640.0;
+
+    /// An entry of the saves: its picture on the left, at the DS's proportions.
+    pub(crate) const ENTRY_PICTURE: (f32, f32) = (96.0, 72.0);
+    pub(crate) const ENTRY_PADDING: f32 = 10.0;
+    pub(crate) const ENTRY_GAP: f32 = 8.0;
+    /// Two lines of words, and the buttons.
+    pub(crate) const ENTRY: f32 = 2.0 * ENTRY_PADDING + 22.0 + 2.0 + 18.0 + ENTRY_GAP + TOUCH;
+    /// An entry is at least this wide: a wider window has more of them per line.
+    pub(crate) const ENTRY_WIDTH: f32 = 320.0;
+    pub(crate) const DAY: f32 = 14.0 + 16.0;
+
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;
     pub(crate) const RING_OFFSET: f32 = 3.0;
@@ -200,8 +253,10 @@ pub(crate) mod motion {
     pub(crate) const KEY_AWAITED: f64 = 5.0;
     /// The stylus of the right stick is seen this long after it moved.
     pub(crate) const POINTER: f64 = 3.0;
-    /// A notice stays this long, in seconds.
-    pub(crate) const NOTICE: f64 = 2.5;
+    /// How long a notice of so many letters stays, in seconds: the time to read it.
+    pub(crate) fn notice(letters: usize) -> f64 {
+        (letters as f64 * 0.06).max(2.5)
+    }
 
     /// A cover that has just been read, a screen that takes the place of another.
     pub(crate) fn fade() -> Transition {
@@ -279,6 +334,27 @@ pub(crate) mod icon {
         view: 156.0,
         body: r#"<path fill="currentColor" d="M64 0h28a12 12 0 0 1 12 12v40h40a12 12 0 0 1 12 12v28a12 12 0 0 1-12 12h-40v40a12 12 0 0 1-12 12h-28a12 12 0 0 1-12-12v-40h-40a12 12 0 0 1-12-12v-28a12 12 0 0 1 12-12h40v-40a12 12 0 0 1 12-12z"/>"#,
     };
+    pub(crate) static CAMERA: Icon = line(
+        "camera",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></g>"#,
+    );
+    pub(crate) static RESET: Icon = line(
+        "reset",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.8-6.3"/><path d="M3.5 4v5h5"/></g>"#,
+    );
+    pub(crate) static POWER: Icon = line(
+        "power",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v8"/><path d="M6.6 6.8a7.5 7.5 0 1 0 10.8 0"/></g>"#,
+    );
+    pub(crate) static SHIELD: Icon = line(
+        "shield",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7.5 3v5.5c0 4.6-3.2 8-7.5 9.5-4.3-1.5-7.5-4.9-7.5-9.5V6z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></g>"#,
+    );
+    /// `GET` the other way: out of the app.
+    pub(crate) static EXPORT: Icon = line(
+        "export",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15.5V4M6.5 9.5L12 4l5.5 5.5M5 20h14"/></g>"#,
+    );
     const fn arrow(name: &'static str, body: &'static str) -> Icon {
         Icon {
             name,

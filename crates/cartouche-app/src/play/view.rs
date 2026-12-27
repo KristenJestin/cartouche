@@ -11,11 +11,15 @@ use super::measure::{Case, Figures};
 use super::{Mode, Play};
 use crate::controls::CHANGE_KEYS_IN_GAME;
 use crate::home::State;
+use crate::saves::SAVES_IN_GAME;
 use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 
 pub(crate) const PLAY: &str = "play";
 pub(crate) const RESUME: &str = "resume-game";
+pub(crate) const RESET: &str = "reset-game";
+pub(crate) const CANCEL_RESET: &str = "cancel-reset";
+pub(crate) const BACK_TO_GAMES: &str = "back-to-games";
 
 pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
     let window = cx.window_size();
@@ -89,11 +93,23 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
     }
 
     if let Some(error) = play.failure() {
-        return screen.child(over(window, failed(error)));
+        let card = over_for_good(window.0, strings::GAME_FAILED, error.to_owned());
+        return screen.child(over(window, card));
+    }
+    if let Some(why) = play.stopped() {
+        let card = over_for_good(
+            window.0,
+            strings::GAME_STOPPED,
+            strings::stopped_by_itself(why),
+        );
+        return screen.child(veil(window)).child(over(window, card));
     }
     match &play.mode {
         Mode::Playing => screen,
         Mode::Paused => screen.child(sheet(play, window, safe)),
+        Mode::AskingReset => screen
+            .child(veil(window))
+            .child(over(window, ask_reset(play, window.0))),
         Mode::Leaving => screen.child(veil(window)),
         Mode::Measuring(measure) => match (measure.says(), measure.case) {
             (Some(case), _) => screen.child(over(window, instruction(case)).inert()),
@@ -278,51 +294,183 @@ fn wide_button(key: &'static str, name: &'static str, main: bool) -> El {
         .child(text(name).font(type_::BUTTON).color(ink))
 }
 
-/// The pause: a way back to the game and a way out. The game's menu (#8) goes here, between the
-/// two.
-fn sheet(play: &Play, window: (f32, f32), [_, _, bottom, _]: [f32; 4]) -> El {
-    let title = col()
+fn title_line(play: &Play) -> El {
+    let (width, height) = size::MENU_PICTURE;
+    // Of a DS game, the screen that is on top.
+    let picture = el()
+        .key("paused-on")
+        .size(width, height)
+        .radius(size::BADGE_EDGE)
+        .fill(Color::BLACK)
+        .native_surface(&play.screens.0[0], SurfaceFit::Stretch)
+        .image_filter(ImageFilter::Nearest);
+    row()
         .key("game-title")
-        .w_full()
-        .pb(size::CARD_PADDING_TOP)
+        .items_center()
+        .min_w(0.0)
+        .px(size::BUTTON_GAP / 2.0)
+        .gap(size::COVER_GAP)
         .on_press(|s: &mut State, tx: &mut Tx| {
             let now = tx.clock();
             s.playing(tx, |play| play.title_pressed(now));
         })
+        .child(picture)
         .child(
-            text(strings::PAUSED)
-                .font(type_::SHELF)
-                .color(colour::text()),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(
+                    text(strings::PAUSED)
+                        .font(type_::SHELF)
+                        .color(colour::text()),
+                )
+                .child(
+                    text(play.title.clone())
+                        .font(type_::DETAIL)
+                        .color(colour::dim())
+                        .truncate(),
+                ),
+        )
+}
+
+/// A drawing over a word.
+fn cell(key: &'static str, word: &'static str, drawing: &'static Icon) -> El {
+    col()
+        .key(key)
+        .role("button")
+        .label(word)
+        .focusable(true)
+        .grow(1.0)
+        .flex_basis(0.0)
+        .h(size::MENU_CELL)
+        .gap(size::BADGE_EDGE)
+        .radius(size::MENU_RADIUS)
+        .center()
+        .fill(colour::raised())
+        .press_fill(colour::raised_pressed())
+        .press_scale(motion::PRESSED)
+        .child(icon(drawing, size::ICON).color(colour::text()))
+        .child(text(word).font(type_::COUNT).color(colour::text()))
+}
+
+/// A drawing, a word, and what it does to the game.
+fn line(
+    key: &'static str,
+    word: &'static str,
+    detail: &'static str,
+    drawing: &'static Icon,
+    ink: Color,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{word}, {detail}"))
+        .focusable(true)
+        .h(size::MENU_LINE)
+        .px(size::CARD_PADDING_TOP)
+        .gap(size::CARD_PADDING_TOP)
+        .radius(size::MENU_RADIUS)
+        .items_center()
+        .hover_fill(colour::raised())
+        .press_fill(colour::raised())
+        .child(icon(drawing, size::ICON).color(ink))
+        .child(text(word).grow(1.0).font(type_::MENU_LINE).color(ink))
+        .child(text(detail).font(type_::BODY).color(colour::dim()))
+}
+
+/// The menu of the game, over its last picture. On a phone on its side it goes in width: it never
+/// scrolls.
+fn sheet(play: &Play, window: (f32, f32), [top, right, bottom, left]: [f32; 4]) -> El {
+    let is_low = window.1 - top - bottom < size::MENU_TALL;
+    let resume = row()
+        .key(RESUME)
+        .role("button")
+        .label(strings::RESUME_GAME)
+        .focusable(true)
+        .h(size::MENU_LINE)
+        .gap(size::BUTTON_GAP)
+        .radius(size::MENU_RADIUS)
+        .center()
+        .fill(colour::accent())
+        .press_fill(colour::accent_pressed())
+        .press_scale(motion::PRESSED)
+        .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::resume))
+        .child(icon(&icons::PLAY, size::PLAY_ICON).color(colour::on_accent()))
+        .child(
+            text(strings::RESUME_GAME)
+                .font(type_::MENU_LINE)
+                .color(colour::on_accent()),
+        );
+    let cells = row()
+        .key("menu-cells")
+        .w_full()
+        .gap(size::MENU_GAP)
+        .child(
+            cell("snapshot", strings::SNAPSHOT, &icons::CAMERA)
+                .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::snapshot)),
         )
         .child(
-            text(play.title.clone())
-                .font(type_::BODY)
-                .color(colour::dim())
-                .truncate(),
+            cell(SAVES_IN_GAME, strings::SAVES, &icons::CLOCK)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_saves_in_game(tx)),
+        )
+        .child(
+            cell(CHANGE_KEYS_IN_GAME, strings::KEYS_CELL, &icons::KEYS)
+                .label(strings::CHANGE_KEYS)
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_keys(tx)),
         );
+    let reset = line(
+        RESET,
+        strings::RESET,
+        strings::RESET_ASKS,
+        &icons::RESET,
+        colour::text(),
+    )
+    .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::ask_reset));
+    let leave = line(
+        "leave-game",
+        strings::LEAVE_GAME,
+        strings::LEAVE_KEEPS,
+        &icons::POWER,
+        colour::quit(),
+    )
+    .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::leave));
+    let title = title_line(play);
+    // The same lines in both shapes: the focus stays where it is when the phone is turned.
+    let half = |el: El| el.grow(1.0).flex_basis(0.0).min_w(0.0);
+    let lines = if is_low {
+        [
+            row().children([half(title), half(resume)]),
+            cells,
+            row().children([half(reset), half(leave)]),
+        ]
+    } else {
+        [
+            col().children([title.w_full(), resume.w_full()]),
+            cells,
+            col().children([reset.w_full(), leave.w_full()]),
+        ]
+    };
+    let [first, cells, last] = lines;
+    let widest = if is_low { size::MENU_WIDE } else { size::SHEET };
+    let handle = el()
+        .size(size::HANDLE.0, size::HANDLE.1)
+        .radius(size::HANDLE.1 / 2.0)
+        .fill(colour::handle());
     let content = col()
         .key("sheet")
-        .w(window.0.min(size::SHEET))
-        .px(size::CARD_PADDING)
-        .pt(size::MARGIN)
-        .pb(bottom + size::MARGIN)
-        .gap(size::BUTTON_GAP)
+        .w((window.0 - left - right).min(widest))
+        .px(size::SHEET_PADDING)
+        .pt(size::BUTTON_GAP)
+        .pb(bottom + size::SHEET_BOTTOM)
+        .gap(size::MENU_GAP)
+        .items_center()
         .corners([size::SHEET_RADIUS, size::SHEET_RADIUS, 0.0, 0.0])
         .fill(colour::card())
         .transition(motion::rise())
-        .child(title)
-        .child(
-            wide_button(RESUME, strings::RESUME_GAME, true)
-                .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::resume)),
-        )
-        .child(
-            wide_button(CHANGE_KEYS_IN_GAME, strings::CHANGE_KEYS, false)
-                .on_press(|s: &mut State, tx: &mut Tx| s.open_keys(tx)),
-        )
-        .child(
-            wide_button("leave-game", strings::LEAVE_GAME, false)
-                .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::leave)),
-        );
+        .child(handle)
+        .child(first.key("menu-first").w_full().gap(size::COVER_GAP))
+        .child(cells)
+        .child(last.key("menu-last").w_full());
     col()
         .key("pause")
         .absolute(0.0, 0.0)
@@ -334,25 +482,52 @@ fn sheet(play: &Play, window: (f32, f32), [_, _, bottom, _]: [f32; 4]) -> El {
         .child(content)
 }
 
-fn failed(error: &str) -> El {
-    card("failed")
-        .w(size::SHEET - 2.0 * size::MARGIN)
-        .gap(size::BUTTON_GAP)
-        .child(
-            text(strings::GAME_FAILED)
-                .font(type_::SHELF)
-                .color(colour::text()),
+/// Before the game starts again from its beginning.
+fn ask_reset(play: &Play, width: f32) -> El {
+    let goes = play.asked().is_some();
+    question(
+        width,
+        "ask-reset",
+        strings::RESET_TITLE,
+        strings::RESET_TEXT,
+    )
+    .child(
+        wide_button(
+            "do-reset",
+            if goes {
+                strings::RESETTING
+            } else {
+                strings::RESET
+            },
+            true,
         )
+        .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::reset)),
+    )
+    .child(
+        wide_button(CANCEL_RESET, strings::CANCEL, false)
+            .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::back)),
+    )
+}
+
+fn question(width: f32, key: &'static str, title: &'static str, words: impl Into<String>) -> El {
+    card(key)
+        .w(width.min(size::SHEET) - 2.0 * size::MARGIN)
+        .gap(size::BUTTON_GAP)
+        .child(text(title).font(type_::SHELF).color(colour::text()))
         .child(
-            text(error.to_owned())
+            text(words.into())
                 .font(type_::BODY)
                 .color(colour::dim())
                 .wrap(),
         )
-        .child(
-            wide_button("back-to-games", strings::BACK_TO_GAMES, true)
-                .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::leave)),
-        )
+}
+
+/// It did not start, or stopped by itself.
+fn over_for_good(width: f32, title: &'static str, why: String) -> El {
+    question(width, "failed", title, why).child(
+        wide_button(BACK_TO_GAMES, strings::BACK_TO_GAMES, true)
+            .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::leave)),
+    )
 }
 
 fn instruction(case: Case) -> El {

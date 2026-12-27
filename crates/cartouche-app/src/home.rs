@@ -23,7 +23,8 @@ use crate::invented;
 use crate::layout::{Grid, GridPlace, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
 use crate::measure::{self, Pass, Recorder};
-use crate::play::{self, Machine, Play, Then};
+use crate::play::{self, Machine, Mode, Play, Start, Then};
+use crate::saves::Saves;
 use crate::strings;
 use crate::theme::motion;
 use crate::update::Updates;
@@ -124,11 +125,13 @@ pub struct State {
     pub(crate) recorder: Rc<RefCell<Recorder>>,
 
     pub(crate) controls: Controls,
+    /// The saves of a game, over the home or over the game while it is paused.
+    pub(crate) saves: Option<Saves>,
 
     /// `None`: this app cannot play.
-    machine: Option<Machine>,
+    pub(crate) machine: Option<Machine>,
     /// The game being played, when it is one of the library.
-    played_key: Option<cartouche_library::Key>,
+    pub(crate) played_key: Option<cartouche_library::Key>,
     /// A game to open as soon as the app is up.
     first: Option<PathBuf>,
 }
@@ -200,6 +203,7 @@ impl State {
             many_ready: Arc::default(),
             recorder,
             controls: Controls::new(Store::in_memory()),
+            saves: None,
             machine: None,
             played_key: None,
             first: None,
@@ -214,12 +218,23 @@ impl State {
 
     /// Plays the game in this file.
     pub(crate) fn open_game(&mut self, file: PathBuf, tx: &mut Tx) {
+        self.start_game(
+            Start {
+                file,
+                saves: None,
+                from: None,
+            },
+            tx,
+        );
+    }
+
+    pub(crate) fn start_game(&mut self, start: Start, tx: &mut Tx) {
         let (Some(machine), Some(waker)) = (&self.machine, &self.waker) else {
             return;
         };
         // One game at a time: the one before ends first.
         self.screen = Screen::Home;
-        let mut play = Play::new(file, machine, waker.clone(), self.recorder.clone());
+        let mut play = Play::new(start, machine, waker.clone(), self.recorder.clone());
         play.set_gamepad(self.controls.pads.any());
         self.screen = Screen::Play(Box::new(play));
         self.tell_updates(true);
@@ -294,12 +309,21 @@ impl State {
     }
 
     /// The game stopped or went on.
-    fn played(&mut self, tx: &mut Tx) {
+    pub(crate) fn played(&mut self, tx: &mut Tx) {
         let runs = self.plays();
         tx.set_keep_awake(runs);
+        if self.is_covered() {
+            return;
+        }
         // The keyboard goes where it is of use.
         let key = if runs {
             play::view::PLAY
+        } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::AskingReset))
+        {
+            // A second press by mistake changes nothing.
+            play::view::CANCEL_RESET
+        } else if matches!(&self.screen, Screen::Play(play) if play.stopped().is_some()) {
+            play::view::BACK_TO_GAMES
         } else {
             play::view::RESUME
         };
@@ -310,19 +334,24 @@ impl State {
         if let Screen::Play(play) = &self.screen {
             let failed = play.save_failed();
             self.was_played();
-            self.played_key = None;
-            self.screen = Screen::Home;
-            // For what the games became meanwhile.
-            tx.wake_after(Duration::ZERO);
+            self.saves = None;
+            self.end_game(tx);
             if self.controls.pads.any() {
                 tx.focus_when_shown("resume", self.controls.by_pad);
             }
-            self.tell_updates(false);
-            tx.set_keep_awake(false);
             if failed {
                 self.say(strings::SAVE_FAILED, tx);
             }
         }
+    }
+
+    pub(crate) fn end_game(&mut self, tx: &mut Tx) {
+        self.played_key = None;
+        self.screen = Screen::Home;
+        // For what the games became meanwhile.
+        tx.wake_after(Duration::ZERO);
+        self.tell_updates(false);
+        tx.set_keep_awake(false);
     }
 
     /// The program ends: the game's save must be on the disk before.
@@ -368,6 +397,20 @@ impl State {
             return false;
         };
         let then = play.poll(now);
+        if let Some(answer) = play.take_answer() {
+            self.answered(answer, tx);
+            return true;
+        }
+        if play.stopped().is_some() && then == Then::Redraw {
+            // What stopped it is said over the game.
+            self.saves = None;
+        }
+        if self.poll_going_back(tx) {
+            return true;
+        }
+        let Screen::Play(play) = &mut self.screen else {
+            return false;
+        };
         if play.save_failed() {
             self.say(strings::SAVE_FAILED, tx);
             return true;
@@ -402,6 +445,9 @@ impl State {
         // These wait for the player, and have no cover.
         if matches!(self.screen, Screen::Add(_)) || self.unreadable().is_some() {
             return true;
+        }
+        if let Some(saves) = &self.saves {
+            return saves.is_settled();
         }
         self.library.is_some()
             && self
@@ -448,6 +494,7 @@ impl State {
         }
         changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
+        changed |= self.poll_saves(tx);
         changed | self.poll_measure(now, tx)
     }
 
@@ -502,12 +549,13 @@ impl State {
         // It leaves by itself, out of the way of a screen reader too.
         tx.announce(&*notice, LiveRegion::Polite);
         self.notice = Some(notice);
-        self.notice_until = tx.clock() + motion::NOTICE;
+        let notice = self.notice.as_ref().map_or(0, |notice| notice.len());
+        self.notice_until = tx.clock() + motion::notice(notice);
         tx.wake_at(self.notice_until);
     }
 
     pub(crate) fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.controls.screen.is_some() {
+        if self.is_covered() {
             return false;
         }
         match (&key.key, &self.screen) {

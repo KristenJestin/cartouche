@@ -105,6 +105,9 @@ pub const NEWER_SAVE_TEXT: &str = "Where you are is kept, and both stay in the s
 pub const FIRST_SAVE_TEXT: &str = "Without it the game starts from its beginning. \
      It stays in the saves.";
 
+/// The newest save of the server is not the one that is offered. The home says why.
+pub const UNREAD_THERE: &str = "A more recent one cannot be read.";
+
 pub const SAVES: &str = "Saves";
 pub const NOTHING_ERASED: &str = "Your saves are never erased.";
 pub const NOTHING_ERASED_TEXT: &str = " Going back first keeps where you are, in this list.";
@@ -347,11 +350,6 @@ pub fn stopped_by_itself(why: &str) -> String {
 /// When a save of the server was made, and by what.
 pub fn made_there(day: &str, time: &str, from: &str) -> String {
     format!("{day} at {time}, from {}.", plain_text(from))
-}
-
-/// The newest save of the server is not the one that is offered.
-pub fn unread_there(why: &str) -> String {
-    format!("A more recent one cannot be read. {}", sentence(why))
 }
 
 /// What of the saves is not on the player's server, on one line of the home. Empty when all is.

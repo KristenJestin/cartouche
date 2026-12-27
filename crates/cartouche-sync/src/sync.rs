@@ -109,8 +109,8 @@ pub struct Newer {
     pub from: String,
     /// The player never answered: it may be older than what is here.
     pub is_first: bool,
-    /// See [`Status::unread`].
-    pub unread: Option<PassedOver>,
+    /// A more recent one cannot be read: see [`Status::unread`].
+    pub has_unread: bool,
 }
 
 impl Sync {
@@ -244,7 +244,7 @@ impl Sync {
             made: time(there.made),
             from: there.from,
             is_first: answers.first.is_none(),
-            unread: unread(&lock(&self.state)),
+            has_unread: unread(&lock(&self.state)).is_some(),
         }))
     }
 

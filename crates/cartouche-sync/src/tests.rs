@@ -970,13 +970,13 @@ fn a_newest_save_that_cannot_be_read_is_said_until_a_newer_one_can() {
     let sync = device.sync();
     let newer = sync.newer().unwrap().unwrap();
     assert_eq!(newer.made, at(20), "the newest that can be read");
-    assert_eq!(newer.unread.unwrap().name, "page.sav");
-    assert_eq!(sync.status().unread.unwrap().made, at(30));
+    assert!(newer.has_unread);
+    assert_eq!(sync.status().unread.unwrap().name, "page.sav");
     drop(sync);
     server.has("3.sav", 40, &save(3));
     device.shares(&server);
     let sync = device.sync();
-    assert_eq!(sync.newer().unwrap().unwrap().unread, None);
+    assert!(!sync.newer().unwrap().unwrap().has_unread);
     let status = sync.status();
     assert_eq!((status.unread, status.passed_over.len()), (None, 1));
 }

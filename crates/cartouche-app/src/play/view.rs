@@ -547,9 +547,9 @@ fn offered(play: &Play, offer: &Offer, width: f32) -> El {
     let goes = play.asked().is_some();
     let made = strings::made_there(&day, &time, &offer.newer.from);
     let mut card = question(width, "offered", title, made).transition(motion::rise());
-    if let Some(unread) = &offer.newer.unread {
-        let words = text(strings::unread_there(&unread.why)).key("unread-save");
-        card = card.child(words.font(type_::BODY).wrap());
+    if offer.newer.has_unread {
+        let words = text(strings::UNREAD_THERE).key("unread-save");
+        card = card.child(words.font(type_::BODY).color(colour::text()).wrap());
     }
     card.child(text(words).font(type_::BODY).color(colour::dim()).wrap())
         .child(

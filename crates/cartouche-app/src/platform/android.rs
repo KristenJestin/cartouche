@@ -116,8 +116,9 @@ pub(crate) fn cores() -> PathBuf {
 }
 
 /// Where a computer allowed by the phone may put a game to try, before games are added in the app:
-/// `adb push a-game.nds <this folder>/`.
-const TRY: &str = "/sdcard/Android/data/org.cartouche.app/files/try";
+/// `adb push a-game.nds <this folder>/`. The app's own shared folder would not do: what the computer
+/// makes there is closed to the app.
+const TRY: &str = "/data/local/tmp/cartouche";
 
 /// Only in a build with debug assertions (`CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true
 /// tools/android-build.sh`): a published one does not look there.

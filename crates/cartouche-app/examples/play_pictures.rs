@@ -46,7 +46,9 @@ fn main() {
     let mut events = did(words.get(2).map_or("", String::as_str));
     if !events.is_empty() {
         let gamepad = Device {
-            name: "Wireless Controller".into(),
+            name: "Xbox Wireless Controller".into(),
+            vendor: 0x045e,
+            product: 0x0b13,
             has_face_buttons: true,
             has_directions: true,
             ..Device::default()
@@ -73,8 +75,8 @@ fn did(what: &str) -> Vec<Event> {
     };
     let down = Control::Dpad(Way::Down);
     let right = Control::Dpad(Way::Right);
-    let keys = [Control::Middle, down, right, Control::East];
-    let changed = [Control::East, Control::R3, down, Control::R3];
+    let keys = [Control::Middle, down, right, Control::South];
+    let changed = [Control::South, Control::R3, down, Control::R3];
     match what {
         "pad" => hits(&[Control::East]),
         "stylus" => vec![

@@ -25,6 +25,21 @@ impl Device {
         self.has_face_buttons && self.has_directions && !self.is_keyboard
     }
 
+    /// By its maker. A system may lose who made it: then only the name says it.
+    pub fn letters(&self) -> Letters {
+        let name = self.name.to_ascii_lowercase();
+        let called = |words: &[&str]| self.vendor == 0 && words.iter().any(|w| name.contains(w));
+        if self.vendor == 0x057e || called(&["nintendo"]) {
+            Letters::Nintendo
+        } else if self.vendor == 0x054c
+            || called(&["sony", "playstation", "dualsense", "dualshock"])
+        {
+            Letters::PlayStation
+        } else {
+            Letters::Xbox
+        }
+    }
+
     /// The same for all the gamepads of a model.
     pub fn model(&self) -> String {
         match (self.vendor, self.product) {
@@ -32,6 +47,18 @@ impl Device {
             (vendor, product) => format!("{vendor:04x}:{product:04x}"),
         }
     }
+}
+
+/// What is printed on the four buttons under the right thumb.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Letters {
+    /// A at the bottom, B on the right, X on the left, Y at the top. Most gamepads, so also
+    /// the ones we do not know.
+    Xbox,
+    /// A on the right, B at the bottom, X at the top, Y on the left, as on the console.
+    Nintendo,
+    /// Shapes instead of letters.
+    PlayStation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

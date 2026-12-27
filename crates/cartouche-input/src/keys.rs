@@ -3,6 +3,8 @@
 
 use cartouche_core::layout::Button;
 
+use crate::Letters;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Button(Button),
@@ -41,22 +43,33 @@ impl Action {
     }
 }
 
-const GAMEPAD: [(&str, &[&str]); 14] = [
-    ("a", &["east"]),
-    ("b", &["south"]),
-    ("x", &["north"]),
-    ("y", &["west"]),
-    ("l", &["l1", "l2"]),
-    ("r", &["r1", "r2"]),
-    ("start", &["start"]),
-    ("select", &["select"]),
-    ("up", &["dpad-up", "stick-up"]),
-    ("down", &["dpad-down", "stick-down"]),
-    ("left", &["dpad-left", "stick-left"]),
-    ("right", &["dpad-right", "stick-right"]),
-    ("menu", &["middle"]),
-    ("stylus", &["r3"]),
-];
+/// A button does what is written on it; without letters, what the console's at its place does.
+const fn gamepad_of(
+    a: &'static [&str],
+    b: &'static [&str],
+    x: &'static [&str],
+    y: &'static [&str],
+) -> [(&'static str, &'static [&'static str]); 14] {
+    [
+        ("a", a),
+        ("b", b),
+        ("x", x),
+        ("y", y),
+        ("l", &["l1", "l2"]),
+        ("r", &["r1", "r2"]),
+        ("start", &["start"]),
+        ("select", &["select"]),
+        ("up", &["dpad-up", "stick-up"]),
+        ("down", &["dpad-down", "stick-down"]),
+        ("left", &["dpad-left", "stick-left"]),
+        ("right", &["dpad-right", "stick-right"]),
+        ("menu", &["middle"]),
+        ("stylus", &["r3"]),
+    ]
+}
+
+const XBOX: [(&str, &[&str]); 14] = gamepad_of(&["south"], &["east"], &["west"], &["north"]);
+const BY_PLACE: [(&str, &[&str]); 14] = gamepad_of(&["east"], &["south"], &["north"], &["west"]);
 
 /// By where the key is, whatever is written on it: the hand rests at the same place on every
 /// keyboard. Escape always opens the menu, and the mouse is the stylus.
@@ -79,8 +92,11 @@ const KEYBOARD: [(&str, &[&str]); 12] = [
 pub struct Keys(Vec<(Action, Vec<String>)>);
 
 impl Keys {
-    pub fn gamepad() -> Keys {
-        Keys::standard(&GAMEPAD)
+    pub fn gamepad(letters: Letters) -> Keys {
+        Keys::standard(match letters {
+            Letters::Xbox => &XBOX,
+            Letters::Nintendo | Letters::PlayStation => &BY_PLACE,
+        })
     }
 
     pub fn keyboard() -> Keys {

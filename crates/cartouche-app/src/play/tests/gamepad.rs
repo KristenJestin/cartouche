@@ -12,10 +12,11 @@ const SELECT: u16 = 2;
 const X: u16 = 9;
 const R: u16 = 11;
 
+/// Sony's, which has no letters: the buttons are the console's by their place.
 fn device(name: &str) -> Device {
     Device {
         name: name.into(),
-        vendor: 0x1234,
+        vendor: 0x054c,
         product: 0x0001,
         has_face_buttons: true,
         has_directions: true,
@@ -33,6 +34,18 @@ impl Phone {
     pub(super) fn plug(&mut self) {
         self.say(Event::Came(PAD, device("A gamepad")));
         self.settle();
+    }
+
+    fn plug_in(&mut self, device: Device) {
+        self.say(Event::Came(PAD, device));
+        self.settle();
+    }
+
+    /// What a screen reader says of the line.
+    fn says(&self, key: &str) -> String {
+        let mut all = self.screen.elements().into_iter();
+        let found = all.find(|each| each.key.as_deref() == Some(key));
+        found.and_then(|each| each.label).unwrap_or_default()
     }
 
     fn unplug(&mut self) {
@@ -62,7 +75,7 @@ impl Phone {
     }
 
     fn keys_of_pad(&self) -> cartouche_input::Keys {
-        let of = cartouche_input::Of::Pad(device("").model());
+        let of = cartouche_input::Of::pad(&device(""));
         self.screen.state.controls.store.keys(&of).clone()
     }
 
@@ -453,7 +466,7 @@ fn a_changed_key_plays_and_is_kept_for_this_model_only() {
 
     let kept = phone.folder.path().join("data/keys.json");
     let again = cartouche_input::Store::open(kept);
-    let of = |device: Device| cartouche_input::Of::Pad(device.model());
+    let of = |device: Device| cartouche_input::Of::pad(&device);
     assert!(again.is_changed(&of(device("The same model"))));
     let other = Device {
         product: 2,
@@ -535,6 +548,120 @@ fn a_file_of_keys_that_cannot_be_read_gives_the_default_and_is_said() {
         phone.screen.state.notice == Some(strings::KEYS_UNREADABLE.into())
     });
     phone.plug();
+    phone.pad(Control::East, true);
+    phone.holds(&[A]);
+}
+
+/// Where A, B, X and Y of the console are by default.
+const XBOX: [Control; 4] = [Control::South, Control::East, Control::West, Control::North];
+const BY_PLACE: [Control; 4] = [Control::East, Control::South, Control::North, Control::West];
+
+/// One of each kind, and an Xbox gamepad that the system only knows by its name.
+fn gamepads() -> [(Device, [Control; 4], [&'static str; 4]); 5] {
+    let of = |name: &str, vendor, product| Device {
+        vendor,
+        product,
+        ..device(name)
+    };
+    let letters = ["A", "B", "X", "Y"];
+    let symbols = ["Circle", "Cross", "Triangle", "Square"];
+    [
+        (
+            of("Xbox Wireless Controller", 0x045e, 0x0b13),
+            XBOX,
+            letters,
+        ),
+        (of("Xbox Wireless Controller", 0, 0), XBOX, letters),
+        (of("A gamepad nobody knows", 0x1234, 0x0001), XBOX, letters),
+        (of("Pro Controller", 0x057e, 0x2009), BY_PLACE, letters),
+        (of("DualSense", 0x054c, 0x0ce6), BY_PLACE, symbols),
+    ]
+}
+
+#[test]
+fn a_button_does_what_is_written_on_it() {
+    for game in [GBA, DS] {
+        for (pad, places, _) in gamepads() {
+            let mut phone = Phone::playing(game, PORTRAIT);
+            phone.plug_in(pad.clone());
+            let buttons: &[u16] = if game == DS { &[A, B, X, Y] } else { &[A, B] };
+            for (control, button) in places.into_iter().zip(buttons) {
+                phone.pad(control, true);
+                phone.holds(&[*button]);
+                phone.pad(control, false);
+                phone.holds(&[]);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_button_that_does_a_chooses_in_the_menus_and_b_goes_back() {
+    for (pad, [a, b, ..], _) in gamepads() {
+        let mut phone = Phone::playing(GBA, PORTRAIT);
+        phone.plug_in(pad.clone());
+        phone.hit(Control::Middle);
+        phone.hit(b);
+        assert!(!phone.shows("sheet"), "B goes back on {}", pad.name);
+        phone.hit(Control::Middle);
+        for _ in 0..3 {
+            phone.hit(Control::Dpad(Way::Down));
+        }
+        assert_eq!(phone.focus(), "leave-game");
+        phone.hit(a);
+        phone.until("A chose", |phone| phone.play().is_none());
+    }
+}
+
+#[test]
+fn the_keys_screen_names_the_buttons_as_they_are_printed() {
+    for (pad, places, printed) in gamepads() {
+        for window in [PORTRAIT, LANDSCAPE] {
+            let mut phone = Phone::playing(DS, window);
+            phone.plug_in(pad.clone());
+            phone.hit(Control::Middle);
+            phone.screen.click("change-keys-in-game");
+            phone.settle();
+            for (console, printed) in ["a", "b", "x", "y"].into_iter().zip(printed) {
+                let line = format!("{}, {printed}", console.to_uppercase());
+                assert_eq!(phone.says(&format!("key-{console}")), line, "{}", pad.name);
+            }
+            // Changed and put back, they are this gamepad's again.
+            phone.screen.click("key-a");
+            phone.hit(places[1]);
+            assert_eq!(phone.says("key-a"), format!("A, {}", printed[1]));
+            // The way back to the default is the last line, under the fold.
+            for _ in 0..20 {
+                phone.hit(Control::Dpad(Way::Down));
+            }
+            assert_eq!(phone.focus(), "default-keys");
+            phone.hit(places[1]);
+            assert!(phone.shows("keys-screen"), "it does A now");
+            assert_eq!(phone.says("key-a"), format!("A, {}", printed[0]));
+            phone.hit(places[1]);
+            assert!(!phone.shows("keys-screen"), "B goes back");
+        }
+    }
+}
+
+#[test]
+fn keys_changed_before_the_update_stay_as_they_are() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    let kept = phone.folder.path().join("data/keys.json");
+    // As the version before wrote them: by place, with the player's key for the stylus.
+    std::fs::write(
+        &kept,
+        r#"{"gamepads":{"045e:0b13":{"a":["east"],"b":["south"],"x":["north"],"y":["west"],
+        "l":["l1"],"r":["r1"],"start":["start"],"select":["select"],"up":["dpad-up"],
+        "down":["dpad-down"],"left":["dpad-left"],"right":["dpad-right"],"menu":["middle"],
+        "stylus":["l3"]}}}"#,
+    )
+    .unwrap();
+    phone.app.update(move |state, _| {
+        state.controls = crate::controls::Controls::new(cartouche_input::Store::open(kept));
+    });
+    let (xbox, ..) = gamepads().into_iter().next().unwrap();
+    phone.plug_in(xbox);
     phone.pad(Control::East, true);
     phone.holds(&[A]);
 }

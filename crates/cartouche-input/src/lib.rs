@@ -10,5 +10,5 @@ mod store;
 
 pub use control::{Control, Way};
 pub use keys::{Action, Keys};
-pub use pads::{Axis, Change, Device, Event, PadId, Pads};
+pub use pads::{Axis, Change, Device, Event, Letters, PadId, Pads};
 pub use store::{Of, Store};

@@ -2,7 +2,7 @@
 
 use cartouche_core::layout::Button;
 use cartouche_core::{Cause, Entry, Kind, MadeBy};
-use cartouche_input::{Action, Control, Way};
+use cartouche_input::{Action, Control, Letters, Way};
 use cartouche_library::{Error, plain_text};
 use rune::LocalTime;
 
@@ -192,8 +192,8 @@ pub fn key_line(action: &str, keys: &str) -> String {
     format!("{action}, {keys}")
 }
 
-/// A button of a gamepad by its place, since what is printed there changes.
-pub fn control(control: Option<Control>) -> String {
+/// A button of a gamepad: the four under the right thumb by what is printed on them.
+pub fn control(control: Option<Control>, letters: Letters) -> String {
     let way = |way| match way {
         Way::Up => "up",
         Way::Down => "down",
@@ -201,10 +201,10 @@ pub fn control(control: Option<Control>) -> String {
         Way::Right => "right",
     };
     match control {
-        Some(Control::South) => "Bottom button".into(),
-        Some(Control::East) => "Right button".into(),
-        Some(Control::West) => "Left button".into(),
-        Some(Control::North) => "Top button".into(),
+        Some(Control::South) => printed(letters, ["A", "B", "Cross"]),
+        Some(Control::East) => printed(letters, ["B", "A", "Circle"]),
+        Some(Control::West) => printed(letters, ["X", "Y", "Square"]),
+        Some(Control::North) => printed(letters, ["Y", "X", "Triangle"]),
         Some(Control::L1) => "L1".into(),
         Some(Control::R1) => "R1".into(),
         Some(Control::L2) => "L2".into(),
@@ -219,6 +219,17 @@ pub fn control(control: Option<Control>) -> String {
         Some(Control::Other(number)) => format!("Button {number}"),
         None => "Unknown button".into(),
     }
+}
+
+/// On Xbox's, Nintendo's and Sony's.
+fn printed(letters: Letters, on: [&str; 3]) -> String {
+    let [xbox, nintendo, playstation] = on;
+    match letters {
+        Letters::Xbox => xbox,
+        Letters::Nintendo => nintendo,
+        Letters::PlayStation => playstation,
+    }
+    .into()
 }
 
 /// A key by its W3C name, for a keyboard that did not say what is written on it.

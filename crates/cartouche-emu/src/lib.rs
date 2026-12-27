@@ -17,7 +17,7 @@ mod state;
 
 pub use engine::{Beginning, Output, Setup};
 pub use error::Error;
-pub use game::System;
+pub use game::{System, identify};
 pub use libretro::{Buttons, Picture};
 pub use player::{Emulator, Player};
 pub use save::{Disk, KEPT, PREVIOUS, RealDisk, UNSETTLED, replace_save};

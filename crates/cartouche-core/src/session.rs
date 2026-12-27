@@ -115,6 +115,14 @@ impl<O: Output> Output for Recorder<O> {
     fn save_failed(&mut self, error: &io::Error) {
         self.tell(|output| output.save_failed(error));
     }
+
+    fn spare(&mut self) -> Vec<u8> {
+        lock(&self.output).spare()
+    }
+
+    fn computed(&mut self, took: Duration, drawn: bool) {
+        self.tell(|output| output.computed(took, drawn));
+    }
 }
 
 /// The writer's thread. What is still `late` at its end was refused by the disk again and again: the

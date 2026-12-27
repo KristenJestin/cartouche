@@ -11,13 +11,24 @@ import android.os.Bundle
 import dev.rune.RuneActivity
 import java.io.File
 
-/** Rune's activity, which also gives the updates (`src/platform/android.rs`) what only Android has. */
+/** Rune's activity, which also gives the updates (`src/platform/android.rs`) and the games what only Android has. */
 class CartoucheActivity : RuneActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // Before Rune starts the app, which asks whether it updates itself.
         System.loadLibrary(nativeLibraryName())
         Updates.start(applicationContext)
         super.onCreate(savedInstanceState)
+        Play.created(this)
+    }
+
+    override fun onDestroy() {
+        Play.destroyed(this)
+        super.onDestroy()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) Play.focused(this)
     }
 
     override fun onResume() {

@@ -1,0 +1,516 @@
+//! The game being played: its screens, its sound, and the hands on it.
+//!
+//! While it runs nothing builds the view again: a picture goes straight to its texture, and a
+//! button that lights up is a [`Live`] value.
+
+mod game;
+mod measure;
+mod output;
+pub mod sound;
+pub(crate) mod view;
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cartouche_core::layout::{
+    Button, Console, Fingers, Fitted, Held, Hold, Layout, Part, Rect, Tap,
+};
+use cartouche_emu::Buttons;
+use rune::{BackGestureEvent, Live, PhysicalInput, PhysicalKeyCode, TouchEvent, TouchPhase, Waker};
+
+use game::Game;
+pub use game::{Folders, Step};
+use measure::{Do, Figures, Measure};
+use output::{Computed, Screens};
+use sound::{Keeper, Speakers};
+
+use crate::measure::Recorder;
+use crate::platform;
+
+/// What a game needs of the program and of the system.
+#[derive(Clone)]
+pub struct Machine {
+    pub folders: Folders,
+    /// `None`: no sound at all.
+    pub speakers: Option<Arc<dyn Speakers>>,
+    /// Whether the player holds the screen in their hands: touch buttons are drawn. A gamepad
+    /// turns them off.
+    pub touch_buttons: bool,
+}
+
+/// The mouse, among the fingers.
+const MOUSE: u64 = u64::MAX;
+
+pub(crate) enum Mode {
+    Playing,
+    Paused,
+    Measuring(Measure),
+    Measured(Vec<Figures>),
+    /// The save is being written.
+    Leaving,
+}
+
+/// Where the screens and the buttons are now. The view, which knows the window, puts them there.
+#[derive(Default)]
+struct Placed {
+    window: Option<(Rect, Hold, Console, bool)>,
+    fitted: Rc<Fitted>,
+}
+
+pub(crate) struct Play {
+    title: String,
+    game: Game,
+    console: Option<Console>,
+    /// Why it did not start.
+    failure: Option<String>,
+    screens: Screens,
+    sound: Option<Keeper>,
+    computed: Computed,
+    recorder: Rc<RefCell<Recorder>>,
+
+    pub(crate) mode: Mode,
+    /// The app is not on the screen.
+    away: bool,
+    /// What the game was last asked: to run, or not.
+    runs: bool,
+    touch_buttons: bool,
+    /// The DS's two screens took each other's place.
+    swapped: Cell<bool>,
+    placed: RefCell<Placed>,
+    fingers: RefCell<Fingers>,
+    keys: Vec<Button>,
+    lights: Lights,
+    title_presses: (u32, f64),
+}
+
+/// The buttons that light up under a finger, from 0 to 1.
+pub(crate) struct Lights(Vec<(Button, Live<f32>)>);
+
+const BUTTONS: [Button; 12] = {
+    use Button::*;
+    [A, B, X, Y, L, R, Start, Select, Up, Down, Left, Right]
+};
+
+impl Lights {
+    fn new() -> Lights {
+        Lights(BUTTONS.map(|button| (button, Live::new(0.0))).into())
+    }
+
+    fn get(&self, button: Button) -> &Live<f32> {
+        let light = self.0.iter().find(|(b, _)| *b == button);
+        &light.expect("every button has its light").1
+    }
+
+    fn show(&self, held: &[Button]) {
+        for (button, light) in &self.0 {
+            light.set(if held.contains(button) { 1.0 } else { 0.0 });
+        }
+    }
+}
+
+/// What the screen the game is on must do after an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// Nothing the view reads changed.
+    Nothing,
+    Redraw,
+    /// The game is over.
+    Close,
+}
+
+impl Play {
+    pub(crate) fn new(
+        file: PathBuf,
+        machine: &Machine,
+        waker: Waker,
+        recorder: Rc<RefCell<Recorder>>,
+    ) -> Play {
+        let screens = Screens::default();
+        screens.set_waker(&waker);
+        let computed = Computed::default();
+        let sound = machine.speakers.clone().map(Keeper::new);
+        let pipe = sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default();
+        let title = file.file_stem().unwrap_or_default().to_string_lossy();
+        let play = Play {
+            title: title.into_owned(),
+            game: Game::start(
+                file,
+                machine.folders.clone(),
+                screens.clone(),
+                pipe,
+                computed.clone(),
+                waker,
+            ),
+            console: None,
+            failure: None,
+            screens,
+            sound,
+            computed,
+            recorder,
+            mode: Mode::Playing,
+            away: false,
+            runs: true,
+            touch_buttons: machine.touch_buttons,
+            swapped: Cell::new(false),
+            placed: RefCell::default(),
+            fingers: RefCell::default(),
+            keys: Vec::new(),
+            lights: Lights::new(),
+            title_presses: (0, 0.0),
+        };
+        if let Some(sound) = &play.sound {
+            sound.play(true);
+        }
+        platform::playing(true);
+        play
+    }
+
+    /// Whether time passes in the game.
+    pub(crate) fn runs(&self) -> bool {
+        !self.away && matches!(self.mode, Mode::Playing | Mode::Measuring(_))
+    }
+
+    /// Makes the game and its sound follow [`Play::runs`]. Returns what it is now, when it
+    /// changed.
+    fn follow(&mut self) -> Option<bool> {
+        let runs = self.runs();
+        if runs == self.runs {
+            return None;
+        }
+        self.runs = runs;
+        // The sound first: it stops at once, and the game a frame later.
+        if let Some(sound) = &self.sound {
+            sound.play(runs);
+        }
+        if runs {
+            self.game.resume();
+        } else {
+            self.let_go();
+            if !matches!(self.mode, Mode::Leaving) {
+                self.game.pause();
+            }
+        }
+        Some(runs)
+    }
+
+    fn turn_to(&mut self, mode: Mode) -> Then {
+        if matches!(self.mode, Mode::Measuring(_)) {
+            self.recorder.borrow_mut().stop();
+            self.computed.stop();
+        }
+        self.mode = mode;
+        self.follow();
+        Then::Redraw
+    }
+
+    pub(crate) fn pause(&mut self) -> Then {
+        match self.mode {
+            Mode::Playing | Mode::Measuring(_) => self.turn_to(Mode::Paused),
+            _ => Then::Nothing,
+        }
+    }
+
+    pub(crate) fn resume(&mut self) -> Then {
+        self.turn_to(Mode::Playing)
+    }
+
+    pub(crate) fn leave(&mut self) -> Then {
+        if matches!(self.game.step(), Step::Failed(_)) {
+            return Then::Close;
+        }
+        self.game.leave();
+        self.turn_to(Mode::Leaving)
+    }
+
+    /// Back, by a gesture, a button or Escape: it never closes the game. It pauses it, and from
+    /// the pause goes back to it.
+    pub(crate) fn back(&mut self) -> Then {
+        match self.mode {
+            _ if matches!(self.game.step(), Step::Failed(_)) => Then::Close,
+            Mode::Playing | Mode::Measuring(_) => self.pause(),
+            Mode::Paused | Mode::Measured(_) => self.resume(),
+            Mode::Leaving => Then::Nothing,
+        }
+    }
+
+    pub(crate) fn back_gesture(&mut self, event: BackGestureEvent) -> Then {
+        match event {
+            BackGestureEvent::Committed => self.back(),
+            _ => Then::Nothing,
+        }
+    }
+
+    /// The app left the screen, or came back to it: the game goes on from where it was, unless
+    /// the player had paused it.
+    pub(crate) fn seen(&mut self, seen: bool) {
+        self.away = !seen;
+        if !seen {
+            // Even paused: the program may be killed from now on.
+            self.game.away();
+        }
+        if matches!(self.mode, Mode::Measuring(_)) && !seen {
+            self.turn_to(Mode::Paused);
+        }
+        self.follow();
+    }
+
+    pub(crate) fn swap(&mut self) -> Then {
+        self.swapped.set(!self.swapped.get());
+        self.fingers.get_mut().clear();
+        self.send();
+        Then::Redraw
+    }
+
+    /// Called at each image. `fingers` and keys do not come here: they reach the game at once.
+    pub(crate) fn poll(&mut self, now: f64) -> Then {
+        match self.game.step() {
+            Step::Over => return Then::Close,
+            Step::Running(console) if self.console != Some(console) => {
+                self.console = Some(console);
+                return Then::Redraw;
+            }
+            Step::Failed(error) if self.failure.is_none() => {
+                self.failure = Some(error);
+                return Then::Redraw;
+            }
+            _ => {}
+        }
+        if let Some((hz, at)) = self.recorder.borrow().refreshed {
+            self.game.display(hz, at);
+        }
+        if platform::called() && self.pause() == Then::Redraw {
+            return Then::Redraw;
+        }
+        self.poll_measure(now)
+    }
+
+    /// What to say of the save, once: it could not be written.
+    pub(crate) fn save_failed(&self) -> bool {
+        self.game.take_failure().is_some()
+    }
+
+    /// Why the game did not start.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    fn poll_measure(&mut self, now: f64) -> Then {
+        let finger = !self.fingers.get_mut().is_empty();
+        let Mode::Measuring(measure) = &mut self.mode else {
+            return Then::Nothing;
+        };
+        let cuts = self.sound.as_ref().map_or(0, |s| s.pipe().cuts());
+        match measure.step(now, finger) {
+            Do::Nothing => Then::Nothing,
+            Do::Show => Then::Redraw,
+            Do::Start => {
+                self.recorder.borrow_mut().start();
+                self.computed.start();
+                measure.cuts = cuts;
+                Then::Nothing
+            }
+            Do::Forget => {
+                self.recorder.borrow_mut().stop();
+                self.computed.stop();
+                Then::Redraw
+            }
+            Do::Stop => {
+                let figures = Figures {
+                    shown: self.recorder.borrow_mut().stop(),
+                    cuts: cuts - measure.cuts,
+                    ..Figures::default()
+                };
+                if !measure.record(figures.with_frames(&self.computed.stop())) {
+                    let done = std::mem::take(&mut measure.done);
+                    self.turn_to(Mode::Measured(done));
+                }
+                Then::Redraw
+            }
+        }
+    }
+
+    /// Five presses in a row on the title of the pause sheet.
+    pub(crate) fn title_pressed(&mut self, now: f64) -> Then {
+        let (count, last) = self.title_presses;
+        let count = if now - last < 1.0 { count + 1 } else { 1 };
+        self.title_presses = (count, now);
+        if count < 5 {
+            return Then::Nothing;
+        }
+        self.title_presses = (0, 0.0);
+        self.turn_to(Mode::Measuring(Measure::new()))
+    }
+
+    /// Where everything is in a window of this size. When that changes, what was held is let go:
+    /// the fingers are no longer on what they pressed.
+    fn place(&self, console: Console, window: (f32, f32), safe: [f32; 4]) -> Rc<Fitted> {
+        let [top, right, bottom, left] = safe;
+        let area = Rect::new(
+            left,
+            top,
+            (window.0 - left - right).max(1.0),
+            (window.1 - top - bottom).max(1.0),
+        );
+        let hold = match self.touch_buttons {
+            false => Hold::HandsOff,
+            true if area.width > area.height => Hold::Landscape,
+            true => Hold::Portrait,
+        };
+        let now = Some((area, hold, console, self.swapped.get()));
+        let mut placed = self.placed.borrow_mut();
+        if placed.window != now {
+            let layout = Layout::standard(console, hold, (area.width, area.height));
+            *placed = Placed {
+                window: now,
+                fitted: Rc::new(layout.fit(area)),
+            };
+            drop(placed);
+            self.fingers.borrow_mut().clear();
+            self.send();
+            return self.placed.borrow().fitted.clone();
+        }
+        placed.fitted.clone()
+    }
+
+    /// Which of the console's screens, from the top, is shown at a place.
+    fn shown_at(&self, part: Part) -> usize {
+        usize::from((part == Part::Second) != self.swapped.get())
+    }
+
+    /// Where the DS's touch screen is shown.
+    fn touch_screen(&self, fitted: &Fitted) -> Option<Rect> {
+        fitted.place(Part::Second)?;
+        [Part::Main, Part::Second]
+            .into_iter()
+            .find(|part| self.shown_at(*part) == 1)
+            .and_then(|part| fitted.place(part))
+    }
+
+    pub(crate) fn touch(&mut self, event: &TouchEvent) -> Then {
+        self.finger(event.id, event.phase, (event.window_x, event.window_y))
+    }
+
+    pub(crate) fn mouse(&mut self, phase: TouchPhase, at: (f32, f32)) -> Then {
+        self.finger(MOUSE, phase, at)
+    }
+
+    fn finger(&mut self, id: u64, phase: TouchPhase, at: (f32, f32)) -> Then {
+        if !self.runs() {
+            return Then::Nothing;
+        }
+        let fitted = self.placed.get_mut().fitted.clone();
+        let touch = self.touch_screen(&fitted);
+        let fingers = self.fingers.get_mut();
+        let mut tap = None;
+        match phase {
+            TouchPhase::Started => fingers.down(id, at, &fitted, touch),
+            TouchPhase::Moved => fingers.moved(id, at),
+            TouchPhase::Ended => tap = fingers.up(id, at, &fitted),
+            TouchPhase::Cancelled => fingers.cancel(id),
+        }
+        self.send();
+        match tap {
+            Some(Tap::Menu) => self.pause(),
+            Some(Tap::Swap) => self.swap(),
+            None => Then::Nothing,
+        }
+    }
+
+    /// Returns whether the key is one of the game's.
+    pub(crate) fn key(&mut self, input: &PhysicalInput) -> bool {
+        match input {
+            PhysicalInput::Key {
+                key, pressed, mods, ..
+            } => {
+                let Some(button) = button_of(*key) else {
+                    return false;
+                };
+                self.keys.retain(|held| *held != button);
+                // With one of these the key is a shortcut of the app or of the system.
+                let shortcut = mods.ctrl || mods.alt || mods.logo;
+                if *pressed && self.runs() && !shortcut {
+                    self.keys.push(button);
+                }
+                self.send();
+                self.runs()
+            }
+            PhysicalInput::FocusLost => {
+                self.keys.clear();
+                self.send();
+                false
+            }
+            PhysicalInput::Modifiers(_) => false,
+        }
+    }
+
+    fn let_go(&mut self) {
+        self.keys.clear();
+        self.fingers.get_mut().clear();
+        self.send();
+    }
+
+    /// Tells the game what is held, by all hands together.
+    fn send(&self) {
+        let placed = self.placed.borrow();
+        let touch = self.touch_screen(&placed.fitted);
+        let Held {
+            mut buttons,
+            stylus,
+        } = self.fingers.borrow().held(&placed.fitted, touch);
+        buttons.extend(&self.keys);
+        self.lights.show(&buttons);
+        let buttons = buttons
+            .into_iter()
+            .fold(Buttons::default(), |all, button| all | wire(button));
+        self.game.input(buttons, stylus);
+    }
+}
+
+impl Drop for Play {
+    fn drop(&mut self) {
+        platform::playing(false);
+    }
+}
+
+fn wire(button: Button) -> Buttons {
+    match button {
+        Button::A => Buttons::A,
+        Button::B => Buttons::B,
+        Button::X => Buttons::X,
+        Button::Y => Buttons::Y,
+        Button::L => Buttons::L,
+        Button::R => Buttons::R,
+        Button::Start => Buttons::START,
+        Button::Select => Buttons::SELECT,
+        Button::Up => Buttons::UP,
+        Button::Down => Buttons::DOWN,
+        Button::Left => Buttons::LEFT,
+        Button::Right => Buttons::RIGHT,
+    }
+}
+
+/// By where the key is, whatever is written on it: the hand rests at the same place on every
+/// keyboard. On a QWERTY one: X and Z are A and B, S and A are X and Y, W and Q are R and L.
+fn button_of(key: PhysicalKeyCode) -> Option<Button> {
+    use PhysicalKeyCode::*;
+    Some(match key {
+        ArrowUp => Button::Up,
+        ArrowDown => Button::Down,
+        ArrowLeft => Button::Left,
+        ArrowRight => Button::Right,
+        KeyX => Button::A,
+        KeyZ => Button::B,
+        KeyS => Button::X,
+        KeyA => Button::Y,
+        KeyQ => Button::L,
+        KeyW => Button::R,
+        Enter | NumpadEnter => Button::Start,
+        ShiftRight | Backspace => Button::Select,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests;

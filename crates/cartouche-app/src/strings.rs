@@ -24,6 +24,28 @@ pub const NO_PLAY_YET: &str = "Playing is not ready yet.";
 pub const NO_SAVES_YET: &str = "Earlier saves are not ready yet.";
 pub const NO_ADD_YET: &str = "Adding a game is not ready yet.";
 
+pub const PAUSED: &str = "Paused";
+pub const RESUME_GAME: &str = "Resume the game";
+pub const LEAVE_GAME: &str = "Leave";
+pub const BACK_TO_GAMES: &str = "Back to your games";
+pub const MENU: &str = "Menu";
+pub const SWAP_SCREENS: &str = "Swap the screens";
+pub const GAME_FAILED: &str = "This game did not start";
+pub const SAVE_FAILED: &str = "The game's save could not be written.";
+pub const START_BUTTON: &str = "Start";
+pub const SELECT_BUTTON: &str = "Select";
+
+pub const PLAY_MEASURE_FINGER: &str = "Keep a finger on the screen";
+pub const PLAY_MEASURE_NO_TOUCH: &str = "Lift your fingers, and wait";
+pub const PLAY_MEASURE_OVER: &str = "Something is drawn over the game";
+pub const PLAY_MEASURE_COLUMNS: [&str; 3] = ["Finger", "No touch", "Over"];
+pub const MEASURE_REPEATED: &str = "Same picture again";
+pub const MEASURE_CORE: &str = "Emulator, average";
+pub const MEASURE_CORE_MOST: &str = "Emulator, 95 in 100";
+pub const MEASURE_CORE_WORST: &str = "Emulator, worst";
+pub const MEASURE_SKIPPED: &str = "Not drawn, late";
+pub const MEASURE_CUTS: &str = "Sound cuts";
+
 pub const MEASURE_TITLE: &str = "Smoothness";
 pub const MEASURE_LOADING: &str = "Down, covers loading";
 pub const MEASURE_SEEN: &str = "Back up, covers seen";
@@ -73,12 +95,23 @@ pub fn measure_preparing(ready: usize, total: usize) -> String {
 
 /// What was measured, under the figures.
 pub fn measure_conditions(covers: usize, hz: f64, real_times: bool) -> String {
-    let source = if real_times {
+    format!(
+        "{covers} covers, screen at {hz:.0} Hz, {}",
+        times(real_times)
+    )
+}
+
+/// What the play screen measured on, under the figures.
+pub fn play_measure_conditions(hz: f64, real_times: bool) -> String {
+    format!("Screen at {hz:.0} Hz, {}", times(real_times))
+}
+
+fn times(real: bool) -> &'static str {
+    if real {
         "times given by the screen"
     } else {
         "times of drawing, not of the screen"
-    };
-    format!("{covers} covers, screen at {hz:.0} Hz, {source}")
+    }
 }
 
 pub fn milliseconds(ms: f64) -> String {

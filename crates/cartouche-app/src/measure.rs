@@ -21,6 +21,8 @@ pub struct Pass {
     /// Milliseconds.
     pub worst: f64,
     pub long_gaps: u32,
+    /// Images that showed the same picture of the game as the one before.
+    pub repeated: u32,
     /// The interface's own work on one image, at worst, in milliseconds.
     pub layout: f64,
     pub drawing: f64,
@@ -33,6 +35,9 @@ pub struct Pass {
 struct Images {
     drawn: Vec<Instant>,
     presented: Vec<Instant>,
+    /// The game's picture in the last image.
+    picture: Option<u64>,
+    repeated: u32,
     layout: f64,
     drawing: f64,
 }
@@ -41,6 +46,8 @@ struct Images {
 pub struct Recorder {
     images: Option<Images>,
     hz: Option<f64>,
+    /// How often the screen refreshes, and when it last did.
+    pub refreshed: Option<(f64, Instant)>,
 }
 
 impl Recorder {
@@ -63,6 +70,7 @@ impl Recorder {
             layout: images.layout,
             drawing: images.drawing,
             real_times,
+            repeated: images.repeated,
             ..pass
         })
     }
@@ -70,6 +78,7 @@ impl Recorder {
     pub fn encoded(&mut self, frame: &FrameEncoded) {
         if let Some(hz) = frame.refresh_hz().filter(|hz| *hz > 10.0) {
             self.hz = Some(hz);
+            self.refreshed = frame.started().map(|at| (hz, at)).or(self.refreshed);
         }
         let Some(images) = &mut self.images else {
             return;
@@ -78,6 +87,9 @@ impl Recorder {
             images.drawn.push(frame.started().unwrap_or(frame.at()));
             images.layout = images.layout.max(frame.update_ms().unwrap_or_default());
             images.drawing = images.drawing.max(frame.encode_ms().unwrap_or_default());
+            let picture = frame.sampled_surfaces().first().map(|s| s.frame_id);
+            images.repeated += u32::from(picture.is_some() && picture == images.picture);
+            images.picture = picture;
         }
     }
 

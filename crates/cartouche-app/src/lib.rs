@@ -13,18 +13,29 @@ mod theme;
 mod view;
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{App, AppSpec, ColorScheme, dirs::AppDirs};
 
 pub use home::{Source, State};
+pub use play::{Folders, Machine};
 
 /// Android has it in its manifest too; Linux shows it as the window's `app_id`.
 const APP_ID: &str = "org.cartouche.app";
 
 /// The app, not started: `run` opens its window, a test plays it without one.
 pub fn app(source: Source) -> App<State> {
+    started(source, None)
+}
+
+/// The same, which can play, and opens a game at once if it is given one.
+pub fn app_that_plays(source: Source, machine: Machine, game: Option<PathBuf>) -> App<State> {
+    started(source, Some((machine, game)))
+}
+
+fn started(source: Source, machine: Option<(Machine, Option<PathBuf>)>) -> App<State> {
     let recorder = Rc::new(RefCell::new(measure::Recorder::default()));
     let (encoded, presented) = (recorder.clone(), recorder.clone());
     let spec = AppSpec {
@@ -41,7 +52,13 @@ pub fn app(source: Source) -> App<State> {
             view::view,
         )
     };
-    spec.with_state(State::new(source, recorder))
+    let mut state = State::new(source, recorder);
+    if let Some((machine, game)) = machine {
+        state = state.with_machine(machine, game);
+    }
+    spec.with_state(state)
+        .on_visibility(State::seen)
+        .on_quit(State::quit)
         // The app is dark whatever the system is: Android would otherwise put dark icons on it.
         .color_scheme(ColorScheme::Dark)
         .on_frame_encoded(move |frame| encoded.borrow_mut().encoded(frame))
@@ -51,8 +68,22 @@ pub fn app(source: Source) -> App<State> {
 
 pub fn run() {
     rune::set_app_id(APP_ID);
+    let dirs = AppDirs::new(APP_ID);
+    let folder = |of: fn(&AppDirs) -> &std::path::Path| {
+        dirs.as_ref()
+            .map_or_else(|| std::env::temp_dir().join(APP_ID), |d| of(d).to_owned())
+    };
+    let data = folder(AppDirs::data);
+    let game = platform::game_to_open(&data);
+    let machine = Machine {
+        folders: Folders {
+            cores: platform::cores(),
+            data,
+        },
+        speakers: Some(platform::speakers()),
+        touch_buttons: platform::HAS_TOUCH,
+    };
     // Until the library is there (#9), the app shows invented games.
-    let cache =
-        AppDirs::new(APP_ID).map_or_else(std::env::temp_dir, |dirs| dirs.cache().to_path_buf());
-    app(Source::Invented { cache }).run();
+    let cache = folder(AppDirs::cache);
+    app_that_plays(Source::Invented { cache }, machine, game).run();
 }

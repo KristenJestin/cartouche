@@ -14,7 +14,7 @@ use crate::layout::{self, Grid, Layout, SHELF_HEAD, Shape};
 use crate::library::{Console, Game, Library};
 use crate::measure::Pass;
 use crate::theme::{colour, icon as icons, motion, size, type_};
-use crate::{invented, strings};
+use crate::{invented, play, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let accent = colour::accent();
@@ -54,6 +54,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Home => {}
         Screen::Search => root = root.child(search(s, &frame)),
         Screen::Measure(measure) => root = root.child(measured(s, measure, &frame)),
+        Screen::Play(play) => root = root.child(play::view::play(play, cx)),
     }
     if let Some(words) = s.notice {
         root = root.child(notice(words, safe, height));

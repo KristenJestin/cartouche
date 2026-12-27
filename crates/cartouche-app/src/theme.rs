@@ -20,6 +20,28 @@ pub(crate) mod colour {
     pub(crate) fn background() -> Color {
         Color::srgb(0x14120f)
     }
+    /// Around a game, darker than the rest.
+    pub(crate) fn game() -> Color {
+        Color::srgb(0x0b0a08)
+    }
+    /// Over a game that is paused.
+    pub(crate) fn veil() -> Color {
+        game().alpha(0.55)
+    }
+    /// A touch button: the game shows through.
+    pub(crate) fn touch() -> Color {
+        text().alpha(0.13)
+    }
+    /// Added to it under a finger.
+    pub(crate) fn touched() -> Color {
+        text().alpha(0.22)
+    }
+    pub(crate) fn touch_name() -> Color {
+        text().alpha(0.9)
+    }
+    pub(crate) fn touch_menu() -> Color {
+        accent().alpha(0.16)
+    }
     pub(crate) fn text() -> Color {
         Color::srgb(0xece5d8)
     }
@@ -74,6 +96,10 @@ pub(crate) mod type_ {
     pub(crate) const SHELF: TextStyle = figtree(17.0, 700.0, 24.0);
     pub(crate) const COUNT: TextStyle = figtree(14.0, 600.0, 20.0);
     pub(crate) const COVER: TextStyle = figtree(13.0, 600.0, 16.0);
+    /// The names on the touch buttons, for a scale of 1.
+    pub(crate) const TOUCH_FACE: TextStyle = figtree(18.0, 600.0, 18.0);
+    pub(crate) const TOUCH_SHOULDER: TextStyle = figtree(16.0, 600.0, 16.0);
+    pub(crate) const TOUCH_PILL: TextStyle = figtree(14.0, 600.0, 14.0);
     pub(crate) const FIGURE: TextStyle = figtree(20.0, 700.0, 26.0);
 }
 
@@ -113,6 +139,11 @@ pub(crate) mod size {
     pub(crate) const COVER_NAME_TOP: f32 = 6.0;
     /// Two lines.
     pub(crate) const COVER_NAME: f32 = 32.0;
+
+    pub(crate) const SHOULDER_RADIUS: f32 = 16.0;
+    pub(crate) const SHEET_RADIUS: f32 = 24.0;
+    /// A sheet does not take the whole width of a wide screen.
+    pub(crate) const SHEET: f32 = 420.0;
 
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;
@@ -167,6 +198,41 @@ pub(crate) mod icon {
     pub(crate) static CLOCK: Icon = line(
         "clock",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></g>"#,
+    );
+    pub(crate) static MENU: Icon = line(
+        "menu",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></g>"#,
+    );
+    pub(crate) static SWAP: Icon = line(
+        "swap",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 19V5M4 9l4-4 4 4M16 5v14M12 15l4 4 4-4"/></g>"#,
+    );
+    /// The d-pad's cross, 156 points wide in its mock-up.
+    pub(crate) static DPAD: Icon = Icon {
+        name: "dpad",
+        view: 156.0,
+        body: r#"<path fill="currentColor" d="M64 0h28a12 12 0 0 1 12 12v40h40a12 12 0 0 1 12 12v28a12 12 0 0 1-12 12h-40v40a12 12 0 0 1-12 12h-28a12 12 0 0 1-12-12v-40h-40a12 12 0 0 1-12-12v-28a12 12 0 0 1 12-12h40v-40a12 12 0 0 1 12-12z"/>"#,
+    };
+    const fn arrow(name: &'static str, body: &'static str) -> Icon {
+        Icon {
+            name,
+            view: 156.0,
+            body,
+        }
+    }
+    pub(crate) static UP: Icon =
+        arrow("up", r#"<path fill="currentColor" d="M78 16.6l7 9h-14z"/>"#);
+    pub(crate) static DOWN: Icon = arrow(
+        "down",
+        r#"<path fill="currentColor" d="M78 139.4l7-9h-14z"/>"#,
+    );
+    pub(crate) static LEFT: Icon = arrow(
+        "left",
+        r#"<path fill="currentColor" d="M16.6 78l9 7v-14z"/>"#,
+    );
+    pub(crate) static RIGHT: Icon = arrow(
+        "right",
+        r#"<path fill="currentColor" d="M139.4 78l-9 7v-14z"/>"#,
     );
     pub(crate) static PLAY: Icon = line(
         "play",

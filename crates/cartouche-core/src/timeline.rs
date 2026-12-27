@@ -346,6 +346,11 @@ impl Timeline {
         Ok(timeline)
     }
 
+    /// Where it was opened.
+    pub fn folder(&self) -> &Path {
+        &self.0.folder
+    }
+
     /// Every entry, the newest first.
     pub fn list(&self) -> Vec<Listed> {
         lock(&self.0.list).iter().rev().cloned().collect()

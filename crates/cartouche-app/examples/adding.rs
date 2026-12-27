@@ -179,6 +179,7 @@ fn main() {
     let now = std::time::SystemTime::now();
     let two_hours_ago = now - Duration::from_secs(2 * 3600);
     library.set_played(&here[0].1, two_hours_ago).unwrap();
+    library.write().unwrap();
     drop(library);
     let with_covers = move |request: &Request| {
         let (_, path) = request.path.split_once("/resources/roms/")?;

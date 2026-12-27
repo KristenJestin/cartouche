@@ -88,6 +88,16 @@ impl cartouche_library::Vault for NoVault {
     }
 }
 
+/// The program ends as it does for the player: what it still writes is waited for.
+impl Drop for Phone {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.app.update(State::quit);
+            self.screen.frame(1.0 / 60.0);
+        }
+    }
+}
+
 impl Phone {
     fn playing((name, script): (&str, &str), window: (f32, f32)) -> Phone {
         let mut phone = Phone::opening((name, script), window, window != DESKTOP);

@@ -94,6 +94,11 @@ pub(crate) struct State {
     failed: Vec<Error>,
     changed: bool,
     waker: Option<Waker>,
+    /// Those that write which game was played last.
+    writes_played: Vec<JoinHandle<()>>,
+    /// How long the disk takes to note that a game was played.
+    #[cfg(test)]
+    pub slow_disk: Duration,
 }
 
 struct Shared {
@@ -498,13 +503,34 @@ impl Games {
         self.0.pages.is_old();
     }
 
-    /// Remembers that a game was played until now, on a thread to wait for when the app ends.
-    pub(crate) fn was_played(&self, key: Key) -> Option<JoinHandle<()>> {
-        let library = self.state().library.clone()?;
-        Some(thread::spawn(move || {
-            // Only the order of the home depends on it.
-            let _ = library.set_played(&key, SystemTime::now());
-        }))
+    /// Remembers that a game was played until now. The home knows it at once; the disk is written on
+    /// a thread, which [`Games::played_is_written`] waits for.
+    pub(crate) fn was_played(&self, key: Key) {
+        let Some(library) = self.state().library.clone() else {
+            return;
+        };
+        // One the library does not know has nothing to resume.
+        if library.set_played(&key, SystemTime::now()).is_err() {
+            return;
+        }
+        let mut state = self.state();
+        #[cfg(test)]
+        let slow_disk = state.slow_disk;
+        state.writes_played.retain(|write| !write.is_finished());
+        state.writes_played.push(thread::spawn(move || {
+            #[cfg(test)]
+            thread::sleep(slow_disk);
+            // Only the order of the home depends on it, and whatever is written next holds it too.
+            let _ = library.write();
+        }));
+    }
+
+    /// Before the program ends: the next launch must find which game to resume.
+    pub(crate) fn played_is_written(&self) {
+        let writes = std::mem::take(&mut self.state().writes_played);
+        for write in writes {
+            let _ = write.join();
+        }
     }
 
     /// Copies the files the player picked, one after the other, after those already waiting.

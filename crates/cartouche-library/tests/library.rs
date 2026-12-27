@@ -358,6 +358,7 @@ fn without_network_the_games_and_their_covers_stay() {
         library
             .set_played(&key, UNIX_EPOCH + Duration::from_secs(1_700_000_000))
             .unwrap();
+        library.write().unwrap();
     }
     *source.offline.lock().unwrap() = true;
     let library = Library::open(folder.path()).unwrap();
@@ -687,6 +688,7 @@ fn lived_in(folder: &Path, source: &Arc<Fake>) -> (Key, Key) {
     library
         .set_played(&played, UNIX_EPOCH + Duration::from_secs(1000))
         .unwrap();
+    library.write().unwrap();
     source.cut(150_000);
     assert_eq!(
         library.download(source.clone(), &half).wait(),

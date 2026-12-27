@@ -456,14 +456,24 @@ impl Library {
         }
     }
 
-    /// Remembers that a game was played. It writes a small file: not from the thread of the
-    /// interface.
+    /// Remembers that a game was played, in the memory only: [`Library::games`] says it at once,
+    /// and [`Library::write`] keeps it for the next time.
     pub fn set_played(&self, key: &Key, when: SystemTime) -> Result<(), Error> {
         let since = when.duration_since(UNIX_EPOCH).unwrap_or_default();
         self.state().entry(key).ok_or(Error::NotFound)?.last_played = Some(since.as_secs());
-        self.write()?;
         self.changed();
         Ok(())
+    }
+
+    /// Writes what is known of the games. It waits for the disk: not from the thread of the
+    /// interface.
+    pub fn write(&self) -> Result<(), Error> {
+        let _writing = lock(&self.0.writing);
+        let index = Index {
+            games: self.state().entries.clone(),
+        };
+        let bytes = serde_json::to_vec(&index).map_err(|_| Error::Disk(io::ErrorKind::Other))?;
+        Ok(disk::write_atomic(&self.0.folder.join(INDEX), &bytes)?)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -475,15 +485,6 @@ impl Library {
         if let Some(call) = call {
             call();
         }
-    }
-
-    fn write(&self) -> Result<(), Error> {
-        let _writing = lock(&self.0.writing);
-        let index = Index {
-            games: self.state().entries.clone(),
-        };
-        let bytes = serde_json::to_vec(&index).map_err(|_| Error::Disk(io::ErrorKind::Other))?;
-        Ok(disk::write_atomic(&self.0.folder.join(INDEX), &bytes)?)
     }
 
     fn game_file(&self, local: &Local) -> PathBuf {

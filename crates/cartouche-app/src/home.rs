@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use cartouche_input::Store;
@@ -364,24 +363,25 @@ impl State {
         tx.set_keep_awake(false);
     }
 
-    /// The program ends: the game's save must be on the disk before.
+    /// The program ends: the game's save, and that it was played, must be on the disk before.
     pub(crate) fn quit(&mut self, _: &mut Tx) {
         if matches!(self.screen, Screen::Play(_)) {
-            let written = self.was_played();
+            self.was_played();
             self.screen = Screen::Home;
-            if let Some(written) = written {
-                let _ = written.join();
-            }
+        }
+        // A game left just before may still be on its way to the disk.
+        if let Some(games) = &self.games {
+            games.played_is_written();
         }
     }
 
     /// The game of the library that is played was, until now: the home resumes the last one.
-    fn was_played(&self) -> Option<JoinHandle<()>> {
-        match (&self.screen, &self.games, self.played_key) {
-            (Screen::Play(play), Some(games), Some(key)) if play.has_started() => {
-                games.was_played(key)
-            }
-            _ => None,
+    fn was_played(&self) {
+        if let (Screen::Play(play), Some(games), Some(key)) =
+            (&self.screen, &self.games, self.played_key)
+            && play.has_started()
+        {
+            games.was_played(key);
         }
     }
 
@@ -390,7 +390,7 @@ impl State {
         match &self.games {
             Some(games) if seen => games.is_back(),
             // The program may be killed from now on.
-            _ => drop(self.was_played()),
+            _ => self.was_played(),
         }
         if let Screen::Play(play) = &mut self.screen {
             play.seen(seen);

@@ -154,8 +154,18 @@ impl Phone {
             self.back();
         }
         self.screen.click("leave-game");
-        self.until("the home", |phone| phone.play().is_none());
+        self.until("the home", |phone| {
+            phone.play().is_none() && phone.home_is_up_to_date()
+        });
         self.rests();
+    }
+
+    /// The home shows what the library knows: its list is made on a thread.
+    fn home_is_up_to_date(&self) -> bool {
+        let known = self.games().state().library.as_ref().unwrap().games();
+        let shown = self.screen.state.library.as_ref().unwrap();
+        let shown = shown.games().iter().map(|g| (g.key, g.last_played));
+        shown.eq(known.iter().map(|g| (Some(g.key), g.last_played)))
     }
 
     fn timeline_here(&self) -> Timeline {
@@ -636,6 +646,35 @@ fn a_game_with_only_snapshots_waits_for_the_save_of_the_server() {
     is_back(&server);
 }
 
+// Where the player left.
+
+/// As a computer whose disk is slow, played for the first time.
+fn left_on_a_slow_disk(device: &Device) -> Phone {
+    let mut phone = device.opens(QUIET);
+    phone.games().state().slow_disk = Duration::from_millis(500);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    phone
+}
+
+#[test]
+fn resume_is_there_after_a_game_was_left_though_the_disk_is_slow() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let phone = left_on_a_slow_disk(&device);
+    assert!(phone.shows("resume"));
+}
+
+#[test]
+fn resume_is_there_when_the_app_opens_again_though_it_was_closed_just_after_the_game() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    drop(left_on_a_slow_disk(&device));
+    let phone = device.opens(QUIET);
+    assert!(phone.shows("resume"));
+}
+
 // A program that dies.
 
 #[test]
@@ -680,6 +719,8 @@ fn a_save_accepted_over_the_game_is_where_it_starts_after_a_crash() {
     phone.until_it_plays();
     has_weeks(&server, 2);
     phone.seen(false);
+    // An app is killed long after it left the screen, not while it writes that it was played.
+    phone.games().played_is_written();
     phone.seen(true);
     phone.is_offered();
     phone.answers(TAKE);

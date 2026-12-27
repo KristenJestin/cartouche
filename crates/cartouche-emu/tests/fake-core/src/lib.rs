@@ -5,7 +5,9 @@
 //! - `save=N`: N bytes of save memory, 0xFF at first;
 //! - `room=N`: until the first frame, or a state, says how much that is, the save memory is N bytes,
 //!   as mGBA's is before it knows the game;
-//! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
+//! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save,
+//!   over and over, with another value each time; `write=held`: so does every frame with a button
+//!   held;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
 //! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
@@ -38,6 +40,7 @@ struct Fake {
     /// The size of the save, while the memory is still larger.
     real_size: Option<usize>,
     write: std::ops::Range<u32>,
+    write_held: bool,
     ds: bool,
     wide: bool,
     scene: bool,
@@ -140,6 +143,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         save: Vec::new(),
         real_size: None,
         write: 0..0,
+        write_held: false,
         ds: false,
         wide: false,
         scene: false,
@@ -196,6 +200,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     fake.real_size = Some(fake.save.len());
                     fake.save.resize(n.parse().unwrap(), 0xff);
                 }
+                ("write", "held") => fake.write_held = true,
                 ("write", range) => {
                     let (from, to) = range.split_once('-').unwrap();
                     fake.write = from.parse().unwrap()..to.parse().unwrap();
@@ -238,12 +243,13 @@ pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
 pub extern "C" fn retro_run() {
     with(|fake| unsafe {
         fake.know_the_size();
-        if fake.write.contains(&fake.frame) {
-            let at = (fake.frame - fake.write.start) as usize % fake.save.len();
-            fake.save[at] = 0x5a;
+        let ask = fake.input.unwrap();
+        if fake.write.contains(&fake.frame) || fake.write_held && ask(0, 1, 0, 256) != 0 {
+            let since = (fake.frame - fake.write.start) as usize;
+            let (pass, at) = (since / fake.save.len(), since % fake.save.len());
+            fake.save[at] = 0x5a ^ pass as u8;
         }
 
-        let ask = fake.input.unwrap();
         let input = [
             ask(0, 1, 0, 256),
             ask(0, 6, 0, 0),

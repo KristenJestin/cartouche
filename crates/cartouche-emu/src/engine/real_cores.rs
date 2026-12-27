@@ -462,7 +462,7 @@ fn the_pinned_cores_finish_on_leaving_a_save_made_after_a_state() {
         assert!(there.reds.try_iter().next().is_none(), "a picture");
         let back = there.engine.state().unwrap();
         let differ = back.data.iter().zip(&left.data).filter(|(a, b)| a != b);
-        println!("{name}: {} bytes of the state differ", differ.count());
+        assert_eq!(differ.count(), 0, "{name}");
         // And it plays on.
         assert_eq!(there.play(None).1[0], 0xa5, "{name}");
         drop(there);

@@ -63,6 +63,8 @@ pub(crate) struct Play {
     title: String,
     game: Game,
     console: Option<Console>,
+    /// Why it did not start.
+    failure: Option<String>,
     screens: Screens,
     sound: Option<Keeper>,
     computed: Computed,
@@ -142,6 +144,7 @@ impl Play {
                 waker,
             ),
             console: None,
+            failure: None,
             screens,
             sound,
             computed,
@@ -268,10 +271,17 @@ impl Play {
                 self.console = Some(console);
                 return Then::Redraw;
             }
+            Step::Failed(error) if self.failure.is_none() => {
+                self.failure = Some(error);
+                return Then::Redraw;
+            }
             _ => {}
         }
         if let Some((hz, at)) = self.recorder.borrow().refreshed {
             self.game.display(hz, at);
+        }
+        if platform::called() && self.pause() == Then::Redraw {
+            return Then::Redraw;
         }
         self.poll_measure(now)
     }
@@ -282,11 +292,8 @@ impl Play {
     }
 
     /// Why the game did not start.
-    pub(crate) fn failure(&self) -> Option<String> {
-        match self.game.step() {
-            Step::Failed(error) => Some(error),
-            _ => None,
-        }
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
     }
 
     fn poll_measure(&mut self, now: f64) -> Then {
@@ -504,3 +511,6 @@ fn button_of(key: PhysicalKeyCode) -> Option<Button> {
         _ => return None,
     })
 }
+
+#[cfg(test)]
+mod tests;

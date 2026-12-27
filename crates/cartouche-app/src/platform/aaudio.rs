@@ -5,6 +5,7 @@ use ndk::audio::{
     AudioSharingMode, AudioStream, AudioStreamBuilder, AudioStreamState, AudioUsage,
 };
 
+use super::around::outputs;
 use crate::play::sound::{Pipe, Speaker, Speakers};
 
 pub(crate) struct Phone;
@@ -17,6 +18,7 @@ impl Speakers for Phone {
         } else {
             AudioPerformanceMode::None
         };
+        let outputs = outputs();
         let (pulls, lost) = (pipe.clone(), pipe.clone());
         let stream = AudioStreamBuilder::new()
             .map_err(text)?
@@ -39,22 +41,27 @@ impl Speakers for Phone {
             .open_stream()
             .map_err(text)?;
         stream.request_start().map_err(text)?;
-        Ok(Box::new(Open(stream)))
+        Ok(Box::new(Open { stream, outputs }))
     }
 }
 
-struct Open(AudioStream);
+struct Open {
+    stream: AudioStream,
+    /// How often the phone's outputs had changed when it opened.
+    outputs: u32,
+}
 
 impl Speaker for Open {
     fn rate(&self) -> u32 {
-        u32::try_from(self.0.sample_rate()).unwrap_or(0)
+        u32::try_from(self.stream.sample_rate()).unwrap_or(0)
     }
 
     fn burst(&self) -> u32 {
-        u32::try_from(self.0.frames_per_burst()).unwrap_or(0)
+        u32::try_from(self.stream.frames_per_burst()).unwrap_or(0)
     }
 
     fn is_lost(&self) -> bool {
-        self.0.state() == AudioStreamState::Disconnected
+        // A stream may stay on the phone's speaker when a headset arrives.
+        self.stream.state() == AudioStreamState::Disconnected || self.outputs != outputs()
     }
 }

@@ -60,6 +60,11 @@ impl Computed {
     pub fn stop(&self) -> Vec<Took> {
         lock(&self.0).take().unwrap_or_default()
     }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        lock(&self.0).as_ref().map_or(0, Vec::len)
+    }
 }
 
 pub struct ToDevice {

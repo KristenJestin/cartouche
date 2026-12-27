@@ -83,7 +83,7 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
     }
 
     if let Some(error) = play.failure() {
-        return screen.child(over(window, failed(&error)));
+        return screen.child(over(window, failed(error)));
     }
     match &play.mode {
         Mode::Playing => screen,

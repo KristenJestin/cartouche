@@ -129,8 +129,6 @@ pub(crate) fn speakers() -> Arc<dyn Speakers> {
     Arc::new(Phone)
 }
 
-pub(crate) fn playing(_on: bool) {}
-
 type Manager = *mut c_void;
 type Session = *mut c_void;
 
@@ -141,6 +139,9 @@ struct Hint {
     report: unsafe extern "C" fn(Session, i64) -> i32,
     close: unsafe extern "C" fn(Session),
 }
+
+// Safety: a session may be used from any thread, one at a time.
+unsafe impl Send for Hint {}
 
 /// A frame starts a quarter of a refresh after the screen's: this is what is left of 1/60 s.
 const BUDGET: Duration = Duration::from_micros(12_500);

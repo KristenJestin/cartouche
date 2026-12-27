@@ -38,6 +38,11 @@ pub(crate) fn game_to_open(_: &Path) -> Option<PathBuf> {
 /// Hides what the system draws around a game. A window on a computer has nothing of the kind.
 pub(crate) fn playing(_: bool) {}
 
+/// Whether somebody called since the last time this was asked.
+pub(crate) fn called() -> bool {
+    false
+}
+
 /// The thread a game runs on, on which the system is asked for nothing.
 pub(crate) struct GameThread;
 

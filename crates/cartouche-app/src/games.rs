@@ -502,8 +502,14 @@ impl Games {
     pub(crate) fn was_played(&self, key: Key) -> Option<JoinHandle<()>> {
         let library = self.state().library.clone()?;
         Some(thread::spawn(move || {
+            let start = Instant::now();
             // Only the order of the home depends on it.
-            let _ = library.set_played(&key, SystemTime::now());
+            let result = library.set_played(&key, SystemTime::now());
+            eprintln!(
+                "DIAG {:?} played: {result:?} in {:?}",
+                SystemTime::now(),
+                start.elapsed()
+            );
         }))
     }
 

@@ -11,11 +11,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     part.push(".");
     part.push(PART);
     let part = PathBuf::from(part);
-    let mut file = File::create(&part)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    rename(&part, path)
+    let start = std::time::Instant::now();
+    let written = File::create(&part).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    let synced = start.elapsed();
+    let renamed = written.and_then(|()| rename(&part, path));
+    eprintln!(
+        "DIAG {:?} {:?}: {renamed:?}, synced after {synced:?}, renamed after {:?}",
+        std::time::SystemTime::now(),
+        path.file_name(),
+        start.elapsed()
+    );
+    renamed
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {

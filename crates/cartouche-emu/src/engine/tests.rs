@@ -706,13 +706,23 @@ mod player {
         assert!(device.log().contains("input 256 pointer "));
     }
 
-    /// An output that does something at its first picture.
-    struct AtFirstPicture<F>(Option<F>);
+    /// An output that does something at its first picture. What that holds is dropped with the
+    /// output, once the game is closed, and not as soon as it is done.
+    struct AtFirstPicture<F> {
+        f: F,
+        done: bool,
+    }
 
-    impl<F: FnOnce() + Send + 'static> Output for AtFirstPicture<F> {
+    impl<F: FnMut() + Send + 'static> AtFirstPicture<F> {
+        fn new(f: F) -> Self {
+            AtFirstPicture { f, done: false }
+        }
+    }
+
+    impl<F: FnMut() + Send + 'static> Output for AtFirstPicture<F> {
         fn frame(&mut self, _: Vec<Picture>) {
-            if let Some(f) = self.0.take() {
-                f();
+            if !std::mem::replace(&mut self.done, true) {
+                (self.f)();
             }
         }
         fn sound(&mut self, _: &[i16], _: f64) {}
@@ -726,10 +736,10 @@ mod player {
         let device = Device::new();
         let setup = device.game("a.nds", "save=8\nwrite=0-8\nscreen=ds");
         let (tell, told) = mpsc::channel();
-        let output = AtFirstPicture(Some(move || {
+        let output = AtFirstPicture::new(move || {
             tell.send(()).unwrap();
             panic!("made up by the test");
-        }));
+        });
         let player = Player::start(setup, output).unwrap();
         // Not before: a stop asked before the first picture is an ordinary stop.
         told.recv().unwrap();
@@ -743,10 +753,10 @@ mod player {
         let device = Device::new();
         let (give, given) = mpsc::channel::<Player>();
         let (tell, told) = mpsc::channel();
-        let output = AtFirstPicture(Some(move || {
+        let output = AtFirstPicture::new(move || {
             let player = given.recv().unwrap();
             let _ = tell.send((player.pause(), player.stop()));
-        }));
+        });
         give.send(Player::start(device.game("a.gba", ""), output).unwrap())
             .unwrap();
         let answers = told.recv().unwrap();
@@ -754,8 +764,10 @@ mod player {
             answers,
             (Err(Error::FromOutput), Err(Error::FromOutput))
         ));
-        // It stopped all the same: its channel closes with its output.
+        // It stopped all the same: its channel closes with its output, after the core. The folder
+        // must not go away before: the fake core still writes its log there, and aborts if it cannot.
         assert!(told.recv().is_err());
+        assert!(device.log().ends_with("unload\ndeinit\n"));
     }
 
     #[test]

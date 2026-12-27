@@ -14,6 +14,7 @@ use crate::layout::{self, Grid, Layout, SHELF_HEAD, Shape};
 use crate::library::{Console, Game, Library};
 use crate::measure::Pass;
 use crate::theme::{colour, icon as icons, motion, size, type_};
+use crate::update::{Step, Updates};
 use crate::{invented, play, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -31,13 +32,18 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let layout = Layout::new(window, has_card);
     let whole_grid = layout.whole_grid(window.0);
     s.layout.set(Some((layout, whole_grid)));
+    let update = s.updates.as_ref().and_then(update_line);
+    let mut bottom_room = bottom.max(cx.keyboard_inset()) + size::MARGIN;
+    if update.is_some() {
+        bottom_room += size::BUTTON + size::MARGIN;
+    }
     let frame = Frame {
         layout,
         whole_grid,
         window,
         scale: cx.env().scale,
-        // A list goes under the system's bar at the bottom, and ends above it.
-        bottom: bottom.max(cx.keyboard_inset()) + size::MARGIN,
+        // A list goes under the system's bar and the update's line at the bottom, and ends above.
+        bottom: bottom_room,
     };
 
     let mut root = col()
@@ -58,6 +64,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(words) = s.notice {
         root = root.child(notice(words, safe, height));
+    } else if let (Screen::Home, Some(line)) = (&s.screen, update) {
+        root = root.child(
+            // Over the shelves: beside them, the buttons of the card must stay free.
+            at_the_bottom("update-place", size::BUTTON, safe, height)
+                .pl(left + window.0 - frame.layout.shelves)
+                .pr(right)
+                .child(line),
+        );
     }
     root
 }
@@ -78,7 +92,10 @@ fn home(s: &State, frame: &Frame, now: SystemTime) -> El {
         return screen.child(top_bar());
     };
     if library.games().is_empty() {
-        return screen.child(top_bar()).child(empty());
+        return screen
+            .child(top_bar())
+            .child(empty())
+            .children(s.updates.as_ref().map(|u| betas(u).mb(frame.bottom)));
     }
     let layout = frame.layout;
     let card = library.last_played().map(|game| card(s, game, frame, now));
@@ -89,6 +106,7 @@ fn home(s: &State, frame: &Frame, now: SystemTime) -> El {
         } else {
             content.children(above).children(shelves(s, library, frame))
         };
+        content = content.children(s.updates.as_ref().map(betas));
         col()
             .key(HOME)
             .w(layout.shelves)
@@ -702,15 +720,20 @@ fn results(down: &Option<Pass>, up: &Option<Pass>, frame: &Frame) -> El {
         )
 }
 
-/// A line at the bottom, for a moment.
-fn notice(words: &'static str, [_, _, bottom, _]: [f32; 4], height: f32) -> El {
+/// Where a line floats, above the system's bar.
+fn at_the_bottom(key: &'static str, line: f32, [_, _, bottom, _]: [f32; 4], height: f32) -> El {
     row()
-        .key("notice-place")
-        .absolute(0.0, height - bottom - size::MARGIN - size::TOUCH)
+        .key(key)
+        .absolute(0.0, height - bottom - size::MARGIN - line)
         .w_full()
         .justify_center()
-        .inert()
         .transition(motion::rise())
+}
+
+/// A line at the bottom, for a moment.
+fn notice(words: &'static str, safe: [f32; 4], height: f32) -> El {
+    at_the_bottom("notice-place", size::TOUCH, safe, height)
+        .inert()
         .child(
             row()
                 .key("notice")
@@ -720,5 +743,101 @@ fn notice(words: &'static str, [_, _, bottom, _]: [f32; 4], height: f32) -> El {
                 .items_center()
                 .fill(colour::text())
                 .child(text(words).font(type_::COUNT).color(colour::background())),
+        )
+}
+
+/// What the player is told of a newer version, if there is one, with what they can do about it.
+fn update_line(updates: &Updates) -> Option<El> {
+    let (words, action) = match updates.step() {
+        Step::UpToDate => return None,
+        Step::Offered(version) => (
+            strings::update_offered(version),
+            Some(strings::UPDATE_INSTALL),
+        ),
+        Step::Downloading(_, percent) => (strings::update_downloading(percent), None),
+        Step::Installing(version) => (strings::update_installing(version), None),
+        Step::Failed(_) => (
+            strings::UPDATE_FAILED.to_owned(),
+            Some(strings::UPDATE_RETRY),
+        ),
+    };
+    let install = |name: &'static str| {
+        let updates = updates.clone();
+        el().key("update-install")
+            .role("button")
+            .label(name)
+            .focusable(true)
+            .h(size::TOUCH)
+            .px(size::CARD_PADDING)
+            .mr(size::PILL_EDGE)
+            .radius(size::TOUCH / 2.0)
+            .center()
+            .fill(colour::accent())
+            .press_fill(colour::accent_pressed())
+            .press_scale(motion::PRESSED)
+            .on_press(move |_: &mut State| updates.install())
+            .child(text(name).font(type_::COUNT).color(colour::on_accent()))
+    };
+    let line = row()
+        .key("update")
+        .h(size::BUTTON)
+        .pl(size::MARGIN)
+        .gap(size::BUTTON_GAP)
+        .radius(size::BUTTON / 2.0)
+        .items_center()
+        .fill(colour::raised())
+        .motion(motion::MOVE)
+        .child(text(words).font(type_::COUNT).color(colour::text()));
+    Some(match action {
+        Some(name) => line.child(install(name)),
+        None => line.pr(size::MARGIN),
+    })
+}
+
+/// The switch at the end of the home, until the app has settings.
+fn betas(updates: &Updates) -> El {
+    let on = updates.betas();
+    let updates = updates.clone();
+    let (track, knob) = if on {
+        (colour::accent(), colour::on_accent())
+    } else {
+        (colour::raised(), colour::dim())
+    };
+    let edge = (size::SWITCH_HEIGHT - size::SWITCH_KNOB) / 2.0;
+    let mut switch = row()
+        .size(size::SWITCH_WIDTH, size::SWITCH_HEIGHT)
+        .radius(size::SWITCH_HEIGHT / 2.0)
+        .px(edge)
+        .items_center()
+        .fill(track)
+        .motion(motion::MOVE);
+    if on {
+        switch = switch.justify_end();
+    }
+    row()
+        .key("betas")
+        .role("switch")
+        .label(strings::GET_THE_BETAS)
+        .checked(on)
+        .focusable(true)
+        .w_full()
+        .h(size::TOUCH)
+        .mt(size::SHELF_TOP)
+        .px(size::MARGIN)
+        .items_center()
+        .justify_between()
+        .on_press(move |_: &mut State| updates.set_betas(!on))
+        .child(
+            text(strings::GET_THE_BETAS)
+                .font(type_::BODY)
+                .color(colour::dim()),
+        )
+        .child(
+            switch.child(
+                el().key("knob")
+                    .size(size::SWITCH_KNOB, size::SWITCH_KNOB)
+                    .radius(size::SWITCH_KNOB / 2.0)
+                    .fill(knob),
+            ),
         )
 }

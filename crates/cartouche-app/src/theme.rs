@@ -144,6 +144,11 @@ pub(crate) mod size {
     pub(crate) const SHEET_RADIUS: f32 = 24.0;
     /// A sheet does not take the whole width of a wide screen.
     pub(crate) const SHEET: f32 = 420.0;
+    /// Between a button and the end of the line it is in.
+    pub(crate) const PILL_EDGE: f32 = 2.0;
+    pub(crate) const SWITCH_WIDTH: f32 = 44.0;
+    pub(crate) const SWITCH_HEIGHT: f32 = 26.0;
+    pub(crate) const SWITCH_KNOB: f32 = 18.0;
 
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;

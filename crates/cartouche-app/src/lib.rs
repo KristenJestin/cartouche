@@ -10,6 +10,7 @@ mod platform;
 pub mod play;
 pub mod strings;
 mod theme;
+pub mod update;
 mod view;
 
 use std::cell::RefCell;
@@ -21,21 +22,36 @@ use rune::{App, AppSpec, ColorScheme, dirs::AppDirs};
 
 pub use home::{Source, State};
 pub use play::{Folders, Machine};
+use update::Updates;
 
 /// Android has it in its manifest too; Linux shows it as the window's `app_id`.
 const APP_ID: &str = "org.cartouche.app";
 
 /// The app, not started: `run` opens its window, a test plays it without one.
 pub fn app(source: Source) -> App<State> {
-    started(source, None)
+    app_with(source, None)
+}
+
+/// The same, which says when a newer version is out. Not on a computer, nor in a local build.
+pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
+    started(source, updates, None)
 }
 
 /// The same, which can play, and opens a game at once if it is given one.
-pub fn app_that_plays(source: Source, machine: Machine, game: Option<PathBuf>) -> App<State> {
-    started(source, Some((machine, game)))
+pub fn app_that_plays(
+    source: Source,
+    updates: Option<Updates>,
+    machine: Machine,
+    game: Option<PathBuf>,
+) -> App<State> {
+    started(source, updates, Some((machine, game)))
 }
 
-fn started(source: Source, machine: Option<(Machine, Option<PathBuf>)>) -> App<State> {
+fn started(
+    source: Source,
+    updates: Option<Updates>,
+    machine: Option<(Machine, Option<PathBuf>)>,
+) -> App<State> {
     let recorder = Rc::new(RefCell::new(measure::Recorder::default()));
     let (encoded, presented) = (recorder.clone(), recorder.clone());
     let spec = AppSpec {
@@ -52,7 +68,7 @@ fn started(source: Source, machine: Option<(Machine, Option<PathBuf>)>) -> App<S
             view::view,
         )
     };
-    let mut state = State::new(source, recorder);
+    let mut state = State::new(source, recorder, updates);
     if let Some((machine, game)) = machine {
         state = state.with_machine(machine, game);
     }
@@ -85,5 +101,9 @@ pub fn run() {
     };
     // Until the library is there (#9), the app shows invented games.
     let cache = folder(AppDirs::cache);
-    app_that_plays(Source::Invented { cache }, machine, game).run();
+    let updates = platform::updates();
+    if let Some(updates) = &updates {
+        updates.start();
+    }
+    app_that_plays(Source::Invented { cache }, updates, machine, game).run();
 }

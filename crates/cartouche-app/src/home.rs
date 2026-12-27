@@ -17,6 +17,7 @@ use crate::measure::{self, Pass, Recorder};
 use crate::play::{self, Machine, Play, Then};
 use crate::strings;
 use crate::theme::motion;
+use crate::update::Updates;
 
 /// The scrolling lists, by their name on the screen.
 pub(crate) const HOME: &str = "home";
@@ -91,6 +92,8 @@ pub struct State {
 
     pub(crate) notice: Option<&'static str>,
     notice_until: f64,
+    /// None where the app does not update itself: on a computer, or in a local build.
+    pub(crate) updates: Option<Updates>,
 
     /// How many times in a row the app's name was pressed, and when it last was.
     name_presses: (u32, f64),
@@ -135,7 +138,11 @@ impl<P: Copy> Placed<P> {
 }
 
 impl State {
-    pub(crate) fn new(source: Source, recorder: Rc<RefCell<Recorder>>) -> Self {
+    pub(crate) fn new(
+        source: Source,
+        recorder: Rc<RefCell<Recorder>>,
+        updates: Option<Updates>,
+    ) -> Self {
         let library = match &source {
             Source::Library(library) => Some(Rc::new(library.clone())),
             _ => None,
@@ -155,6 +162,7 @@ impl State {
             searched: String::new(),
             notice: None,
             notice_until: 0.0,
+            updates,
             name_presses: (0, 0.0),
             measured_end: 0.0,
             many: None,
@@ -180,8 +188,16 @@ impl State {
         self.screen = Screen::Home;
         let play = Play::new(file, machine, waker.clone(), self.recorder.clone());
         self.screen = Screen::Play(Box::new(play));
+        self.tell_updates(true);
         tx.set_keep_awake(true);
         tx.focus_when_shown(play::view::PLAY, false);
+    }
+
+    /// A new version is never installed over a game being played.
+    fn tell_updates(&self, playing: bool) {
+        if let Some(updates) = &self.updates {
+            updates.set_playing(playing);
+        }
     }
 
     pub(crate) fn plays(&self) -> bool {
@@ -224,6 +240,7 @@ impl State {
         if let Screen::Play(play) = &self.screen {
             let failed = play.save_failed();
             self.screen = Screen::Home;
+            self.tell_updates(false);
             tx.set_keep_awake(false);
             if failed {
                 self.say(strings::SAVE_FAILED, tx);
@@ -270,6 +287,9 @@ impl State {
     pub(crate) fn setup(&mut self, waker: Waker) {
         self.covers = Some(Rc::new(Covers::new(waker.clone())));
         self.waker = Some(waker.clone());
+        if let Some(updates) = &self.updates {
+            updates.set_waker(waker.clone());
+        }
         let into = self.arriving.clone();
         match &self.source {
             Source::Library(_) => {}
@@ -295,7 +315,7 @@ impl State {
 
     /// Called at each image; returns whether the view changed.
     pub(crate) fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let mut changed = false;
+        let mut changed = self.updates.as_ref().is_some_and(Updates::take_changed);
         if let Some(library) = take(&self.arriving) {
             self.library = Some(Rc::new(library));
             self.search();

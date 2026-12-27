@@ -20,8 +20,16 @@ cartouche-core.workspace = true
 cartouche-emu = { path = "../cartouche-emu" }
 # jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
 rune = { workspace = true, features = ["jpeg-encode", "svg-text"] }
+# The updates (`src/update`): GitHub's list of releases, the download and its sum.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# ring: ureq's own choice, aws-lc, is a large C library that every system would have to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
 # AAudio, Android's sound, and the hint that keeps its processor fast enough for the game.
 ndk = { version = "0.9", default-features = false, features = ["audio", "api-level-28"] }
 libc = "0.2"
@@ -35,3 +43,4 @@ tempfile = "3"
 manifest = "android/AndroidManifest.xml"
 lib_name = "cartouche_app"
 min_sdk = 28
+sources = ["android/src"]

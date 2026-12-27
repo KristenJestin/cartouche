@@ -811,10 +811,21 @@ fn what_was_made_for_an_account_is_not_sent_to_another() {
 #[test]
 fn a_run_for_the_account_before_says_and_sends_nothing_to_the_next() {
     let (first, second) = (server_with(QUIET), server_with(QUIET));
-    first.has_save(3, 7, "Comet Drift.srm", &there(1));
+    has_weeks(&first, 10);
     let device = Device::of(&first, "phone");
     let mut phone = device.opens(QUIET);
-    let gate = Gate::on(&first);
+    // Its newest save is here long before that run ends.
+    let gate = Gate(Arc::new(AtomicBool::new(false)));
+    let is_open = gate.0.clone();
+    first.instead(move |request| {
+        while request.path.contains("/saves") && !is_open.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if request.path.contains("/content") {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    });
     phone.opens_the_game();
     phone.until("it says that it looks", |phone| phone.shows(WITHOUT));
     phone.answers(WITHOUT);

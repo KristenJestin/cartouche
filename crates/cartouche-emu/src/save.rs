@@ -251,6 +251,9 @@ pub(crate) struct Keeper {
     /// What `<save>` holds, as the memory looks. Empty when it holds nothing.
     finished: Vec<u8>,
     seen: Vec<u8>,
+    /// The save the game was given, for as long as it changed nothing: until mGBA knows the size of
+    /// the memory, the memory is longer than the save.
+    given: Option<Vec<u8>>,
     pending: Option<Pending>,
     /// The memory does not come from `<save>`: a reset or a state cut the story in two. The next
     /// finished save puts `<save>` aside instead of only pushing it to `.previous`.
@@ -288,7 +291,7 @@ impl Keeper {
         let settled = loaded.as_ref().is_none_or(|(_, settled)| *settled);
         let mut seen = Vec::new();
         if let Some(memory) = memory {
-            if let Some((bytes, _)) = loaded {
+            if let Some((bytes, _)) = &loaded {
                 let n = bytes.len().min(memory.len());
                 memory[..n].copy_from_slice(&bytes[..n]);
             }
@@ -315,6 +318,7 @@ impl Keeper {
             system,
             finished: if settled { seen.clone() } else { Vec::new() },
             seen,
+            given: loaded.map(|(bytes, _)| bytes),
             pending: None,
             strayed,
         };
@@ -378,12 +382,16 @@ impl Keeper {
         if !changed(memory, &self.finished) {
             return Ok(None);
         }
-        self.files.keep(memory).map(Some)
+        let save = self.given.as_deref().unwrap_or(memory);
+        self.files.keep(save).map(Some)
     }
 
     /// After a reset or a state, `memory` is not what the game was writing any more, and nobody
     /// will finish it: only what the game writes from now on can make a finished save.
     pub fn stray(&mut self, memory: &[u8]) {
+        if changed(memory, &self.seen) {
+            self.given = None;
+        }
         self.seen = memory.to_vec();
         self.pending = None;
         self.strayed |= changed(memory, &self.finished);
@@ -401,6 +409,7 @@ impl Keeper {
         if !changed(memory, &self.seen) {
             return;
         }
+        self.given = None;
         self.seen.clear();
         self.seen.extend_from_slice(memory);
         self.pending = Some(Pending {
@@ -604,6 +613,28 @@ mod tests {
         finish(3).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"finished");
         assert_eq!(std::fs::read(beside(&path, ".kept-1")).unwrap(), OLD);
+    }
+
+    #[test]
+    fn a_save_is_put_aside_as_it_was_given_while_the_memory_is_larger() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.sav");
+        std::fs::write(beside(&path, UNSETTLED), b"half").unwrap();
+        let mut memory = [0xff; 8];
+        let (mut keeper, _) = Keeper::load(path.clone(), System::Gba, Some(&mut memory)).unwrap();
+        assert_eq!(&memory, b"half\xff\xff\xff\xff");
+        // A reset leaves the memory as it was: the same save again.
+        for _ in 0..2 {
+            let kept = keeper.keep(&memory).unwrap().unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), b"half");
+            assert_eq!(kept, beside(&path, ".kept-1"));
+            keeper.stray(&memory);
+        }
+        // From the first change on, the memory is what counts.
+        memory[4] = b'!';
+        keeper.flush(&memory, Instant::now()).unwrap();
+        let kept = keeper.keep(&memory).unwrap().unwrap();
+        assert_eq!(std::fs::read(&kept).unwrap(), memory);
     }
 
     /// A save of 8 bytes, watched at 60 frames per second.

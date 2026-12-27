@@ -591,6 +591,31 @@ fn a_save_made_just_before_a_restart_or_a_reset_gets_an_entry() {
 }
 
 #[test]
+fn starting_from_a_snapshot_over_an_unfinished_save_adds_no_entry_of_another_size() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nroom=1024\nscreen=ds");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    let snapshot = session.snapshot().unwrap();
+    session.leave().unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav.unsettled"), save(2)).unwrap();
+
+    let session = device.start(&timeline, Some(&snapshot)).unwrap();
+    device.play();
+    session.leave().unwrap();
+    let saves: Vec<_> = entries(&timeline)
+        .into_iter()
+        .filter(|e| e.kind == Kind::Save)
+        .map(|e| (e.cause, e.size, timeline.export(&e.id).unwrap()[0]))
+        .collect();
+    assert_eq!(saves, [(Cause::Unfinished, 512, 2), (Cause::Saved, 512, 1)]);
+}
+
+#[test]
 fn half_a_save_that_stays_the_same_in_the_next_game_is_still_unfinished() {
     let _one = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();

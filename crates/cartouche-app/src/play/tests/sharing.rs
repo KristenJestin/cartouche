@@ -194,7 +194,7 @@ impl Phone {
     }
 
     /// The program dies here: what is on the disk now is all there is.
-    fn is_killed(self, server: &FakeRomm) -> Device {
+    fn killed(self, server: &FakeRomm) -> Device {
         let after = Device::of(server, "phone");
         copy_all(self.folder.path(), after.folder.path());
         after
@@ -217,7 +217,7 @@ impl Phone {
         let times: Vec<u64> = brought.map(of).collect();
         let newest = *times.iter().max().unwrap();
         let days = |time: &u64| ((newest - time) / 86_400) as u8;
-        times.iter().map(|time| days(time)).collect()
+        times.iter().map(days).collect()
     }
 
     fn until_saved_here(&mut self) {
@@ -651,7 +651,7 @@ fn a_save_that_was_accepted_is_where_the_game_starts_after_a_crash() {
     phone.answers(TAKE);
     phone.until_it_plays();
     phone.rests();
-    let device = phone.is_killed(&server);
+    let device = phone.killed(&server);
 
     let mut phone = device.opens(QUIET);
     phone.screen.click("resume");
@@ -682,7 +682,7 @@ fn a_save_accepted_over_the_game_is_where_it_starts_after_a_crash() {
     phone.until("it is there", |phone| phone.save() == Some(there(2)));
     phone.until_it_plays();
     phone.rests();
-    let device = phone.is_killed(&server);
+    let device = phone.killed(&server);
     let mut phone = device.opens(QUIET);
     phone.screen.click("resume");
     phone.until_it_plays();
@@ -730,7 +730,7 @@ fn weeks_of_play_elsewhere_are_found_again_from_resume_and_after_a_crash() {
     assert_eq!(phone.save(), Some(there(30)));
     is_back(&server);
     phone.rests();
-    let device = phone.is_killed(&server);
+    let device = phone.killed(&server);
 
     let mut phone = device.opens(game);
     phone.screen.click("resume");
@@ -756,7 +756,7 @@ fn a_save_made_after_the_accepted_one_is_where_the_game_starts_after_a_crash() {
     phone.until_it_plays();
     phone.until_saved_here();
     phone.rests();
-    let device = phone.is_killed(&server);
+    let device = phone.killed(&server);
     let mut phone = device.opens(SAVES_SOON);
     // It was never left: the home has nothing to resume.
     phone.opens_the_game();

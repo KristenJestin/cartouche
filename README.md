@@ -12,6 +12,11 @@ Cartouche ships no game, BIOS or firmware, and does not help find them.
 
 Work in progress: see the issues. Agents read `AGENTS.md`.
 
+## Building
+
+`cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APK,
+for arm64 and x86_64; it says what it needs.
+
 ## Licence
 
 [AGPL-3.0](LICENSE). The emulation cores keep their own licences: mGBA is MPL-2.0, melonDS DS is

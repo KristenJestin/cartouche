@@ -1,0 +1,23 @@
+name: cores
+description: The pinned emulators, into cores/. From dev's cache when it has them, so that a run does not depend on their addresses.
+inputs:
+  systems:
+    description: As tools/fetch-cores.sh takes them. The runner's own system when empty.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache/restore@v4
+      id: cache
+      with:
+        path: cores
+        key: cores-${{ runner.os }}-${{ inputs.systems }}-${{ hashFiles('tools/cores.txt') }}
+    - run: tools/fetch-cores.sh $SYSTEMS
+      shell: bash
+      env:
+        SYSTEMS: ${{ inputs.systems }}
+    - uses: actions/cache/save@v4
+      if: github.ref == 'refs/heads/dev' && steps.cache.outputs.cache-hit != 'true'
+      with:
+        path: cores
+        key: ${{ steps.cache.outputs.cache-primary-key }}

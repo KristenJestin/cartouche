@@ -15,7 +15,8 @@ Work in progress: see the issues. Agents read `AGENTS.md`.
 ## Building
 
 `cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APK,
-for arm64 and x86_64; it says what it needs.
+for arm64 and x86_64; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
+`tools/cores.txt`; `cargo test -- --ignored` then tries them.
 
 ## Licence
 

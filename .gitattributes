@@ -1,0 +1,3 @@
+# Bash reads these, on Windows too.
+*.sh text eol=lf
+tools/cores.txt text eol=lf

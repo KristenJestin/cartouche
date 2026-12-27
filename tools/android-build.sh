@@ -28,6 +28,7 @@ rm -rf "$out"
 "$cli/bin/rune" android build --release -p cartouche-app --abi arm64-v8a,x86_64 --strip symbols \
   --ndk "$ANDROID_HOME/ndk/$NDK" --compile-sdk "$PLATFORM" --out-dir "$out"
 apk=$(ls "$out"/*.apk)
+tools/android-cores.sh "$apk" "$ANDROID_HOME/build-tools/$BUILD_TOOLS"
 
 # 16 KB pages: the libraries aligned in the APK, and their segments aligned in each library.
 "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk" ||

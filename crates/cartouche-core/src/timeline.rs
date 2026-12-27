@@ -66,6 +66,9 @@ pub use entry::{Cause, Entry, EntryId, Kind, MadeBy};
 const SAVE: &str = "game.sav";
 const ENTRIES: &str = "entries";
 const LAST_LOADED: &str = "last-loaded";
+/// The sha256 of each unfinished save the player went back to, one per line: what `game.sav` holds
+/// is otherwise a finished save.
+const UNFINISHED: &str = "unfinished";
 const LOCK: &str = "timeline.lock";
 /// What `Disk::write_atomic` leaves when it is stopped.
 const PART: &str = ".part";
@@ -175,6 +178,8 @@ pub(crate) struct New<'a> {
     pub pictures: &'a [Picture],
     /// The id and the name of the device of an entry made elsewhere.
     pub from: Option<(EntryId, String)>,
+    /// The bytes that were brought, when `content` is what was taken out of them for the game.
+    pub received: Option<&'a [u8]>,
 }
 
 /// A save of the game that has no entry yet.
@@ -291,6 +296,9 @@ fn sizes(system: System) -> (&'static str, &'static [u64]) {
 
 /// What mGBA adds after the save of a game with a clock.
 const GBA_CLOCK: usize = 16;
+/// What DeSmuME adds after a save, in a `.dsv`: a sentence, six numbers, and this mark.
+const DSV_MARK: &[u8] = b"|-DESMUME SAVE-|";
+const DSV_FOOTER: usize = 122;
 
 impl Timeline {
     /// Opens the timeline kept in `folder`, which is made if needed. One folder for one game.
@@ -301,7 +309,8 @@ impl Timeline {
         Timeline::open_on(folder, system, Box::new(RealDisk))
     }
 
-    pub(crate) fn open_on(
+    /// [`Timeline::open`] with another way to write files: a test stops it at any step.
+    pub fn open_on(
         folder: &Path,
         system: System,
         mut disk: Box<dyn Disk>,
@@ -396,45 +405,68 @@ impl Timeline {
     /// Adds the content of a plain `.sav` or `.srm` to the list. The game goes on from where it
     /// was: go back to this entry to play from it.
     pub fn import(&self, file: &[u8]) -> Result<EntryId, Error> {
-        let save = self.of_the_right_size(file)?;
-        if let Some(id) = self.holds(save) {
+        let save = self.save_in(file)?;
+        if let Some(id) = self.holds(save, |_| true) {
             return Ok(id);
         }
-        let new = New::save(Cause::Imported, SystemTime::now(), save);
+        let mut new = New::save(Cause::Imported, SystemTime::now(), save);
+        new.received = (save.len() != file.len()).then_some(file);
         Ok(self.add(new)?.id)
     }
 
     /// Adds a save made on another device to the list, once: the same id again changes nothing.
     /// The game goes on from where it was.
     pub fn receive(&self, received: Received) -> Result<(), Error> {
-        let save = self.of_the_right_size(&received.save)?;
+        let save = self.save_in(&received.save)?;
         let mut new = New::save(Cause::Saved, received.time, save);
+        new.received = (save.len() != received.save.len()).then_some(&received.save);
         new.from = Some((received.id, received.from));
         self.add(new).map(drop)
     }
 
-    fn of_the_right_size<'a>(&self, file: &'a [u8]) -> Result<&'a [u8], Error> {
+    /// The bytes that were imported or received, as they were before anything was taken out of them
+    /// for the game.
+    pub fn as_received(&self, id: &EntryId) -> Result<Vec<u8>, Error> {
+        match self.entry(id)?.received().map_err(Error::Damaged)? {
+            Some(file) => Ok(file),
+            None => self.export(id),
+        }
+    }
+
+    /// The size of the saves the game makes here. `None` until it made one.
+    pub fn save_size(&self) -> Option<u64> {
+        let list = lock(&self.0.list);
+        let mut entries = list.iter().rev().filter_map(Listed::entry);
+        entries
+            .find(|e| e.cause == Cause::Saved && e.from.is_none())
+            .map(|e| e.size)
+    }
+
+    /// The save in a file made by any app: without what some add after it, nor the padding of a
+    /// larger memory than the game's.
+    pub fn save_in<'a>(&self, file: &'a [u8]) -> Result<&'a [u8], Error> {
         let (console, usual) = sizes(self.0.system);
         // What the game itself made says it best.
-        let made: Option<u64> = {
-            let list = lock(&self.0.list);
-            let mut entries = list.iter().rev().filter_map(Listed::entry);
-            entries
-                .find(|e| e.cause == Cause::Saved && e.from.is_none())
-                .map(|e| e.size)
+        let made = self.save_size();
+        let fits = |bytes: &'a [u8]| {
+            let len = bytes.len() as u64;
+            let size = made.or_else(|| usual.iter().copied().rfind(|size| *size <= len))?;
+            let (save, rest) = bytes.split_at_checked(usize::try_from(size).ok()?)?;
+            let is_padding = |byte| {
+                let only = |bytes: &[u8]| bytes.iter().all(|b| *b == byte);
+                // A file that holds nothing else is no save.
+                only(rest) && !only(save)
+            };
+            (rest.is_empty() || is_padding(0xFF) || is_padding(0)).then_some(save)
         };
-        let right = |len: usize| match made {
-            Some(size) => len as u64 == size,
-            None => usual.contains(&(len as u64)),
+        let without = |len: usize| Some(&file[..file.len().checked_sub(len)?]);
+        let footer = match self.0.system {
+            System::Gba => without(GBA_CLOCK),
+            System::Ds if file.ends_with(DSV_MARK) => without(DSV_FOOTER),
+            System::Ds => None,
         };
-        if right(file.len()) {
-            return Ok(file);
-        }
-        if self.0.system == System::Gba
-            && let Some(len) = file.len().checked_sub(GBA_CLOCK)
-            && right(len)
-        {
-            return Ok(&file[..len]);
+        if let Some(save) = fits(file).or_else(|| fits(footer?)) {
+            return Ok(save);
         }
         let expected = match made {
             Some(size) => format!("this game's saves are {}", size_in_words(size)),
@@ -479,13 +511,13 @@ impl Timeline {
         })
     }
 
-    /// The newest entry with this save, read back from the disk.
-    fn holds(&self, save: &[u8]) -> Option<EntryId> {
+    /// The newest entry with this save among those that are `right`, read back from the disk.
+    fn holds(&self, save: &[u8], right: impl Fn(&Entry) -> bool) -> Option<EntryId> {
         let sha256 = entry::sha256(save);
         let list = lock(&self.0.list);
         let entries = list.iter().rev().filter_map(Listed::entry);
         let same: Vec<Entry> = entries
-            .filter(|e| e.kind == Kind::Save && e.sha256 == sha256)
+            .filter(|e| e.kind == Kind::Save && e.sha256 == sha256 && right(e))
             .cloned()
             .collect();
         drop(list);
@@ -537,7 +569,7 @@ impl Timeline {
             game: new.game.map(str::to_owned),
             line: new.line.map(str::to_owned),
         };
-        let bytes = entry::encode(&entry, new.content, new.pictures)?;
+        let bytes = entry::encode(&entry, new.content, new.pictures, new.received)?;
         if let Err(e) = disk.write_atomic(&entry.path, &bytes)
             // Renamed, and only its folder did not answer: the entry is there, and another one
             // would be one too many.
@@ -567,8 +599,12 @@ impl Timeline {
             last.is_some_and(|e| {
                 e.cause != Cause::Unfinished && e.sha256 == entry::sha256(&found.save)
             })
+        } else if found.cause == Cause::Unfinished {
+            self.holds(&found.save, |_| true).is_some()
         } else {
-            self.holds(&found.save).is_some()
+            // The game finished what an entry holds the unfinished form of: the same bytes.
+            self.holds(&found.save, |e| e.cause != Cause::Unfinished)
+                .is_some()
         };
         if known {
             return Ok(None);
@@ -610,6 +646,17 @@ impl Timeline {
                     continue;
                 }
             };
+            // The finished save may be aside too, and half of one in the place of a finished one.
+            let is_finished = |bytes: &[u8]| {
+                let holds =
+                    |path| matches!(read_save(path), Ok(Some((there, _))) if there == bytes);
+                cause == Cause::Saved || holds(&self.save_path())
+            };
+            let cause = if is_finished(&save) && !self.went_back_to_unfinished(&save) {
+                Cause::Saved
+            } else {
+                Cause::Unfinished
+            };
             let found = Found {
                 save,
                 cause,
@@ -619,7 +666,7 @@ impl Timeline {
             };
             match self.add_found(&found, emulator) {
                 Ok(_) => {
-                    if kept.contains(&path) && self.holds(&found.save).is_some() {
+                    if kept.contains(&path) && self.holds(&found.save, |_| true).is_some() {
                         // It stays for the next time if this fails.
                         let _ = lock(&self.0.disk).remove(&path);
                     }
@@ -652,7 +699,25 @@ impl Timeline {
 
     /// Makes `save` the one the game starts from. Everything its files hold must have an entry.
     pub(crate) fn replace(&self, save: &[u8]) -> io::Result<()> {
+        let is_finished = |e: &Entry| e.cause != Cause::Unfinished;
+        if self.holds(save, is_finished).is_none() && !self.went_back_to_unfinished(save) {
+            // First: `game.sav` must never pass for a save the game finished.
+            let path = self.0.folder.join(UNFINISHED);
+            let mut known = match std::fs::read_to_string(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                known => known.unwrap_or_default(),
+            };
+            known.push_str(&entry::sha256(save));
+            known.push('\n');
+            lock(&self.0.disk).write_atomic(&path, known.as_bytes())?;
+        }
         replace_save(&mut **lock(&self.0.disk), &self.save_path(), save)
+    }
+
+    fn went_back_to_unfinished(&self, save: &[u8]) -> bool {
+        let known = std::fs::read_to_string(self.0.folder.join(UNFINISHED));
+        let sha256 = entry::sha256(save);
+        known.is_ok_and(|known| known.lines().any(|line| line == sha256))
     }
 
     /// The line that goes on when the game starts from this snapshot. `None` when another moment
@@ -711,6 +776,7 @@ impl<'a> New<'a> {
             line: None,
             pictures: &[],
             from: None,
+            received: None,
         }
     }
 
@@ -730,6 +796,7 @@ impl<'a> New<'a> {
             line: Some(line),
             pictures: &[],
             from: None,
+            received: None,
         }
     }
 }

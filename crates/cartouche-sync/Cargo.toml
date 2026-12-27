@@ -1,0 +1,21 @@
+[package]
+name = "cartouche-sync"
+description = "Shares the saves of a game with the source of the library, without losing one."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+cartouche-core.workspace = true
+# For its way to write files, which a test can stop at any step.
+cartouche-emu = { path = "../cartouche-emu" }
+cartouche-library.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# As the library reads a game: other apps send their saves zipped.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"

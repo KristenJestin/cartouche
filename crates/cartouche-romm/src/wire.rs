@@ -69,6 +69,13 @@ pub struct Rom {
     pub files: Vec<File>,
 }
 
+/// `GET /api/roms/<id>`: a 404 when it is gone.
+#[derive(Deserialize)]
+pub struct Known {
+    #[serde(default)]
+    pub missing_from_fs: bool,
+}
+
 #[derive(Deserialize)]
 pub struct File {
     pub id: u64,

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use cartouche_library::{Error, Game, Key, Library, NewSave, Place, Source, Vault};
+use cartouche_library::{Error, Game, Key, Library, NewSave, Place, SaveId, Source, Vault};
 use cartouche_romm::{Answer, Device, Romm, Server, SignIn};
 use fake::{Answer as Reply, COVER, DEVICE, FakeRomm, Memory, Player, TOKEN, rom, sha1_of};
 use serde_json::{Value, json};
@@ -392,6 +392,7 @@ fn the_token_never_follows_to_another_host() {
         Some(Reply::new(307, "").with("Location", &to))
     });
     let save = NewSave {
+        id: id(1),
         bytes: b"made up",
         made: UNIX_EPOCH,
     };
@@ -459,7 +460,10 @@ fn a_save_sent_never_replaces_another() {
     let made = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
     // Two of the same second, as two devices that played apart may send.
     for bytes in [b"mine", b"your"] {
-        let sent = romm.send_save(&game, &NewSave { bytes, made }).unwrap();
+        let id = id(bytes[0]);
+        let sent = romm.send_save(&game, &NewSave { id, bytes, made });
+        let sent = sent.unwrap();
+        assert_eq!(sent.id, Some(id));
         assert_eq!(sent.made, made, "when it was made, not when it arrived");
         assert_eq!(sent.origin.as_deref(), Some("This one"));
         assert_eq!(romm.save(&game, &sent.key).unwrap(), bytes);
@@ -469,10 +473,69 @@ fn a_save_sent_never_replaces_another() {
     assert_eq!(kept, [&b"theirs"[..], b"mine", b"your"]);
 }
 
+fn id(n: u8) -> SaveId {
+    format!("{n:032x}").parse().unwrap()
+}
+
+#[test]
+fn a_save_of_ours_that_another_app_wrote_over_is_theirs_and_stays() {
+    let server = FakeRomm::start();
+    server.has(7, "Comet Drift.gba", &game_bytes(1));
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    let made = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+    let ours = NewSave {
+        id: id(1),
+        bytes: b"ours",
+        made,
+    };
+    romm.send_save(&game, &ours).unwrap();
+    // Same line on the server, same name, other bytes.
+    let name = {
+        let mut state = server.state();
+        let name = state.saves[0].0["file_name"].as_str().unwrap().to_owned();
+        state.saves.clear();
+        name
+    };
+    assert!(
+        name.len() <= 255 && name.contains(&id(1).to_string()),
+        "{name}"
+    );
+    server.has_save(500, 7, &name, b"theirs");
+    let theirs = &romm.saves(&game).unwrap()[0];
+    assert_eq!(theirs.id, None);
+    assert_ne!(
+        theirs.made, made,
+        "the time of the bytes that are no longer there"
+    );
+    // Tried again, as after a cut: neither replaces the other.
+    assert_eq!(romm.send_save(&game, &ours).unwrap().id, Some(id(1)));
+    let state = server.state();
+    let kept: Vec<&[u8]> = state.saves.iter().map(|(_, bytes)| &**bytes).collect();
+    assert_eq!(kept, [&b"theirs"[..], b"ours"]);
+}
+
+#[test]
+fn the_name_of_a_save_fits_on_any_disk() {
+    let server = FakeRomm::start();
+    server.has(
+        7,
+        &format!("{}.gba", "\u{1F3AE}".repeat(60)),
+        &game_bytes(1),
+    );
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    send(&romm, &game, b"a", 1_750_000_000);
+    let state = server.state();
+    let name = state.saves[0].0["file_name"].as_str().unwrap();
+    assert!(name.len() <= 255, "{}", name.len());
+}
+
 /// Sends these bytes, made at this second, and gives the second the save there says.
 fn send(romm: &Romm, game: &Key, bytes: &[u8], seconds: u64) -> u64 {
     let made = UNIX_EPOCH + Duration::from_secs(seconds);
-    let sent = romm.send_save(game, &NewSave { bytes, made }).unwrap();
+    let id = id(seconds as u8);
+    let sent = romm.send_save(game, &NewSave { id, bytes, made }).unwrap();
     sent.made.duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
 
@@ -513,6 +576,7 @@ fn a_server_that_refuses_a_save_or_has_a_newer_one_says_so() {
     let romm = romm(&server);
     let game = romm.list().unwrap().games[0].key;
     let save = NewSave {
+        id: id(1),
         bytes: b"mine",
         made: UNIX_EPOCH,
     };

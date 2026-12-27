@@ -43,7 +43,12 @@ fn what_leaves_the_crate_is_known() {
 #[test]
 fn no_romm_type_is_visible_outside_its_crate() {
     let mut files = Vec::new();
-    for name in ["cartouche-core", "cartouche-emu", "cartouche-library"] {
+    for name in [
+        "cartouche-core",
+        "cartouche-emu",
+        "cartouche-library",
+        "cartouche-sync",
+    ] {
         sources(&crates().join(name), &mut files);
     }
     assert!(files.len() > 10, "the sources are found");
@@ -68,7 +73,7 @@ fn only_the_app_may_depend_on_it() {
 
 #[test]
 fn neither_crate_knows_the_interface() {
-    for name in ["cartouche-library", "cartouche-romm"] {
+    for name in ["cartouche-library", "cartouche-romm", "cartouche-sync"] {
         let manifest = fs::read_to_string(crates().join(name).join("Cargo.toml")).unwrap();
         assert!(!manifest.contains("rune") && !manifest.contains("cartouche-app"));
     }

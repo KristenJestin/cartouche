@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cartouche_library::{
-    Body, Console, Error, Format, Key, Listed, Listing, NewSave, Refused, Save, SaveKey, Secret,
-    Sha1, Source, Vault, plain_text,
+    Body, Console, Error, Format, Key, Listed, Listing, NewSave, Refused, Save, SaveId, SaveKey,
+    Secret, Sha1, Source, Vault, plain_text,
 };
 use md5::{Digest, Md5};
 use ureq::http::header::CONTENT_RANGE;
@@ -28,7 +28,7 @@ const LARGEST_SAVE: u64 = 64 << 20;
 /// What marks the name of a save this app sent.
 const MARK: &str = "[cartouche ";
 /// In characters, of up to 4 bytes each: a file's name holds 255 bytes on the server's disk.
-const LONGEST_STEM: usize = 45;
+const LONGEST_STEM: usize = 36;
 
 /// A RomM server the player signed in to.
 pub struct Romm {
@@ -50,6 +50,8 @@ struct Place {
     size: u64,
     cover: Option<String>,
 }
+
+type Found = Vec<(Save, Stored)>;
 
 #[derive(Clone)]
 struct Stored {
@@ -168,11 +170,33 @@ impl Romm {
         error
     }
 
-    fn read_saves(&self, places: &[Place]) -> Result<Vec<(Save, Stored)>, Error> {
+    /// Where the game is, and the saves there.
+    fn places_and_saves(&self, game: &Key) -> Result<(Vec<Place>, Found), Error> {
+        let places = self.places(game)?;
+        match self.read_saves(&places) {
+            // The ids kept since the last list are old.
+            Err(error @ Error::NotFound) => {
+                self.forget_if_gone(error);
+                let places = self.places(game)?;
+                let saves = self.read_saves(&places)?;
+                Ok((places, saves))
+            }
+            saves => Ok((places, saves?)),
+        }
+    }
+
+    fn read_saves(&self, places: &[Place]) -> Result<Found, Error> {
         let mut saves = Vec::new();
         for place in places {
             let path = format!("/api/saves?rom_id={}&device_id={}", place.rom, self.device);
             let found: Vec<wire::Save> = self.http.json(&path)?;
+            if found.is_empty() {
+                // The saves of a game that is gone are an empty list too.
+                let rom: wire::Known = self.http.json(&format!("/api/roms/{}", place.rom))?;
+                if rom.missing_from_fs {
+                    return Err(Error::NotFound);
+                }
+            }
             for save in found.into_iter().filter(|save| !save.missing_from_fs) {
                 saves.push(read_save(save)?);
             }
@@ -221,8 +245,7 @@ impl Source for Romm {
     }
 
     fn saves(&self, game: &Key) -> Result<Vec<Save>, Error> {
-        let places = self.places(game)?;
-        let saves = self.read_saves(&places)?;
+        let (_, saves) = self.places_and_saves(game)?;
         let mut known = lock(&self.saves);
         let keep = |(save, stored): (Save, Stored)| {
             known.insert(save.key, stored);
@@ -260,10 +283,9 @@ impl Source for Romm {
         if save.bytes.len() as u64 > LARGEST_SAVE {
             return Err(Error::TooLarge);
         }
-        let places = self.places(game)?;
         let md5 = md5_of(save.bytes);
         let made = seconds(save.made);
-        let there = self.read_saves(&places)?;
+        let (places, there) = self.places_and_saves(game)?;
         let newest = there.iter().map(|(there, _)| seconds(there.made)).max();
         // Two of the newest second, one with other bytes: which is the last is not known, and one
         // save too many is better than one lost.
@@ -275,14 +297,22 @@ impl Source for Romm {
             let at = seconds(there.made);
             stored.md5.as_ref() == Some(&md5) && (at == made || is_last && Some(at) == newest)
         };
-        if let Some((there, _)) = there.into_iter().find(is_it) {
-            return Ok(there);
+        if let Some((there, _)) = there.iter().find(|there| is_it(there)) {
+            return Ok(there.clone());
         }
         let place = places.first().ok_or(Error::NotFound)?;
         // Without a "slot": RomM throws away the oldest saves of a slot. The name holds the hash,
         // so that only the same save could take its place.
         let stem: String = place.stem.chars().take(LONGEST_STEM).collect();
-        let name = format!("{stem} {MARK}{made} {md5}].sav");
+        let mark = format!("{MARK}{made} {md5} {}", save.id);
+        // Another app may have written its own save under the name of ours, and RomM would replace
+        // it with this one.
+        let taken = there.iter().filter(|(s, _)| s.file_name.contains(&mark));
+        let again = match taken.count() {
+            0 => String::new(),
+            n => format!(" {}", n + 1),
+        };
+        let name = format!("{stem} {mark}{again}].sav");
         let (kind, bytes) = form("saveFile", &name, save.bytes);
         let path = format!("/api/saves?rom_id={}&device_id={}", place.rom, self.device);
         let send = Send::Form { kind: &kind, bytes };
@@ -391,9 +421,14 @@ fn read_save(save: wire::Save) -> Result<(Save, Stored), Error> {
         |device: &&wire::DeviceSync| Some(&device.device_id) == save.origin_device_id.as_ref();
     let origin = save.device_syncs.iter().find(is_origin);
     let origin = origin.and_then(|device| device.device_name.as_deref());
+    let (made, id) = match as_named(&save) {
+        Some((made, id)) => (made, id),
+        None => (updated, None),
+    };
     let shown = Save {
         key,
-        made: made_as_named(&save.file_name).unwrap_or(updated),
+        id,
+        made,
         size: save.file_size_bytes,
         origin: origin.map(plain_text),
         emulator: save.emulator.as_deref().map(plain_text),
@@ -407,12 +442,18 @@ fn read_save(save: wire::Save) -> Result<(Save, Stored), Error> {
     Ok((shown, stored))
 }
 
-/// When a save of this app was made: the server only knows when it arrived, which may be days
-/// later without network.
-fn made_as_named(file_name: &str) -> Option<SystemTime> {
-    let (_, mark) = file_name.rsplit_once(MARK)?;
-    let (seconds, _) = mark.split_once(' ')?;
-    UNIX_EPOCH.checked_add(Duration::from_secs(seconds.parse().ok()?))
+/// When a save of this app was made, and its id: the server only knows when it arrived, which may be
+/// days later without network. `None` when the bytes are not those the name was given for: another
+/// app wrote in its place.
+fn as_named(save: &wire::Save) -> Option<(SystemTime, Option<SaveId>)> {
+    let (_, mark) = save.file_name.rsplit_once(MARK)?;
+    let mut words = mark.split([' ', ']']);
+    let made = words.next()?.parse().ok()?;
+    if words.next() != save.content_hash.as_deref() {
+        return None;
+    }
+    let id = words.next().and_then(|id| id.parse().ok());
+    Some((UNIX_EPOCH.checked_add(Duration::from_secs(made))?, id))
 }
 
 /// Since 1970: as precise as the name of a save is.

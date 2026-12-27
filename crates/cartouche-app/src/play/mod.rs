@@ -11,19 +11,20 @@ pub mod sound;
 pub(crate) mod view;
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use cartouche_core::layout::{
     Button, Console, Fingers, Fitted, Held, Hold, Layout, Part, Rect, Tap,
 };
+use cartouche_core::{EntryId, Timeline};
 use cartouche_emu::Buttons;
 use cartouche_input::{Action, PadId};
 use rune::{BackGestureEvent, Live, TouchEvent, TouchPhase, Waker};
 
 use game::Game;
-pub use game::{Folders, Step};
+pub use game::{Answer, Asked, Folders, Start, Step};
+pub(crate) use game::{left, open_saves};
 use measure::{Do, Figures, Measure};
 use output::{Computed, Screens};
 use pointer::Pointer;
@@ -63,6 +64,8 @@ struct Key {
 pub(crate) enum Mode {
     Playing,
     Paused,
+    /// The game starts again from its beginning if the player says yes.
+    AskingReset,
     Measuring(Measure),
     Measured(Vec<Figures>),
     /// The save is being written.
@@ -82,6 +85,10 @@ pub(crate) struct Play {
     console: Option<Console>,
     /// Why it did not start.
     failure: Option<String>,
+    /// Why it stopped while it was played.
+    stopped: Option<String>,
+    /// What the game was asked and has not answered yet: nothing else is asked meanwhile.
+    asked: Option<Asked>,
     screens: Screens,
     sound: Option<Keeper>,
     computed: Computed,
@@ -142,7 +149,7 @@ pub(crate) enum Then {
 
 impl Play {
     pub(crate) fn new(
-        file: PathBuf,
+        start: Start,
         machine: &Machine,
         waker: Waker,
         recorder: Rc<RefCell<Recorder>>,
@@ -152,11 +159,11 @@ impl Play {
         let computed = Computed::default();
         let sound = machine.speakers.clone().map(Keeper::new);
         let pipe = sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default();
-        let title = file.file_stem().unwrap_or_default().to_string_lossy();
+        let title = start.file.file_stem().unwrap_or_default().to_string_lossy();
         let play = Play {
             title: title.into_owned(),
             game: Game::start(
-                file,
+                start,
                 machine.folders.clone(),
                 screens.clone(),
                 pipe,
@@ -165,6 +172,8 @@ impl Play {
             ),
             console: None,
             failure: None,
+            stopped: None,
+            asked: None,
             screens,
             sound,
             computed,
@@ -240,11 +249,90 @@ impl Play {
     }
 
     pub(crate) fn resume(&mut self) -> Then {
+        if self.is_moving() {
+            return Then::Nothing;
+        }
         self.turn_to(Mode::Playing)
     }
 
+    /// The game is on its way to another moment: until it is there, or cannot be, it stays paused.
+    fn is_moving(&self) -> bool {
+        matches!(self.asked, Some(Asked::Reset | Asked::GoBack))
+    }
+
+    pub(crate) fn asked(&self) -> Option<Asked> {
+        self.asked
+    }
+
+    /// Returns whether it was asked: one thing at a time, however often a button is pressed.
+    fn ask(&mut self, what: Asked, ask: impl FnOnce(&Game)) -> bool {
+        if self.asked.is_some() || self.is_over() || matches!(self.mode, Mode::Leaving) {
+            return false;
+        }
+        self.asked = Some(what);
+        ask(&self.game);
+        true
+    }
+
+    pub(crate) fn snapshot(&mut self) -> Then {
+        self.ask(Asked::Snapshot, Game::snapshot);
+        // The answer is what is said.
+        Then::Nothing
+    }
+
+    pub(crate) fn ask_reset(&mut self) -> Then {
+        self.turn_to(Mode::AskingReset)
+    }
+
+    pub(crate) fn reset(&mut self) -> Then {
+        self.ask(Asked::Reset, Game::reset);
+        Then::Redraw
+    }
+
+    pub(crate) fn go_back(&mut self, to: EntryId) -> bool {
+        self.ask(Asked::GoBack, |game| game.go_back(to))
+    }
+
+    /// The end of what was asked. The game goes on from the moment it was taken to.
+    pub(crate) fn take_answer(&mut self) -> Option<Answer> {
+        let answer = self.game.take_answer()?;
+        self.asked = None;
+        match &answer {
+            _ if matches!(self.mode, Mode::Leaving) => {}
+            (Asked::Reset | Asked::GoBack, Ok(())) => drop(self.turn_to(Mode::Playing)),
+            (Asked::Reset, Err(_)) => drop(self.turn_to(Mode::Paused)),
+            _ => {}
+        }
+        Some(answer)
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(crate) fn timeline(&self) -> Option<Timeline> {
+        self.game.timeline()
+    }
+
+    pub(crate) fn take_added(&self) -> bool {
+        self.game.take_added()
+    }
+
+    pub(crate) fn take_elsewhere(&self) -> bool {
+        self.game.take_elsewhere()
+    }
+
+    /// The game runs, or did.
+    pub(crate) fn has_started(&self) -> bool {
+        self.console.is_some()
+    }
+
+    fn is_over(&self) -> bool {
+        self.failure.is_some() || self.stopped.is_some()
+    }
+
     pub(crate) fn leave(&mut self) -> Then {
-        if matches!(self.game.step(), Step::Failed(_)) {
+        if matches!(self.game.step(), Step::Failed(_) | Step::Stopped(_)) {
             return Then::Close;
         }
         self.game.leave();
@@ -255,9 +343,11 @@ impl Play {
     /// the pause goes back to it.
     pub(crate) fn back(&mut self) -> Then {
         match self.mode {
-            _ if matches!(self.game.step(), Step::Failed(_)) => Then::Close,
+            _ if matches!(self.game.step(), Step::Failed(_) | Step::Stopped(_)) => Then::Close,
             Mode::Playing | Mode::Measuring(_) => self.pause(),
             Mode::Paused | Mode::Measured(_) => self.resume(),
+            Mode::AskingReset if self.is_moving() => Then::Nothing,
+            Mode::AskingReset => self.turn_to(Mode::Paused),
             Mode::Leaving => Then::Nothing,
         }
     }
@@ -285,7 +375,7 @@ impl Play {
 
     /// Whether a key plays, rather than moves around what is over the game.
     pub(crate) fn takes_presses(&self) -> bool {
-        self.runs() && self.failure.is_none()
+        self.runs() && !self.is_over()
     }
 
     /// A gamepad came, or the last one left. The view is built again.
@@ -312,6 +402,12 @@ impl Play {
                 self.failure = Some(error);
                 return Then::Redraw;
             }
+            Step::Stopped(error) if self.stopped.is_none() => {
+                self.stopped = Some(error);
+                self.asked = None;
+                // In silence, and with no key held.
+                return self.turn_to(Mode::Paused);
+            }
             _ => {}
         }
         if let Some((hz, at)) = self.recorder.borrow().refreshed {
@@ -336,6 +432,11 @@ impl Play {
     /// Why the game did not start.
     pub(crate) fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    /// Why the game stopped by itself.
+    pub(crate) fn stopped(&self) -> Option<&str> {
+        self.stopped.as_deref()
     }
 
     fn poll_measure(&mut self, now: f64) -> Then {

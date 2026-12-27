@@ -388,6 +388,14 @@ impl Timeline {
             .map(|e| e.id.clone()))
     }
 
+    /// Where the player last left the game, whatever its save became since.
+    pub(crate) fn newest_left(&self) -> Option<EntryId> {
+        let list = lock(&self.0.list);
+        let mut entries = list.iter().rev().filter_map(Listed::entry);
+        let left = entries.find(|e| e.kind == Kind::Snapshot && e.cause == Cause::Leaving);
+        left.map(|e| e.id.clone())
+    }
+
     /// The screens when the entry was made, the top one first. None for a save that was imported
     /// or received, or found after the program was killed.
     pub fn picture(&self, id: &EntryId) -> Result<Vec<Picture>, Error> {

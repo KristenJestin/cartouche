@@ -57,3 +57,4 @@ mod unpack;
 
 pub use error::Error;
 pub use sync::{Doing, Done, Newer, PassedOver, Status, Sync, Unsent};
+pub use unpack::unpack;

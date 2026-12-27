@@ -116,7 +116,7 @@ impl State {
     fn pad_changed(&mut self, change: Change, tx: &mut Tx) -> bool {
         match change {
             Change::Came(_) => {
-                if matches!(self.screen, Screen::Home) && self.controls.screen.is_none() {
+                if matches!(self.screen, Screen::Home) && !self.is_covered() {
                     // One press goes on with the last game.
                     tx.focus_when_shown("resume", true);
                 }
@@ -140,7 +140,7 @@ impl State {
                     return self.give_key(&of, &control.name(), tx);
                 }
                 let action = self.controls.store.keys(&of).action(&control.name());
-                if self.controls.screen.is_none()
+                if !self.is_covered()
                     && let Screen::Play(play) = &mut self.screen
                     && play.takes_presses()
                 {
@@ -207,13 +207,12 @@ impl State {
             tx.send_key(KeyEvent::from(arrow(way)));
             return false;
         }
-        let is_paused =
-            matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Paused));
+        let is_paused = matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Paused | Mode::AskingReset));
         let key = match action {
             Some(Action::Button(Button::A)) => Key::Enter,
             Some(Action::Button(Button::B)) => Key::Escape,
             // The button that opened the menu closes it.
-            Some(Action::Menu) if is_paused && self.controls.screen.is_none() => Key::Escape,
+            Some(Action::Menu) if is_paused && !self.is_covered() => Key::Escape,
             _ => return false,
         };
         tx.send_key(KeyEvent::from(key));

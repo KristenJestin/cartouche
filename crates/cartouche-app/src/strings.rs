@@ -1,8 +1,10 @@
 //! Every text the player reads.
 
 use cartouche_core::layout::Button;
+use cartouche_core::{Cause, Entry, Kind, MadeBy};
 use cartouche_input::{Action, Control, Way};
-use cartouche_library::Error;
+use cartouche_library::{Error, plain_text};
+use rune::LocalTime;
 
 use crate::update::Version;
 
@@ -26,6 +28,7 @@ pub const EMPTY_TEXT: &str = "Your DS and Game Boy Advance games will be here.";
 // Said by the buttons whose screen does not exist yet.
 pub const NO_PLAY_YET: &str = "Playing is not ready yet.";
 pub const NO_SAVES_YET: &str = "Earlier saves are not ready yet.";
+pub const SAVES_ELSEWHERE: &str = "Bring this game to this device to see its saves.";
 
 pub const BACK: &str = "Back";
 pub const DONE: &str = "Done";
@@ -76,6 +79,45 @@ pub const UNREADABLE_TITLE: &str = "Your games cannot be read";
 pub const PAUSED: &str = "Paused";
 pub const RESUME_GAME: &str = "Resume the game";
 pub const LEAVE_GAME: &str = "Leave";
+pub const LEAVE_KEEPS: &str = "keeps where you are";
+pub const SNAPSHOT: &str = "Snapshot";
+pub const SNAPSHOT_KEPT: &str = "Snapshot kept in the saves.";
+pub const RESET: &str = "Restart";
+pub const RESET_ASKS: &str = "asks first";
+pub const RESET_TITLE: &str = "Restart the game?";
+pub const RESET_TEXT: &str = "Where you are is kept first: you can come back to it from the saves.";
+pub const RESETTING: &str = "Restarting…";
+pub const CANCEL: &str = "Cancel";
+/// The keys, where there is only room for a word.
+pub const KEYS_CELL: &str = "Keys";
+pub const GAME_STOPPED: &str = "The game had to stop";
+
+pub const SAVES: &str = "Saves";
+pub const NOTHING_ERASED: &str = "Your saves are never erased.";
+pub const NOTHING_ERASED_TEXT: &str = " Going back first keeps where you are, in this list.";
+pub const GO_BACK_HERE: &str = "Go back here";
+pub const GOING_BACK: &str = "Going back…";
+pub const WAS_KEPT: &str = "Where you were is kept in the saves.";
+pub const NOT_WHERE_LEFT: &str =
+    "Where you left the game cannot be opened: it starts from its last save.";
+pub const NO_SAVES_TITLE: &str = "No save yet";
+pub const NO_SAVES_TEXT: &str =
+    "Those the game makes come here, with your snapshots. You can also import one.";
+pub const SAVE_IN_GAME: &str = "These are only snapshots, and an update may make them unusable. \
+     Save in the game too.";
+pub const IMPORT: &str = "Import";
+pub const IMPORT_SAVE: &str = "Import a save";
+pub const IMPORTING: &str = "Importing…";
+pub const IMPORTED: &str = "The save is in the list. To play from it, go back to it.";
+pub const ALREADY_IN_LIST: &str = "This save was already in the list: here it is.";
+pub const SAVE_FILES: &str = "Saves";
+pub const EXPORT_SAVE: &str = "Export this save";
+pub const EXPORTING: &str = "Exporting…";
+pub const EXPORTED: &str = "The save is exported.";
+pub const TOO_LARGE_SAVE: &str = "This file is larger than any save.";
+pub const UNREADABLE_ENTRY: &str = "Unreadable";
+pub const UNREADABLE_WHY: &str =
+    "This save is damaged, or a newer Cartouche made it. The others are not touched.";
 pub const BACK_TO_GAMES: &str = "Back to your games";
 pub const MENU: &str = "Menu";
 pub const SWAP_SCREENS: &str = "Swap the screens";
@@ -229,6 +271,116 @@ fn ago(seconds: u64) -> String {
         s if s < 2 * DAY => "yesterday".into(),
         s if s < 60 * DAY => format!("{} days ago", s / DAY),
         s => format!("{} months ago", s / (30 * DAY)),
+    }
+}
+
+/// A reason given by the core or by the system, as a sentence.
+pub fn sentence(why: &str) -> String {
+    let why = plain_text(why);
+    let mut letters = why.trim().trim_end_matches('.').chars();
+    let first = letters.next().map(|first| first.to_ascii_uppercase());
+    first.into_iter().chain(letters).chain(['.']).collect()
+}
+
+pub fn not_kept(why: &str) -> String {
+    format!("The snapshot was not taken. {}", sentence(why))
+}
+
+pub fn not_reset(why: &str) -> String {
+    format!("The game goes on as it was. {}", sentence(why))
+}
+
+pub fn not_gone_back(why: &str) -> String {
+    format!("Nothing changed: you are where you were. {}", sentence(why))
+}
+
+pub fn not_imported(why: &str) -> String {
+    format!("Nothing was added. {}", sentence(why))
+}
+
+pub fn not_exported(why: &str) -> String {
+    format!("The save was not exported. {}", sentence(why))
+}
+
+/// Where the file is written in place.
+pub fn half_exported(why: &str) -> String {
+    let why = sentence(why);
+    format!("The export failed, and the file may be incomplete: do not use it. {why}")
+}
+
+pub fn saves_unreadable(why: &str) -> String {
+    format!("The saves cannot be opened. {}", sentence(why))
+}
+
+pub fn not_listed(why: &str) -> String {
+    format!("Some saves are not in the list yet. {}", sentence(why))
+}
+
+pub fn stopped_by_itself(why: &str) -> String {
+    format!("Where you were is kept in the saves. {}", sentence(why))
+}
+
+/// What an entry of the saves is.
+pub fn entry_kind(entry: &Entry) -> &'static str {
+    match (entry.kind, entry.cause.made_by()) {
+        (Kind::Save, _) => "Game save",
+        (Kind::Snapshot, MadeBy::Automatic) => "Auto snapshot",
+        (Kind::Snapshot, _) => SNAPSHOT,
+    }
+}
+
+/// Where an entry comes from.
+pub fn entry_cause(entry: &Entry) -> String {
+    if let Some(from) = &entry.from {
+        return format!("Made on {}", plain_text(from));
+    }
+    match entry.cause {
+        Cause::Saved => "Made in the game",
+        Cause::Unfinished => "Maybe not finished by the game",
+        Cause::Imported => "Imported from a file",
+        Cause::Asked => "Made by you",
+        Cause::BeforeReset => "Kept before a restart",
+        Cause::BeforeGoingBack => "Kept before going back",
+        Cause::Leaving => "Kept when you left",
+    }
+    .into()
+}
+
+/// In place of the cause of the entry where the player is.
+pub const WHERE_YOU_ARE: &str = "Where you are";
+
+/// What a screen reader says of the button of an entry.
+pub fn go_back_to(time: &str, kind: &str) -> String {
+    format!("{GO_BACK_HERE}, {time}, {kind}")
+}
+
+pub fn time(at: LocalTime) -> String {
+    format!("{:02}:{:02}", at.hour, at.minute)
+}
+
+/// The day of an entry, above the entries of that day.
+pub fn day(at: LocalTime, today: LocalTime, yesterday: LocalTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let date = |of: LocalTime| (of.year, of.month, of.day);
+    let month = MONTHS[(at.month as usize - 1) % 12];
+    match () {
+        () if date(at) == date(today) => "Today".into(),
+        () if date(at) == date(yesterday) => "Yesterday".into(),
+        () if at.year == today.year => format!("{} {month}", at.day),
+        () => format!("{} {month} {}", at.day, at.year),
     }
 }
 
@@ -388,6 +540,25 @@ mod tests {
             names.map(keyboard_key),
             ["X", "4", "Up arrow", "Shift right", "Enter", "F5"]
         );
+    }
+
+    #[test]
+    fn a_day_is_named_from_today() {
+        let at = |days: i64| LocalTime::at_offset(days * 86_400_000, 0);
+        // 1970-01-01 is day 0.
+        let named = |of| day(at(of), at(400), at(399));
+        assert_eq!(named(400), "Today");
+        assert_eq!(named(399), "Yesterday");
+        assert_eq!(named(398), "3 February");
+        assert_eq!(named(10), "11 January 1970");
+        // A clock that went backwards.
+        assert_eq!(named(401), "6 February");
+    }
+
+    #[test]
+    fn a_reason_reads_as_a_sentence() {
+        assert_eq!(sentence("the disk is full"), "The disk is full.");
+        assert_eq!(sentence("It is done."), "It is done.");
     }
 
     #[test]

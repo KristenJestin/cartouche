@@ -775,8 +775,11 @@ fn a_game_that_cannot_start_again_says_that_it_ended_and_loses_nothing() {
     assert_eq!(device.game_save(), save(2));
     drop(session);
     device.game(QUIET_GAME);
-    let present = entries(&timeline)[0].clone();
-    assert_eq!(present.cause, Cause::BeforeGoingBack);
+    assert_eq!(
+        causes(&timeline)[..2],
+        [Cause::Leaving, Cause::BeforeGoingBack]
+    );
+    let present = entries(&timeline)[1].clone();
     let session = device.start(&timeline, Some(&present.id)).unwrap();
     session.leave().unwrap();
 }
@@ -944,4 +947,104 @@ fn the_app_killed_at_any_step_loses_no_entry() {
         steps += 1;
     }
     assert!(steps > 20, "{steps}");
+}
+
+/// Where the player really is, as the timeline says it: the newest `Leaving`.
+fn left(timeline: &Timeline) -> (u32, Vec<u8>) {
+    let all = entries(timeline);
+    let left = all.iter().find(|e| e.cause == Cause::Leaving);
+    moment(timeline, &left.expect("a place where it was left").id)
+}
+
+fn leavings(timeline: &Timeline) -> usize {
+    let all = causes(timeline);
+    all.iter().filter(|cause| **cause == Cause::Leaving).count()
+}
+
+#[test]
+fn leaving_after_a_snapshot_says_where_the_player_is() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    // The first time nothing was ever left; the second time something was.
+    for _ in 0..2 {
+        let session = device.start(&timeline, None).unwrap();
+        device.play();
+        session.pause().unwrap();
+        let asked = session.snapshot().unwrap();
+        session.leave().unwrap();
+        assert_eq!(left(&timeline), moment(&timeline, &asked));
+        let session = device.start(&timeline, None).unwrap();
+        device.play();
+        device.play();
+        session.leave().unwrap();
+        assert_ne!(left(&timeline), moment(&timeline, &asked));
+    }
+}
+
+#[test]
+fn after_going_back_or_a_reset_the_player_is_at_the_new_moment_without_a_frame() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    let first = session.snapshot().unwrap();
+    let of_first = timeline.picture(&first).unwrap();
+    device.play();
+    session.away().unwrap();
+    assert_ne!(left(&timeline), moment(&timeline, &first));
+
+    session.go_back(&first).unwrap();
+    session.away().unwrap();
+    assert_eq!(left(&timeline), moment(&timeline, &first));
+    let newest = entries(&timeline)[0].clone();
+    assert_eq!(newest.cause, Cause::Leaving);
+    assert!(timeline.picture(&newest.id).unwrap() == of_first);
+    let count = leavings(&timeline);
+    session.away().unwrap();
+    assert_eq!(leavings(&timeline), count, "away twice at the same moment");
+
+    session.reset().unwrap();
+    session.away().unwrap();
+    assert_eq!(left(&timeline).0, 0);
+
+    session.go_back(&first).unwrap();
+    session.leave().unwrap();
+    assert_eq!(left(&timeline), moment(&timeline, &first));
+
+    // Started from where it was left, and left at once: it is known already.
+    let count = leavings(&timeline);
+    let newest = entries(&timeline)[0].id.clone();
+    let session = device.start(&timeline, Some(&newest)).unwrap();
+    session.pause().unwrap();
+    let is_still = session.live.moves.load(Ordering::Acquire) == 0;
+    session.leave().unwrap();
+    assert!(!is_still || leavings(&timeline) == count);
+}
+
+#[test]
+fn a_game_that_cannot_start_again_was_left_where_the_player_was() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let id = timeline.import(&save(1)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.away().unwrap();
+    session.resume().unwrap();
+    device.play();
+    session.pause().unwrap();
+    device.game("refuse");
+    assert!(matches!(session.go_back(&id), Err(Error::Ended(_))));
+    let _ = session.leave();
+    let all = entries(&timeline);
+    let kept = all.iter().find(|e| e.cause == Cause::BeforeGoingBack);
+    assert_eq!(left(&timeline), moment(&timeline, &kept.unwrap().id));
 }

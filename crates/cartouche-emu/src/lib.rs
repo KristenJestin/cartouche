@@ -15,7 +15,7 @@ mod player;
 mod save;
 mod state;
 
-pub use engine::{Output, Setup};
+pub use engine::{Beginning, Output, Setup};
 pub use error::Error;
 pub use game::System;
 pub use libretro::{Buttons, Picture};

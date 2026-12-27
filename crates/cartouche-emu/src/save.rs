@@ -185,16 +185,47 @@ impl<D: Disk> Files<D> {
 }
 
 /// Makes `bytes` the save the game finds next time, whole or not at all: whatever step this stops
-/// at, the game finds the save it would have found before, or this one. What the game was still
-/// writing is dropped with the rest, so whoever calls this has kept it.
+/// at, the game finds the save it would have found before, or this one. After an error it finds the
+/// one from before. What was there is dropped, the unsettled save included, so whoever calls this
+/// has kept it all.
 ///
-/// Never while a game runs on this save: it would write its own over it.
+/// Never while a game runs on this save: it would write its own over it. To start a game with
+/// another save, see [`crate::Beginning::Save`].
 pub fn replace_save(disk: &mut dyn Disk, save: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut files = Files {
-        path: save.to_owned(),
-        disk,
+    let unsettled = beside(save, UNSETTLED);
+    let (part, unsettled_part) = (beside(save, PART), beside(&unsettled, PART));
+    let holds = |path: &Path| read(path).is_ok_and(|found| found.as_deref() == Some(bytes));
+    let has_unsettled = unsettled.exists();
+    if holds(save) {
+        return if has_unsettled {
+            disk.remove(&unsettled)
+        } else {
+            Ok(())
+        };
+    }
+    // All that takes space comes first. Then one rename changes what the game finds: the unsettled
+    // file goes before the other. A rename may be done and still say it failed.
+    let mut change = || {
+        disk.write(&part, bytes)?;
+        if has_unsettled {
+            disk.write(&unsettled_part, bytes)?;
+            let renamed = disk.rename(&unsettled_part, &unsettled);
+            renamed.or_else(|e| holds(&unsettled).then_some(()).ok_or(e))
+        } else {
+            let renamed = disk.rename(&part, save);
+            renamed.or_else(|e| holds(save).then_some(()).ok_or(e))
+        }
     };
-    files.write_finished(bytes, false).map(drop)
+    if let Err(e) = change() {
+        let _ = disk.remove(&part);
+        let _ = disk.remove(&unsettled_part);
+        return Err(e);
+    }
+    // From here on the game finds the right save, even if this fails.
+    if has_unsettled && disk.rename(&part, save).is_ok() {
+        let _ = disk.remove(&unsettled);
+    }
+    Ok(())
 }
 
 /// How long the memory must stay the same for the game to have finished writing.
@@ -270,8 +301,14 @@ impl Keeper {
             ));
         }
         let mut kept = None;
+        let mut strayed = false;
         if !settled && let Some(finished) = read(&files.path)? {
-            kept = Some(files.keep(&finished)?);
+            // Without space the game starts all the same: `<save>` stays, and nothing replaces it
+            // before it is put aside.
+            match files.keep(&finished) {
+                Ok(path) => kept = Some(path),
+                Err(_) => strayed = true,
+            }
         }
         let keeper = Keeper {
             files,
@@ -279,7 +316,7 @@ impl Keeper {
             finished: if settled { seen.clone() } else { Vec::new() },
             seen,
             pending: None,
-            strayed: false,
+            strayed,
         };
         Ok((keeper, kept))
     }
@@ -335,7 +372,7 @@ impl Keeper {
         Ok(())
     }
 
-    /// Before a state replaces the present moment: puts the memory aside if `<save>` does not hold
+    /// Before a state or a reset replaces the present moment: puts the memory aside if `<save>` does not hold
     /// it, and says where.
     pub fn keep(&mut self, memory: &[u8]) -> io::Result<Option<PathBuf>> {
         if !changed(memory, &self.finished) {
@@ -542,6 +579,31 @@ mod tests {
         std::fs::write(&path, OLD).unwrap();
         assert!(Keeper::load(path.clone(), System::Ds, None).is_err());
         assert_eq!(std::fs::read(path).unwrap(), OLD);
+    }
+
+    #[test]
+    fn a_finished_save_that_cannot_be_put_aside_at_the_start_is_before_it_is_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.sav");
+        std::fs::write(&path, OLD).unwrap();
+        std::fs::write(beside(&path, UNSETTLED), CAUGHT).unwrap();
+        // A folder in the way: nothing can be put aside.
+        let way = beside(&path, ".kept-1.part");
+        std::fs::create_dir(&way).unwrap();
+        let mut memory = [0; 8];
+        let (mut keeper, kept) = Keeper::load(path.clone(), System::Ds, Some(&mut memory)).unwrap();
+        assert_eq!((kept, &memory[..]), (None, &CAUGHT[..8]));
+        let start = Instant::now();
+        let mut finish = |from: u64| {
+            keeper.watch(b"finished", start + Duration::from_secs(from), 1.0)?;
+            keeper.watch(b"finished", start + Duration::from_secs(from + 2), 1.0)
+        };
+        assert!(finish(0).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), OLD);
+        std::fs::remove_dir(&way).unwrap();
+        finish(3).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"finished");
+        assert_eq!(std::fs::read(beside(&path, ".kept-1")).unwrap(), OLD);
     }
 
     /// A save of 8 bytes, watched at 60 frames per second.

@@ -3,6 +3,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -126,7 +127,10 @@ pub(crate) enum Job {
     /// Opens the saves of a game that does not run.
     Open(PathBuf, Folders),
     Read,
+    /// Read on another thread first.
     Import(FileHandle),
+    /// What the file held.
+    Add(Result<Vec<u8>, String>),
     Export(EntryId, FileHandle),
 }
 
@@ -139,12 +143,15 @@ pub(crate) enum Did {
         /// The list held this save already.
         was_there: bool,
     },
+    /// The error is all that is to be said.
     Exported(Result<(), String>),
 }
 
-/// One thing after the other, on a thread that ends once the screen is closed.
+/// One thing after the other, on a thread that ends once the screen is closed. It alone holds the
+/// saves: a file the player picked may take any time to answer, and has a thread without them.
 pub(crate) struct Clerk {
-    jobs: Sender<Job>,
+    jobs: Arc<Sender<Job>>,
+    waker: Waker,
     done: Receiver<Did>,
 }
 
@@ -154,20 +161,43 @@ impl Clerk {
         let (jobs, inbox) = mpsc::channel();
         let (outbox, done) = mpsc::channel();
         let is_played = timeline.is_some();
+        let theirs = waker.clone();
         std::thread::spawn(move || {
             let mut timeline = timeline;
             for job in inbox {
+                if let (Job::Export(id, file), Some(timeline)) = (&job, &timeline) {
+                    let save = timeline.export(id).map_err(|error| error.to_string());
+                    let (file, outbox, waker) = (file.clone(), outbox.clone(), theirs.clone());
+                    std::thread::spawn(move || {
+                        let _ = outbox.send(Did::Exported(export(save, &file)));
+                        waker();
+                    });
+                    continue;
+                }
                 for did in work(job, &mut timeline, is_played) {
                     // Nobody is there to be told: the screen was closed.
                     let _ = outbox.send(did);
                 }
-                waker();
+                theirs();
             }
         });
-        Clerk { jobs, done }
+        let jobs = Arc::new(jobs);
+        Clerk { jobs, waker, done }
     }
 
     pub(crate) fn ask(&self, job: Job) {
+        if let Job::Import(file) = job {
+            // Closed meanwhile, the screen is not kept by this.
+            let (jobs, waker) = (Arc::downgrade(&self.jobs), self.waker.clone());
+            std::thread::spawn(move || {
+                let save = read_save(&file);
+                if let Some(jobs) = jobs.upgrade() {
+                    let _ = jobs.send(Job::Add(save));
+                }
+                waker();
+            });
+            return;
+        }
         let _ = self.jobs.send(job);
     }
 
@@ -190,11 +220,15 @@ fn work(job: Job, timeline: &mut Option<Timeline>, is_played: bool) -> Vec<Did> 
     };
     let read = || Did::Read(Rows::read(timeline, is_played));
     match job {
-        Job::Open(..) => Vec::new(),
+        // Done elsewhere.
+        Job::Open(..) | Job::Import(_) | Job::Export(..) => Vec::new(),
         Job::Read => vec![read()],
-        Job::Import(file) => {
+        Job::Add(save) => {
             let before = timeline.list();
-            let result = import(timeline, &file);
+            let result = save.and_then(|save| {
+                let added = timeline.import(&save);
+                added.map_err(|error| error.to_string())
+            });
             let is_it = |listed: &Listed| match (listed, &result) {
                 (Listed::Entry(entry), Ok(id)) => entry.id == *id,
                 _ => false,
@@ -202,11 +236,10 @@ fn work(job: Job, timeline: &mut Option<Timeline>, is_played: bool) -> Vec<Did> 
             let was_there = before.iter().any(is_it);
             vec![read(), Did::Imported { result, was_there }]
         }
-        Job::Export(id, file) => vec![Did::Exported(export(timeline, &id, &file))],
     }
 }
 
-fn import(timeline: &Timeline, file: &FileHandle) -> Result<EntryId, String> {
+fn read_save(file: &FileHandle) -> Result<Vec<u8>, String> {
     let too_large = || strings::TOO_LARGE_SAVE.to_owned();
     if file.size().is_some_and(|size| size > LARGEST) {
         return Err(too_large());
@@ -218,18 +251,20 @@ fn import(timeline: &Timeline, file: &FileHandle) -> Result<EntryId, String> {
     if bytes.len() as u64 > LARGEST {
         return Err(too_large());
     }
-    let save = cartouche_sync::unpack(bytes)?;
-    timeline.import(&save).map_err(|error| error.to_string())
+    cartouche_sync::unpack(bytes)
 }
 
-fn export(timeline: &Timeline, id: &EntryId, file: &FileHandle) -> Result<(), String> {
-    // Read first: the file there is replaced only by a save that is whole.
-    let save = timeline.export(id).map_err(|error| error.to_string())?;
-    let written = match file.path() {
-        Some(path) => write(path, &save),
-        None => file.write_bytes(&save),
-    };
-    written.map_err(|error| error.to_string())
+fn export(save: Result<Vec<u8>, String>, file: &FileHandle) -> Result<(), String> {
+    // Read first: a save that cannot be read touches no file.
+    let save = save.map_err(|why| strings::not_exported(&why))?;
+    match file.path() {
+        Some(path) => write(path, &save).map_err(|error| strings::not_exported(&error.to_string())),
+        // On Android: what the file held goes away as the writing begins.
+        None => {
+            let written = file.write_bytes(&save);
+            written.map_err(|error| strings::half_exported(&error.to_string()))
+        }
+    }
 }
 
 fn write(path: &Path, save: &[u8]) -> std::io::Result<()> {

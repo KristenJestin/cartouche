@@ -93,6 +93,8 @@ struct Shared {
     /// The timeline has entries that the game added by itself.
     added: Arc<AtomicBool>,
     answer: Mutex<Option<Answer>>,
+    /// It did not start where it was left.
+    elsewhere: AtomicBool,
 }
 
 /// Dropping it ends the game and waits for its save to be on the disk.
@@ -149,7 +151,8 @@ impl Game {
                     waker();
                 };
                 match start(what, folders, output, news) {
-                    Ok((console, session)) => {
+                    Ok((console, session, elsewhere)) => {
+                        theirs.elsewhere.store(elsewhere, Ordering::Release);
                         *lock(&theirs.timeline) = Some(session.timeline().clone());
                         *theirs
                             .session
@@ -195,6 +198,11 @@ impl Game {
     /// Whether the game added entries since the last call.
     pub fn take_added(&self) -> bool {
         self.shared.added.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the game started from its save because where it was left could not be opened, once.
+    pub fn take_elsewhere(&self) -> bool {
+        self.shared.elsewhere.swap(false, Ordering::AcqRel)
     }
 
     pub fn input(&self, buttons: Buttons, stylus: Option<(u8, u8)>) {
@@ -281,12 +289,13 @@ pub(crate) fn open_saves(file: &Path, folders: &Folders) -> Result<(Console, Tim
     Ok((console, timeline))
 }
 
+/// Says at the end whether the game was left somewhere it could not start from.
 fn start(
     what: Start,
     folders: Folders,
     output: impl Fn() -> ToDevice,
     news: impl Fn(News) + Clone + Send + 'static,
-) -> Result<(Console, Session), Error> {
+) -> Result<(Console, Session, bool), Error> {
     let (console, timeline) = match what.saves {
         Some(saves) => saves,
         None => open_saves(&what.file, &folders)?,
@@ -301,11 +310,14 @@ fn start(
     };
     if let Some(chosen) = &what.from {
         // Anywhere else would not be what the player asked for.
-        return Ok((console, start(Some(chosen))?));
+        return Ok((console, start(Some(chosen))?, false));
     }
     // Another version of the emulator may refuse where the game was left: its save remains.
-    let left = left(&timeline).and_then(|id| start(Some(&id)).ok());
-    Ok((console, left.map_or_else(|| start(None), Ok)?))
+    let left = left(&timeline);
+    if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
+        return Ok((console, session, false));
+    }
+    Ok((console, start(None)?, left.is_some()))
 }
 
 /// A save this much newer than where the game was left was made by leaving it.
@@ -356,6 +368,11 @@ fn obey(
             Order::GoBack(to) => session.go_back(to),
             Order::Leave => break,
         };
+        if order == Order::Away {
+            // Where the player is, or fewer of the old ones.
+            shared.added.store(true, Ordering::Release);
+            waker();
+        }
         match (done, order.asked()) {
             (Err(Error::Ended(why)), _) => {
                 stopped = Some(why.to_string());

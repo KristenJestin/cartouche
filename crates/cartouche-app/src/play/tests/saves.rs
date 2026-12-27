@@ -113,6 +113,14 @@ impl Phone {
         found.unwrap_or_else(|| panic!("no {cause:?} in {:?}", self.entries()))
     }
 
+    /// Where the list says the player is.
+    fn resumes(&self) -> Entry {
+        let saves = self.screen.state.saves.as_ref().unwrap();
+        let id = saves.rows.as_ref().unwrap().resumes.clone().unwrap();
+        let mut entries = self.entries().into_iter();
+        entries.find(|entry| entry.id == id).unwrap()
+    }
+
     fn take_snapshot(&mut self) {
         self.press("snapshot");
         self.until("it is kept", |phone| {
@@ -158,13 +166,36 @@ impl Phone {
         assert!(inside, "{key} at {:?} in {width}x{height}", [x, y, w, h]);
     }
 
+    /// It is read as before, but its content is not what it was.
+    fn spoil(&self, entry: &Entry) {
+        let file = self.file_of(entry);
+        let bytes = std::io::Cursor::new(std::fs::read(&file).unwrap());
+        let mut zip = zip::ZipArchive::new(bytes).unwrap();
+        let mut files = Vec::new();
+        for at in 0..zip.len() {
+            let mut each = zip.by_index(at).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut each, &mut bytes).unwrap();
+            if at > 0 {
+                bytes.fill(0);
+            }
+            files.push((each.name().unwrap().to_string(), bytes));
+        }
+        assert_eq!(files[0].0, "entry.txt");
+        let files: Vec<_> = files.iter().map(|(n, b)| (n.as_str(), &b[..])).collect();
+        std::fs::write(file, zip_of(&files)).unwrap();
+    }
+
     fn damage(&self, entry: &Entry) {
+        std::fs::write(self.file_of(entry), b"not an entry").unwrap();
+    }
+
+    fn file_of(&self, entry: &Entry) -> PathBuf {
         let games = std::fs::read_dir(self.folder.path().join("data/saves")).unwrap();
         for game in games.flatten() {
             for file in files_under(&game.path()) {
                 if file.to_string_lossy().contains(&entry.id.to_string()) {
-                    std::fs::write(file, b"not an entry").unwrap();
-                    return;
+                    return file;
                 }
             }
         }
@@ -454,23 +485,35 @@ fn going_back_to_what_is_damaged_since_is_said_and_changes_nothing() {
 fn a_game_that_cannot_go_on_ends_says_so_and_loses_nothing() {
     let mut phone = Phone::at_home(EARLY, PORTRAIT);
     phone.play_from_home();
+    phone.leave();
+    phone.press("resume");
+    phone.runs();
     phone.saves_by_itself();
     phone.back();
     phone.open_saves(SAVES_IN_GAME);
     let save = phone.entry(Cause::Saved);
-    let core = std::fs::read_dir(phone.folder.path()).unwrap().flatten();
-    for file in core.filter(|file| file.path().is_file()) {
-        std::fs::remove_file(file.path()).unwrap();
-    }
+    // The game, and not the core: once loaded, Windows does not remove a library, and macOS starts it
+    // again without its file.
+    let file = phone.game_file();
+    let away = file.with_extension("away");
+    std::fs::rename(&file, &away).unwrap();
     phone.press(&go_key(&save.id));
     phone.until("it is said", |phone| phone.shows("failed"));
     phone.settle();
     assert!(!phone.shows("saves-screen") && !phone.sounds());
+    std::fs::rename(&away, &file).unwrap();
     phone.press("back-to-games");
     phone.until("the home is back", |phone| phone.shows("resume"));
     phone.settle();
+    assert_eq!(phone.save(), Some(saved()));
     phone.open_saves(SAVES);
-    phone.entry(Cause::BeforeGoingBack);
+    let kept = phone.entry(Cause::BeforeGoingBack);
+    assert_eq!(phone.resumes().sha256, kept.sha256);
+    let times = phone.back_to().1;
+    phone.back();
+    phone.press("resume");
+    phone.runs();
+    assert_eq!(phone.back_to().1, times + 1);
 }
 
 #[test]
@@ -757,4 +800,192 @@ fn androids_back_closes_what_is_on_top_and_never_the_game() {
     assert!(!phone.shows("saves-screen") && phone.shows("sheet"));
     phone.back();
     assert!(!phone.shows("sheet") && phone.play().is_some());
+}
+
+// Where the player is.
+
+#[test]
+fn a_snapshot_then_leaving_resumes_at_that_moment() {
+    // The game saves more than ten seconds after it was first left.
+    let late = ("Comet Drift.gba", "save=512\nwrite=720-728");
+    let mut phone = Phone::at_home(late, PORTRAIT);
+    let mut waits = [false, true].into_iter();
+    phone.play_from_home();
+    loop {
+        // Without an earlier place where it was left, then with one, older than the save.
+        let is_late = waits.next();
+        if is_late == Some(true) {
+            phone.saves_by_itself();
+        }
+        phone.back();
+        phone.take_snapshot();
+        phone.leave();
+        phone.open_saves(SAVES);
+        let asked = phone.entry(Cause::Asked);
+        assert_eq!(phone.resumes().sha256, asked.sha256);
+        phone.back();
+        let times = phone.back_to().1;
+        phone.press("resume");
+        phone.runs();
+        assert_eq!(phone.back_to().1, times + 1);
+        if is_late == Some(true) {
+            assert!(phone.back_to().0 > 720);
+            return;
+        }
+    }
+}
+
+#[test]
+fn going_back_or_restarting_then_leaving_at_once_resumes_there() {
+    let mut phone = Phone::at_home(EARLY, PORTRAIT);
+    phone.play_from_home();
+    phone.back();
+    phone.take_snapshot();
+    phone.press("resume-game");
+    let before = phone.frames();
+    phone.until("it goes on", |phone| phone.frames() > before + 20);
+    phone.back();
+    phone.open_saves(SAVES_IN_GAME);
+    let old = phone.entry(Cause::Asked);
+    // Time does not go on while the app is not on the screen.
+    phone.seen(false);
+    phone.press(&go_key(&old.id));
+    phone.until("the list is closed", |phone| !phone.shows("saves-screen"));
+    phone.leave();
+    phone.open_saves(SAVES);
+    assert_eq!(phone.resumes().sha256, old.sha256);
+    phone.back();
+    phone.seen(true);
+
+    phone.press("resume");
+    phone.runs();
+    phone.back();
+    phone.press("reset-game");
+    phone.settle();
+    phone.seen(false);
+    phone.press("do-reset");
+    phone.until("it restarted", |phone| phone.log().contains("reset"));
+    phone.until("it is said", |phone| {
+        phone.screen.state.notice == Some(strings::WAS_KEPT.into())
+    });
+    phone.leave();
+    phone.open_saves(SAVES);
+    assert_eq!(phone.resumes().cause, Cause::Leaving);
+    phone.back();
+    phone.seen(true);
+    phone.press("resume");
+    phone.runs();
+    assert_eq!(phone.back_to().0, 0);
+}
+
+#[test]
+fn where_the_player_was_that_cannot_be_opened_is_said_from_the_home_and_from_the_list() {
+    for from_list in [false, true] {
+        let mut phone = Phone::at_home(EARLY, PORTRAIT);
+        phone.play_from_home();
+        phone.saves_by_itself();
+        phone.leave();
+        phone.open_saves(SAVES);
+        let left = phone.resumes();
+        phone.spoil(&left);
+        if from_list {
+            phone.press(&go_key(&left.id));
+        } else {
+            phone.back();
+            phone.press("resume");
+        }
+        phone.runs();
+        assert_eq!(phone.back_to().1, 0);
+        assert_eq!(
+            phone.screen.state.notice,
+            Some(strings::NOT_WHERE_LEFT.into())
+        );
+    }
+}
+
+#[test]
+fn coming_back_to_the_app_reads_the_list_again() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.back();
+    phone.open_saves(SAVES_IN_GAME);
+    assert!(phone.entries().iter().all(|e| e.cause != Cause::Leaving));
+    phone.seen(false);
+    phone.seen(true);
+    phone.until("where it was left is in the list", |phone| {
+        phone.entries().iter().any(|e| e.cause == Cause::Leaving)
+    });
+}
+
+// A file that is slow, or that cannot be written.
+
+/// Answers once it is told to; what is written stops halfway.
+struct Slow(Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+
+impl rune::FileHandleProvider for Slow {
+    fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let answer = self.0.lock().unwrap().take().unwrap();
+        let _ = answer.recv();
+        Ok(Box::new(std::io::Cursor::new(vec![1; 512])))
+    }
+
+    fn writer(&self) -> std::io::Result<Box<dyn Write + Send>> {
+        struct Half(usize);
+        impl Write for Half {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 > 0 {
+                    return Err(std::io::Error::other("no space left"));
+                }
+                self.0 = (bytes.len() / 2).max(1);
+                Ok(self.0)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        Ok(Box::new(Half(0)))
+    }
+}
+
+#[test]
+fn a_slow_file_does_not_hold_the_saves_once_the_screen_is_closed() {
+    let mut phone = with_many(0, PORTRAIT);
+    phone.open_saves(SAVES);
+    phone.press("import-save");
+    let (answer, waits) = std::sync::mpsc::channel();
+    let slow = Slow(Mutex::new(Some(waits)));
+    phone.pick(Some(FileHandle::from_provider("slow.sav", slow)));
+    phone.settle();
+    phone.back();
+    phone.press("resume");
+    phone.runs();
+    drop(answer);
+    phone.settle();
+    phone.back();
+    phone.open_saves(SAVES_IN_GAME);
+    assert!(phone.entries().iter().all(|e| e.cause != Cause::Imported));
+}
+
+#[test]
+fn the_file_picker_answers_the_screen_that_asked_and_no_other() {
+    let mut phone = with_many(0, PORTRAIT);
+    phone.open_saves(SAVES);
+    phone.press("import-save");
+    phone.back();
+    phone.open_saves(SAVES);
+    let count = phone.entries().len();
+    phone.pick(Some(FileHandle::from_bytes("late.sav", vec![1; 512])));
+    std::thread::sleep(Duration::from_millis(200));
+    phone.settle();
+    assert_eq!((phone.said().as_str(), phone.entries().len()), ("", count));
+}
+
+#[test]
+fn an_export_that_stops_halfway_says_that_the_file_may_be_incomplete() {
+    let mut phone = with_many(0, PORTRAIT);
+    phone.open_saves(SAVES);
+    let save = phone.entry(Cause::Saved);
+    phone.press(&export_key(&save.id));
+    let half = Slow(Mutex::new(None));
+    phone.pick(Some(FileHandle::from_provider("half.sav", half)));
+    phone.until_said("the file may be incomplete");
 }

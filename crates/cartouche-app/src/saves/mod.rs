@@ -7,7 +7,7 @@ pub(crate) mod view;
 
 use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use cartouche_core::layout::Console;
@@ -39,6 +39,8 @@ pub(crate) struct Saves {
     /// They are open here, and nowhere else.
     opened: Option<(Console, Timeline)>,
     clerk: Clerk,
+    /// What a file picker answers to: this screen, and not the next one.
+    this: Rc<()>,
     /// `None` until they are read.
     pub(crate) rows: Option<Rc<Rows>>,
     pub(crate) pictures: Option<Pictures>,
@@ -95,7 +97,7 @@ impl Saves {
                     self.doing = None;
                     told = Some(Told::Said(match result {
                         Ok(()) => strings::EXPORTED.into(),
-                        Err(why) => strings::not_exported(&why),
+                        Err(why) => why,
                     }));
                 }
             }
@@ -174,6 +176,7 @@ impl State {
             game,
             opened: None,
             clerk,
+            this: Rc::new(()),
             rows: None,
             pictures: None,
             doing: None,
@@ -340,9 +343,13 @@ impl State {
             ..FileDialogOptions::default()
         }
         .filter(strings::SAVE_FILES, &["sav", "srm", "dsv", "zip"]);
-        tx.pick_file(options, |s: &mut State, picked: FileHandleResult, tx| {
-            s.with_file(picked, Doing::Importing, Job::Import, tx);
-        });
+        let asker = Rc::downgrade(&saves.this);
+        tx.pick_file(
+            options,
+            move |s: &mut State, picked: FileHandleResult, tx| {
+                s.with_file(&asker, picked, Doing::Importing, Job::Import, tx);
+            },
+        );
     }
 
     pub(crate) fn pick_export(&mut self, id: EntryId, tx: &mut Tx) {
@@ -359,19 +366,30 @@ impl State {
             ..FileDialogOptions::default()
         }
         .filter(strings::SAVE_FILES, &["sav"]);
-        tx.pick_save_file(options, |s: &mut State, picked: FileHandleResult, tx| {
-            s.with_file(picked, Doing::Exporting, |file| Job::Export(id, file), tx);
-        });
+        let asker = Rc::downgrade(&saves.this);
+        tx.pick_save_file(
+            options,
+            move |s: &mut State, picked: FileHandleResult, tx| {
+                let export = |file| Job::Export(id, file);
+                s.with_file(&asker, picked, Doing::Exporting, export, tx);
+            },
+        );
     }
 
     /// The player chose a file, or changed their mind.
     fn with_file(
         &mut self,
+        asker: &Weak<()>,
         picked: FileHandleResult,
         doing: Doing,
         job: impl FnOnce(FileHandle) -> Job,
         tx: &mut Tx,
     ) {
+        let asker = asker.upgrade();
+        let is_it = |saves: &Saves| asker.is_some_and(|asker| Rc::ptr_eq(&asker, &saves.this));
+        if !self.saves.as_ref().is_some_and(is_it) {
+            return;
+        }
         match picked {
             Ok(Some(file)) => {
                 // Something else may have been asked while the picker was open.

@@ -93,11 +93,13 @@ pub const KEYS_CELL: &str = "Keys";
 pub const GAME_STOPPED: &str = "The game had to stop";
 
 pub const SAVES: &str = "Saves";
-pub const NOTHING_ERASED: &str = "Nothing is ever erased.";
+pub const NOTHING_ERASED: &str = "Your saves are never erased.";
 pub const NOTHING_ERASED_TEXT: &str = " Going back first keeps where you are, in this list.";
 pub const GO_BACK_HERE: &str = "Go back here";
 pub const GOING_BACK: &str = "Going back…";
 pub const WAS_KEPT: &str = "Where you were is kept in the saves.";
+pub const NOT_WHERE_LEFT: &str =
+    "Where you left the game cannot be opened: it starts from its last save.";
 pub const NO_SAVES_TITLE: &str = "No save yet";
 pub const NO_SAVES_TEXT: &str =
     "Those the game makes come here, with your snapshots. You can also import one.";
@@ -298,6 +300,12 @@ pub fn not_imported(why: &str) -> String {
 
 pub fn not_exported(why: &str) -> String {
     format!("The save was not exported. {}", sentence(why))
+}
+
+/// Where the file is written in place.
+pub fn half_exported(why: &str) -> String {
+    let why = sentence(why);
+    format!("The export failed, and the file may be incomplete: do not use it. {why}")
 }
 
 pub fn saves_unreadable(why: &str) -> String {

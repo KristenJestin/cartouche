@@ -318,6 +318,10 @@ impl Play {
         self.game.take_added()
     }
 
+    pub(crate) fn take_elsewhere(&self) -> bool {
+        self.game.take_elsewhere()
+    }
+
     /// The game runs, or did.
     pub(crate) fn has_started(&self) -> bool {
         self.console.is_some()

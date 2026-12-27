@@ -405,7 +405,12 @@ impl State {
             // What stopped it is said over the game.
             self.saves = None;
         }
-        if self.poll_going_back(tx) {
+        let is_elsewhere = play.has_started() && play.take_elsewhere();
+        let has_gone = self.poll_going_back(tx);
+        if is_elsewhere {
+            self.say(strings::NOT_WHERE_LEFT, tx);
+        }
+        if has_gone || is_elsewhere {
             return true;
         }
         let Screen::Play(play) = &mut self.screen else {

@@ -7,6 +7,7 @@ pub mod layout;
 pub mod library;
 mod measure;
 mod platform;
+pub mod play;
 pub mod strings;
 mod theme;
 mod view;

@@ -84,7 +84,11 @@ const DS_SCREEN: usize = 192;
 /// The player never chooses any of this: melonDS DS runs with its built-in system files, starts
 /// the game directly and draws in software on a thread of its own. The two screens come one above
 /// the other without a gap, the stylus as a pointer over them, and the clock is the device's.
-pub(crate) const DS_OPTIONS: [(&CStr, &CStr); 13] = [
+///
+/// There is no online play, so the core sets up no network. It still loads the system's packet
+/// capture library, where there is one, and lists the network devices: no option stops that, the
+/// core does it before it reads any.
+pub(crate) const DS_OPTIONS: [(&CStr, &CStr); 14] = [
     (c"melonds_console_mode", c"ds"),
     (c"melonds_sysfile_mode", c"builtin"),
     (c"melonds_boot_mode", c"direct"),
@@ -98,6 +102,7 @@ pub(crate) const DS_OPTIONS: [(&CStr, &CStr); 13] = [
     (c"melonds_show_cursor", c"disabled"),
     (c"melonds_show_current_layout", c"disabled"),
     (c"melonds_start_time_mode", c"real"),
+    (c"melonds_network_mode", c"disabled"),
 ];
 
 #[repr(C)]

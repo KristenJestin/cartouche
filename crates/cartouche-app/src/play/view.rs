@@ -139,9 +139,11 @@ fn light(play: &Play, button: Button, place: Rect, radius: f32) -> El {
 
 fn touch_button(play: &Play, button: Button, place: Rect, unit: f32) -> El {
     let side = place.width.min(place.height);
+    let is_face = matches!(button, Button::A | Button::B | Button::X | Button::Y);
+    let of_name = if is_face { side / size::FACE } else { unit };
     let scaled = |style: TextStyle| TextStyle {
-        size: style.size * unit,
-        line_height: style.line_height * unit,
+        size: style.size * of_name,
+        line_height: style.line_height * of_name,
         ..style
     };
     let (key, name, style, radius) = match button {
@@ -364,7 +366,7 @@ fn figures(done: &[Figures], width: f32) -> El {
         (strings::MEASURE_CUTS, |f| f.cuts.to_string()),
     ];
     let whole = (width - 2.0 * size::CARD_MARGIN).min(size::SHEET) - 2.0 * size::CARD_PADDING;
-    let column = (whole * 0.2).floor();
+    let column = (whole * 0.21).floor();
     let line = |name: &'static str, cells: Vec<String>, ink: Color| {
         row()
             .w_full()
@@ -390,6 +392,7 @@ fn figures(done: &[Figures], width: f32) -> El {
                 .py(size::BUTTON_GAP)
                 .font(type_::COVER)
                 .color(colour::dim())
+                .wrap()
         }))
         .child(
             wide_button("close-figures", strings::MEASURE_CLOSE, false)

@@ -140,6 +140,8 @@ pub(crate) mod size {
     /// Two lines.
     pub(crate) const COVER_NAME: f32 = 32.0;
 
+    /// The button `type_::TOUCH_FACE` is for; the letter of a larger one is larger.
+    pub(crate) const FACE: f32 = 52.0;
     pub(crate) const SHOULDER_RADIUS: f32 = 16.0;
     pub(crate) const SHEET_RADIUS: f32 = 24.0;
     /// A sheet does not take the whole width of a wide screen.

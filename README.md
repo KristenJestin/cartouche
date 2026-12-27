@@ -1,0 +1,18 @@
+# Cartouche
+
+Play your own Game Boy Advance and Nintendo DS games, on Android, Linux, Windows and macOS. One app,
+in Rust: covers, one tap to resume, and saves that are never lost.
+
+- **No emulator to set up.** mGBA (GBA) and melonDS DS (DS) are inside, already configured.
+- **One timeline of saves per game**, each with its time and a picture. Going back to one never
+  erases anything.
+- **Your games come from your own library**: files on the device, or a RomM server.
+
+Cartouche ships no game, BIOS or firmware, and does not help find them.
+
+Work in progress: see the issues. Agents read `AGENTS.md`.
+
+## Licence
+
+[AGPL-3.0](LICENSE). The emulation cores keep their own licences: mGBA is MPL-2.0, melonDS DS is
+GPL-3.0.

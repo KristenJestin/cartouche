@@ -1,0 +1,14 @@
+/target
+/out
+/cores
+/.toolchain
+/maintainer.md
+
+# Keys, games and saves never enter the repository
+*.keystore
+*.jks
+*.gba
+*.nds
+*.sav
+*.srm
+*.state

@@ -7,6 +7,7 @@
 //! fills it.
 
 mod error;
+pub mod layout;
 mod session;
 mod timeline;
 

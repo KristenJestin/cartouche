@@ -1,5 +1,7 @@
 //! Every text the player reads.
 
+use cartouche_library::Error;
+
 use crate::update::Version;
 
 pub const APP_NAME: &str = "Cartouche";
@@ -22,7 +24,74 @@ pub const EMPTY_TEXT: &str = "Your DS and Game Boy Advance games will be here.";
 // Said by the buttons whose screen does not exist yet.
 pub const NO_PLAY_YET: &str = "Playing is not ready yet.";
 pub const NO_SAVES_YET: &str = "Earlier saves are not ready yet.";
-pub const NO_ADD_YET: &str = "Adding a game is not ready yet.";
+
+pub const BACK: &str = "Back";
+pub const DONE: &str = "Done";
+pub const TRY_AGAIN: &str = "Try again";
+pub const FROM_DEVICE: &str = "From this device";
+pub const FROM_DEVICE_TEXT: &str = "GBA and DS games, zipped or not";
+pub const FROM_SERVER: &str = "From your RomM server";
+pub const FROM_SERVER_TEXT: &str = "Sign in once to see its games";
+pub const PICK_TITLE: &str = "Choose your games";
+pub const PICK_FILTER: &str = "GBA and DS games";
+pub const NO_PICKER: &str = "The files of this device could not be opened.";
+pub const DROP_HERE: &str = "Drop your games to add them";
+pub const REFUSED_FILES: &str = "These files were not added";
+
+pub const ADDRESS_TITLE: &str = "Where is your server?";
+pub const ADDRESS_TEXT: &str = "The address you type in your browser to open RomM.";
+pub const ADDRESS_HINT: &str = "games.example.com";
+pub const NO_ADDRESS: &str = "Type the address of your server.";
+pub const CONTINUE: &str = "Continue";
+pub const LOOKING: &str = "Looking for your server…";
+pub const TRY_NOT_PRIVATE: &str = "Try without a private connection";
+pub const NOT_PRIVATE_TITLE: &str = "This connection is not private";
+pub const NOT_PRIVATE_TEXT: &str =
+    "Others on the network could read what you exchange with your server, your sign-in included.";
+pub const GO_ON: &str = "Go on anyway";
+pub const CHANGE_ADDRESS: &str = "Change the address";
+pub const CODE_TITLE: &str = "Confirm this code";
+pub const CODE_TEXT: &str =
+    "Open the page, check that it shows the same code, and accept. Then come back here.";
+pub const OPEN_PAGE: &str = "Open the page";
+pub const WAITING: &str = "Waiting for your answer…";
+pub const STILL_TRYING: &str = "Your server does not answer. Still trying…";
+pub const DENIED: &str = "The code was refused on your server.";
+pub const EXPIRED: &str = "This code is too old.";
+pub const NEW_CODE: &str = "Get a new code";
+pub const CLOSED_MEANWHILE: &str = "The app was closed meanwhile. Continue to get a new code.";
+pub const SIGNED_IN: &str = "You are signed in.";
+
+pub const OFFLINE: &str = "Your server cannot be reached.";
+pub const SIGNED_OUT: &str = "Your server asks you to sign in again.";
+pub const SIGN_IN: &str = "Sign in";
+pub const NOT_KEPT: &str = "Signed in until you close Cartouche: nothing safe here to keep it.";
+pub const OK: &str = "OK";
+pub const SIGN_IN_FIRST: &str = "Sign in to your server to get this game.";
+
+pub const UNREADABLE_TITLE: &str = "Your games cannot be read";
+
+pub const PAUSED: &str = "Paused";
+pub const RESUME_GAME: &str = "Resume the game";
+pub const LEAVE_GAME: &str = "Leave";
+pub const BACK_TO_GAMES: &str = "Back to your games";
+pub const MENU: &str = "Menu";
+pub const SWAP_SCREENS: &str = "Swap the screens";
+pub const GAME_FAILED: &str = "This game did not start";
+pub const SAVE_FAILED: &str = "The game's save could not be written.";
+pub const START_BUTTON: &str = "Start";
+pub const SELECT_BUTTON: &str = "Select";
+
+pub const PLAY_MEASURE_FINGER: &str = "Keep a finger on the screen";
+pub const PLAY_MEASURE_NO_TOUCH: &str = "Lift your fingers, and wait";
+pub const PLAY_MEASURE_OVER: &str = "Something is drawn over the game";
+pub const PLAY_MEASURE_COLUMNS: [&str; 3] = ["Finger", "No touch", "Over"];
+pub const MEASURE_REPEATED: &str = "Same picture again";
+pub const MEASURE_CORE: &str = "Emulator, average";
+pub const MEASURE_CORE_MOST: &str = "Emulator, 95 in 100";
+pub const MEASURE_CORE_WORST: &str = "Emulator, worst";
+pub const MEASURE_SKIPPED: &str = "Not drawn, late";
+pub const MEASURE_CUTS: &str = "Sound cuts";
 
 pub const MEASURE_TITLE: &str = "Smoothness";
 pub const MEASURE_LOADING: &str = "Down, covers loading";
@@ -73,12 +142,23 @@ pub fn measure_preparing(ready: usize, total: usize) -> String {
 
 /// What was measured, under the figures.
 pub fn measure_conditions(covers: usize, hz: f64, real_times: bool) -> String {
-    let source = if real_times {
+    format!(
+        "{covers} covers, screen at {hz:.0} Hz, {}",
+        times(real_times)
+    )
+}
+
+/// What the play screen measured on, under the figures.
+pub fn play_measure_conditions(hz: f64, real_times: bool) -> String {
+    format!("Screen at {hz:.0} Hz, {}", times(real_times))
+}
+
+fn times(real: bool) -> &'static str {
+    if real {
         "times given by the screen"
     } else {
         "times of drawing, not of the screen"
-    };
-    format!("{covers} covers, screen at {hz:.0} Hz, {source}")
+    }
 }
 
 pub fn milliseconds(ms: f64) -> String {
@@ -104,6 +184,101 @@ pub fn update_downloading(percent: u8) -> String {
 
 pub fn update_installing(version: Version) -> String {
     format!("Installing Cartouche {version}…")
+}
+
+pub fn signed_in_to(address: &str) -> String {
+    let name = address.split_once("://").map_or(address, |(_, name)| name);
+    format!("Signed in to {name}")
+}
+
+pub fn no_browser(page: &str) -> String {
+    format!("No browser opened. Go to {page}")
+}
+
+pub fn adding(at: usize, count: usize) -> String {
+    match count {
+        1 => "Adding your game".into(),
+        count => format!("Adding game {at} of {count}"),
+    }
+}
+
+pub fn added(count: usize) -> String {
+    match count {
+        0 => "No game was added.".into(),
+        1 => "1 game added.".into(),
+        n => format!("{n} games added."),
+    }
+}
+
+pub fn added_and_refused(added_count: usize, refused: usize) -> String {
+    let files = if refused == 1 { "file" } else { "files" };
+    format!("{} {refused} {files} refused.", added(added_count))
+}
+
+pub fn percent(percent: u64) -> String {
+    format!("{percent}%")
+}
+
+pub fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1 << 20).max(1))
+}
+
+/// What a screen reader says of a game that is not on the device.
+pub fn not_here(title: &str, state: &str) -> String {
+    format!("{title}, not on this device, {state}")
+}
+
+pub fn downloading(title: &str, state: &str) -> String {
+    format!("{title}, downloading, {state}")
+}
+
+/// Why the server at the address typed cannot be used.
+pub fn no_server(why: &Error) -> &'static str {
+    match why {
+        Error::Offline | Error::Cut => "Nothing answers at this address.",
+        Error::NotTrusted => "This device does not trust the certificate of this server.",
+        Error::Moved => "This address leads to another one. Type that one.",
+        Error::Unsupported => "This RomM is too old. Update it, then try again.",
+        Error::Unavailable => "This server is busy. Try again in a moment.",
+        _ => "There is no RomM server at this address.",
+    }
+}
+
+/// Why a download ended before its end.
+pub fn not_downloaded(why: &Error) -> &'static str {
+    match why {
+        Error::Offline | Error::Cut => "The connection was cut. Tap the game to go on.",
+        Error::Unavailable => "Your server is busy. Tap the game to try again.",
+        Error::NotFound => "Your server no longer has this game.",
+        Error::Refused => "Your server refuses to give this game.",
+        Error::DiskFull => "There is no room left on this device.",
+        Error::Disk(_) => "This device could not write the game.",
+        Error::WrongFile | Error::NotAGame(_) | Error::TooLarge => {
+            "Your server sent something else than this game."
+        }
+        _ => "The download failed. Tap the game to try again.",
+    }
+}
+
+/// Why a file picked on the device was refused, after its name.
+pub fn not_added(why: &Error) -> String {
+    match why {
+        Error::NotAGame(why) => {
+            let mut letters = why.chars();
+            let first = letters.next().map(|first| first.to_ascii_uppercase());
+            first.into_iter().chain(letters).chain(['.']).collect()
+        }
+        Error::DiskFull => "There is no room left on this device.".into(),
+        _ => "It could not be read or copied.".into(),
+    }
+}
+
+/// Why the games of the device cannot be shown.
+pub fn unreadable(why: &Error) -> &'static str {
+    match why {
+        Error::DiskFull => "There is no room left on this device. Nothing was erased.",
+        _ => "This device refuses to open their folder. Nothing was erased.",
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,10 @@ each system needs and how a version is made.
 the published one for arm64 and one with x86_64 too for emulators; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
 `tools/cores.txt`; `cargo test -- --ignored` then tries them.
 
+`cargo run -- path/to/a-game.nds` plays a game at once, with the mouse as the stylus and these keys,
+by their place on a QWERTY keyboard: the arrows, X and Z for A and B, S and A for X and Y, Q and W for
+L and R, Enter for Start, Backspace or the right Shift for Select, Escape to pause.
+
 ## Licence
 
 [AGPL-3.0](LICENSE). The emulation cores keep their own licences: mGBA is MPL-2.0, melonDS DS is

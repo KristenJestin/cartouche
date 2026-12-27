@@ -2,7 +2,7 @@
 
 use std::time::{Duration, SystemTime};
 
-use cartouche_app::library::{Console, Game, Library};
+use cartouche_app::library::{Console, Game, Library, Place};
 use cartouche_app::{Source, State, app};
 use rune::{Env, Key, KeyEvent, Runtime};
 
@@ -14,11 +14,13 @@ const EVERY_WINDOW: [(f32, f32); 3] = [PORTRAIT, LANDSCAPE, DESKTOP];
 /// Half on each console; the first was played an hour ago.
 fn library(count: usize) -> Library {
     let game = |i: usize| Game {
+        key: None,
         title: format!("Game {}", i + 1),
         console: Console::ALL[usize::from(i > 0 && i >= count / 2)],
         cover: None,
         last_played: (i == 0).then(|| SystemTime::now() - Duration::from_secs(3600)),
         picture: None,
+        place: Place::OnDevice(None),
     };
     Library::new((0..count).map(game).collect())
 }
@@ -225,7 +227,7 @@ fn the_keyboard_reaches_the_resume_button() {
 #[test]
 fn a_notice_leaves_by_itself() {
     let mut screen = Screen::new(library(1), PORTRAIT);
-    screen.click("add");
+    screen.click("saves");
     assert!(screen.shows("notice"));
     for _ in 0..3 {
         screen.wait();

@@ -5,6 +5,7 @@
 //! - `save=N`: N bytes of save memory, 0xFF at first;
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
+//! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
 //! - `state=without-save`: a state leaves the save memory alone. libretro allows it, but neither
 //!   pinned core does it: both bring back the save memory of the state's time;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
@@ -35,6 +36,7 @@ struct Fake {
     write: std::ops::Range<u32>,
     ds: bool,
     wide: bool,
+    scene: bool,
     state_has_save: bool,
     pitch: usize,
     frame: u32,
@@ -129,6 +131,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         write: 0..0,
         ds: false,
         wide: false,
+        scene: false,
         state_has_save: true,
         pitch: 0,
         frame: 0,
@@ -188,6 +191,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     let mut id: c_uint = if fake.wide { 1 } else { 2 };
                     assert!((fake.environment)(10, (&raw mut id).cast()));
                 }
+                ("picture", what) => fake.scene = what == "scene",
                 ("state", what) => fake.state_has_save = what != "without-save",
                 ("pitch", n) => fake.pitch = n.parse().unwrap(),
                 ("ask", keys) => {
@@ -242,6 +246,11 @@ pub extern "C" fn retro_run() {
         let pitch = |row: usize| if fake.pitch > 0 { fake.pitch } else { row };
         if wanted & 1 == 0 {
             fake.log(&format!("frame {} not drawn", fake.frame));
+        } else if fake.scene {
+            let at = |i: u32| scene(fake.ds, i % 256, i / 256, fake.frame);
+            // RGB565, whatever the script asked for.
+            let pixels: Vec<u16> = (0..256 * height).map(at).collect();
+            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, 256 * 2);
         } else if fake.wide {
             let color = |row| {
                 if row < height / 2 {
@@ -263,6 +272,42 @@ pub extern "C" fn retro_run() {
         }
         fake.frame += 1;
     });
+}
+
+/// What is at a pixel: edges, single pixels and something that moves, to see that they stay sharp.
+fn scene(ds: bool, x: u32, y: u32, frame: u32) -> u16 {
+    let within = |left: u32, top: u32, width: u32, height: u32| {
+        (left..left + width).contains(&x) && (top..top + height).contains(&y)
+    };
+    if ds && y >= 192 {
+        return match () {
+            () if within(16, 216, 104, 60) => 0x89c7,
+            () if within(136, 216, 104, 60) => 0x5c79,
+            () if within(16, 288, 104, 60) => 0x32e8,
+            () if within(136, 288, 104, 60) => 0xcd91,
+            () if within(16, 358, 224, 18) => 0xf75b,
+            () if y.is_multiple_of(4) => 0x29aa,
+            () => 0x1928,
+        };
+    }
+    let walk = 24 + frame / 2 % 180;
+    let tree = x % 48 >= 32 && (x / 48 + y / 40).is_multiple_of(3);
+    match () {
+        () if within(walk, 82, 10, 6) => 0xe289,
+        () if within(walk + 2, 88, 6, 4) => 0xf6f6,
+        () if within(walk + 1, 92, 8, 8) => 0x29ac,
+        () if within(88, 36, 48, 16) => 0x89c7,
+        () if within(108, 60, 8, 12) => 0x4945,
+        () if within(92, 52, 40, 20) => 0xe6d6,
+        () if (80..112).contains(&y) && (x * 7 + y * 13).is_multiple_of(61) => 0xb50f,
+        () if (80..112).contains(&y) => 0xcd91,
+        () if within(64, 124, 80, 28) && (x / 6 + y).is_multiple_of(11) => 0x5c79,
+        () if within(64, 124, 80, 28) => 0x3b74,
+        () if tree && y % 40 < 14 => 0x2246,
+        () if tree && y % 40 < 18 && x % 48 >= 38 && x % 48 < 42 => 0x5a05,
+        () if (x / 16 + y / 16).is_multiple_of(2) => 0x4beb,
+        () => 0x4349,
+    }
 }
 
 #[unsafe(no_mangle)]

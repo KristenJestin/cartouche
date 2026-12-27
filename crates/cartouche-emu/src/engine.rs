@@ -32,6 +32,18 @@ pub trait Output: Send + 'static {
 
     /// A save could not be written. It is tried again a second later.
     fn save_failed(&mut self, error: &io::Error);
+
+    /// Memory for a coming picture, what is in it does not matter: giving back that of a picture
+    /// already shown spares an allocation per image.
+    fn spare(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// The core computed a frame in `took`, and drew it or not. Called for each, to follow whether
+    /// the device keeps up.
+    fn computed(&mut self, took: Duration, drawn: bool) {
+        let _ = (took, drawn);
+    }
 }
 
 /// A game to play, and where everything it needs is.
@@ -135,7 +147,9 @@ impl<O: Output> Engine<O> {
             Next::Wait(wait) => return Some(wait),
             Next::Run { draw } => draw,
         };
-        let played = self.core.run(input(), draw);
+        let started = Instant::now();
+        let played = self.core.run(input(), draw, || self.output.spare());
+        self.output.computed(started.elapsed(), draw);
         if !played.screens.is_empty() {
             self.output.frame(played.screens);
         }

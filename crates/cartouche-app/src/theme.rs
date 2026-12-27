@@ -20,6 +20,28 @@ pub(crate) mod colour {
     pub(crate) fn background() -> Color {
         Color::srgb(0x14120f)
     }
+    /// Around a game, darker than the rest.
+    pub(crate) fn game() -> Color {
+        Color::srgb(0x0b0a08)
+    }
+    /// Over a game that is paused.
+    pub(crate) fn veil() -> Color {
+        game().alpha(0.55)
+    }
+    /// A touch button: the game shows through.
+    pub(crate) fn touch() -> Color {
+        text().alpha(0.13)
+    }
+    /// Added to it under a finger.
+    pub(crate) fn touched() -> Color {
+        text().alpha(0.22)
+    }
+    pub(crate) fn touch_name() -> Color {
+        text().alpha(0.9)
+    }
+    pub(crate) fn touch_menu() -> Color {
+        accent().alpha(0.16)
+    }
     pub(crate) fn text() -> Color {
         Color::srgb(0xece5d8)
     }
@@ -74,6 +96,15 @@ pub(crate) mod type_ {
     pub(crate) const SHELF: TextStyle = figtree(17.0, 700.0, 24.0);
     pub(crate) const COUNT: TextStyle = figtree(14.0, 600.0, 20.0);
     pub(crate) const COVER: TextStyle = figtree(13.0, 600.0, 16.0);
+    /// A code to compare with the one of another screen.
+    pub(crate) const CODE: TextStyle = TextStyle {
+        tracking: 3.0,
+        ..figtree(34.0, 700.0, 44.0)
+    };
+    /// The names on the touch buttons, for a scale of 1.
+    pub(crate) const TOUCH_FACE: TextStyle = figtree(18.0, 600.0, 18.0);
+    pub(crate) const TOUCH_SHOULDER: TextStyle = figtree(16.0, 600.0, 16.0);
+    pub(crate) const TOUCH_PILL: TextStyle = figtree(14.0, 600.0, 14.0);
     pub(crate) const FIGURE: TextStyle = figtree(20.0, 700.0, 26.0);
 }
 
@@ -114,11 +145,28 @@ pub(crate) mod size {
     /// Two lines.
     pub(crate) const COVER_NAME: f32 = 32.0;
 
+    /// The button `type_::TOUCH_FACE` is for; the letter of a larger one is larger.
+    pub(crate) const FACE: f32 = 52.0;
+    pub(crate) const SHOULDER_RADIUS: f32 = 16.0;
+    pub(crate) const SHEET_RADIUS: f32 = 24.0;
+    /// A sheet does not take the whole width of a wide screen.
+    pub(crate) const SHEET: f32 = 420.0;
     /// Between a button and the end of the line it is in.
     pub(crate) const PILL_EDGE: f32 = 2.0;
     pub(crate) const SWITCH_WIDTH: f32 = 44.0;
     pub(crate) const SWITCH_HEIGHT: f32 = 26.0;
     pub(crate) const SWITCH_KNOB: f32 = 18.0;
+
+    /// What a screen that asks one thing has at most.
+    pub(crate) const PAGE: f32 = 460.0;
+    pub(crate) const CHOICE: f32 = 84.0;
+    /// A line that says something of the server, above the shelves.
+    pub(crate) const LINE_BUTTON: f32 = 36.0;
+    /// On a cover: what a game that is not here says.
+    pub(crate) const BADGE: f32 = 24.0;
+    pub(crate) const BADGE_ICON: f32 = 14.0;
+    pub(crate) const BADGE_EDGE: f32 = 6.0;
+    pub(crate) const PROGRESS: f32 = 4.0;
 
     /// The keyboard's focus.
     pub(crate) const RING: f32 = 2.0;
@@ -128,11 +176,18 @@ pub(crate) mod size {
 /// Everything moves on these, briefly. Rune turns them into short fades when the system asks for
 /// less motion.
 pub(crate) mod motion {
+    use rune::Beat;
+
     use super::{Spring, SpringPair, Transition};
 
     pub(crate) const MOVE: Spring = rune::tok::motion::GLIDE;
     const FADE: Spring = Spring::new(0.2, 0.0);
     pub(crate) const PRESSED: f32 = 0.96;
+    /// Of the cover of a game that is not on the device.
+    pub(crate) const ELSEWHERE: f32 = 0.45;
+    /// Something is awaited.
+    pub(crate) const BREATHES: &[Beat] =
+        &[Beat::new(0.0), Beat::new(0.8).opacity(0.45), Beat::new(1.6)];
     /// A notice stays this long, in seconds.
     pub(crate) const NOTICE: f64 = 2.5;
 
@@ -170,9 +225,64 @@ pub(crate) mod icon {
         "close",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></g>"#,
     );
+    pub(crate) static BACK: Icon = line(
+        "back",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H5M11 5.5L4.5 12l6.5 6.5"/></g>"#,
+    );
+    pub(crate) static GET: Icon = line(
+        "get",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M6.5 10l5.5 5.5 5.5-5.5M5 20h14"/></g>"#,
+    );
+    pub(crate) static STOP: Icon = line(
+        "stop",
+        r#"<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>"#,
+    );
+    pub(crate) static DEVICE: Icon = line(
+        "device",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></g>"#,
+    );
+    pub(crate) static SERVER: Icon = line(
+        "server",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="6.5" rx="2"/><rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="M7.5 7.8h.01M7.5 16.3h.01"/></g>"#,
+    );
     pub(crate) static CLOCK: Icon = line(
         "clock",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></g>"#,
+    );
+    pub(crate) static MENU: Icon = line(
+        "menu",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></g>"#,
+    );
+    pub(crate) static SWAP: Icon = line(
+        "swap",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 19V5M4 9l4-4 4 4M16 5v14M12 15l4 4 4-4"/></g>"#,
+    );
+    /// The d-pad's cross, 156 points wide in its mock-up.
+    pub(crate) static DPAD: Icon = Icon {
+        name: "dpad",
+        view: 156.0,
+        body: r#"<path fill="currentColor" d="M64 0h28a12 12 0 0 1 12 12v40h40a12 12 0 0 1 12 12v28a12 12 0 0 1-12 12h-40v40a12 12 0 0 1-12 12h-28a12 12 0 0 1-12-12v-40h-40a12 12 0 0 1-12-12v-28a12 12 0 0 1 12-12h40v-40a12 12 0 0 1 12-12z"/>"#,
+    };
+    const fn arrow(name: &'static str, body: &'static str) -> Icon {
+        Icon {
+            name,
+            view: 156.0,
+            body,
+        }
+    }
+    pub(crate) static UP: Icon =
+        arrow("up", r#"<path fill="currentColor" d="M78 16.6l7 9h-14z"/>"#);
+    pub(crate) static DOWN: Icon = arrow(
+        "down",
+        r#"<path fill="currentColor" d="M78 139.4l7-9h-14z"/>"#,
+    );
+    pub(crate) static LEFT: Icon = arrow(
+        "left",
+        r#"<path fill="currentColor" d="M16.6 78l9 7v-14z"/>"#,
+    );
+    pub(crate) static RIGHT: Icon = arrow(
+        "right",
+        r#"<path fill="currentColor" d="M139.4 78l-9 7v-14z"/>"#,
     );
     pub(crate) static PLAY: Icon = line(
         "play",

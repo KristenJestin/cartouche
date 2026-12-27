@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use crate::engine::{Engine, Output, Setup};
+use crate::engine::{Beginning, Engine, Output, Setup};
 use crate::libretro::{Buttons, Input};
 use crate::pace::Display;
 use crate::{Error, State};
@@ -38,6 +38,13 @@ impl Outside {
     }
 }
 
+/// What plays a game: a [`State`] only loads in the very one that made it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Emulator {
+    pub name: String,
+    pub version: String,
+}
+
 /// A running game. Its methods may be called from any thread; dropping it stops the game.
 ///
 /// There is one at a time in the whole program (see the crate's documentation).
@@ -48,6 +55,7 @@ pub struct Player {
     commands: Sender<Command>,
     outside: Arc<Mutex<Outside>>,
     thread: Option<JoinHandle<()>>,
+    emulator: Emulator,
 }
 
 fn lock(outside: &Mutex<Outside>) -> MutexGuard<'_, Outside> {
@@ -57,6 +65,15 @@ fn lock(outside: &Mutex<Outside>) -> MutexGuard<'_, Outside> {
 impl Player {
     /// Loads the game with its newest save, and starts it. Returns once it runs, or why it cannot.
     pub fn start(setup: Setup, output: impl Output) -> Result<Player, Error> {
+        Player::start_from(setup, Beginning::Newest, output)
+    }
+
+    /// The same, from elsewhere than its newest save. If it cannot, its save is as it was.
+    pub fn start_from(
+        setup: Setup,
+        beginning: Beginning,
+        output: impl Output,
+    ) -> Result<Player, Error> {
         let (commands, inbox) = mpsc::channel();
         let (started, start) = mpsc::channel();
         let outside = Arc::new(Mutex::new(Outside::default()));
@@ -65,9 +82,9 @@ impl Player {
             .name("game".into())
             // The cores expect a program's main stack, larger than a thread's.
             .stack_size(16 << 20)
-            .spawn(move || match Engine::load(setup, output) {
+            .spawn(move || match Engine::load_from(setup, beginning, output) {
                 Ok(engine) => {
-                    let _ = started.send(Ok(()));
+                    let _ = started.send(Ok(engine.emulator()));
                     play(engine, &inbox, &theirs);
                 }
                 Err(e) => {
@@ -77,13 +94,22 @@ impl Player {
             .map_err(|e| Error::Core(e.to_string()))?;
         // Made before the answer is read: a refusal waits for the thread's end on its way out, and
         // the next game can start at once.
-        let player = Player {
+        let mut player = Player {
             commands,
             outside,
             thread: Some(thread),
+            emulator: Emulator {
+                name: String::new(),
+                version: String::new(),
+            },
         };
-        start.recv().unwrap_or(Err(Error::Stopped))?;
+        player.emulator = start.recv().unwrap_or(Err(Error::Stopped))?;
         Ok(player)
+    }
+
+    /// What plays this game.
+    pub fn emulator(&self) -> &Emulator {
+        &self.emulator
     }
 
     /// What is held from now on: the buttons, and the stylus in pixels of the DS's bottom screen
@@ -122,7 +148,7 @@ impl Player {
     }
 
     /// Goes back to `state`; the present moment is lost unless [`Player::state`] was asked for it
-    /// first. No save is lost: a DS state brings back the save memory of its time, so whatever
+    /// first. No save is lost: a state brings back the save memory of its time, so whatever
     /// the game has not finished saving, then the newest finished save once the game replaces it,
     /// are put aside ([`Output::kept`]).
     pub fn load_state(&self, state: State) -> Result<(), Error> {

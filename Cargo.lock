@@ -59,6 +59,13 @@ dependencies = [
 [[package]]
 name = "cartouche-core"
 version = "0.1.0"
+dependencies = [
+ "cartouche-emu",
+ "cartouche-fake-core",
+ "sha2",
+ "tempfile",
+ "zip",
+]
 
 [[package]]
 name = "cartouche-emu"

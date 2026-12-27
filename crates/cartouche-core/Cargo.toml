@@ -5,3 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[dependencies]
+cartouche-emu = { path = "../cartouche-emu" }
+sha2 = "0.10"
+# Pure Rust, as in cartouche-emu: an entry of the timeline is a zip.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+# Built as a library to load at run time: cargo leaves it beside the tests.
+cartouche-fake-core = { path = "../cartouche-emu/tests/fake-core" }
+tempfile = "3"

@@ -387,9 +387,17 @@ each_version_keeps_its_last_ten_betas() {
   expect "thirty at most in one go" 30 "$(betas 0.1.0 100 | old_betas | wc -l)"
 }
 
-# job_of <job>: the lines of a job of ci.yml, from its name to the next job's.
+# job_of <job> [<workflow>]: the lines of a job, from its name to the next job's.
 job_of() {
-  awk -v job="  $1:" '$0 == job { on = 1; next } on && /^  [a-z]/ { exit } on' "$root/.github/workflows/ci.yml"
+  awk -v job="  $1:" '$0 == job { on = 1; next } on && /^  [a-z]/ { exit } on' "$root/.github/workflows/${2:-ci.yml}"
+}
+# run_of <step>: the script of a step, from the lines of its job.
+run_of() {
+  awk -v name="- name: $1" '
+    index($0, name) { on = 1 }
+    on == 1 && /run: \|$/ { on = 2; next }
+    on == 2 && /^ {0,9}[^ ]/ { exit }
+    on == 2 { sub(/^          /, ""); print }'
 }
 
 the_signing_job_runs_nothing_of_ours_nor_of_a_stranger() {
@@ -432,11 +440,7 @@ EOF
   "$tools/zipalign" -P 16 4 raw.apk aligned.apk
   # As the android job leaves it: signed with a debug key.
   "$tools/apksigner" sign --ks debug.keystore --ks-pass pass:throwaway --out debug/app.apk aligned.apk
-  job_of android-sign | awk '
-    /- name: Sign the APK/ { on = 1 }
-    on == 1 && /run: \|$/ { on = 2; next }
-    on == 2 && /^ {0,9}[^ ]/ { exit }
-    on == 2 { sub(/^          /, ""); print }' >step.sh
+  job_of android-sign | run_of "Sign the APK" >step.sh
   sign() { # <keystore>
     rm -rf signed
     KEYSTORE_BASE64=$(base64 -w0 "$1") KEYSTORE_PASSWORD=throwaway KEY_ALIAS=key KEY_PASSWORD=throwaway \
@@ -452,6 +456,107 @@ EOF
   if KEYSTORE_BASE64='' KEYSTORE_PASSWORD=x KEY_ALIAS=x KEY_PASSWORD=x bash -eo pipefail step.sh >sign.log 2>&1; then
     fail "a beta is published without the key"
   fi
+}
+
+# --- a beta overtaken, a release of an older commit ---------------------------------------------
+
+# The step `Publish`, run as the runner does, with a `gh` whose `release create` fails as told.
+# publish <branch> <head of dev> [<what gh says>]; sets `status` and `out`.
+publish() {
+  dir=$(mktemp -d "$work/publish.XXXXXX")
+  cd "$dir" || exit 1
+  mkdir bin files
+  cat >bin/gh <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "release view") exit 1 ;;
+  "release create") [ -z "$REFUSAL" ] || { echo "$REFUSAL" >&2; exit 1; } ;;
+  "api repos/o/r/git/ref/heads/dev") echo "$TIP" ;;
+  *) echo "unexpected: gh $*" >&2; exit 2 ;;
+esac
+EOF
+  chmod 755 bin/gh
+  local file
+  for file in .apk -linux-x86_64.tar.gz -windows-x86_64.zip -macos-arm64.tar.gz; do
+    : >"files/cartouche-0.3.0-beta.1$file"
+  done
+  : >changelog.md
+  job_of publish | run_of Publish >step.sh
+  status=0
+  out=$(PATH="$dir/bin:$PATH" BRANCH=$1 TIP=$2 REFUSAL=${3:-} VERSION=0.3.0-beta.1 GH_REPO=o/r \
+    GITHUB_SHA=built bash -e step.sh 2>&1) || status=$?
+}
+refusal="HTTP 403: Resource not accessible by integration (https://api.github.com/repos/o/r/releases)"
+
+a_beta_refused_after_dev_moved_on_ends_green_with_a_notice() {
+  publish dev newer "$refusal"
+  expect "the job is green" 0 "$status"
+  expect_in "it says so" "::notice::v0.3.0-beta.1 is not published: dev has moved on" "$out"
+  expect_in "what GitHub said stays in the log" "$refusal" "$out"
+  publish dev newer "HTTP 404: Not Found (https://api.github.com/repos/o/r/releases)"
+  expect "the other answer GitHub documents" 0 "$status"
+}
+
+a_beta_refused_while_dev_did_not_move_stays_red() {
+  publish dev built "$refusal"
+  expect "the job fails" 1 "$status"
+  expect_not_in "no notice" "::notice::" "$out"
+}
+
+another_failure_of_a_publication_stays_red() {
+  publish dev newer "HTTP 502: Bad Gateway (https://api.github.com/repos/o/r/releases)"
+  expect "another error fails, even when dev moved" 1 "$status"
+  expect_in "it is shown" "HTTP 502" "$out"
+  publish main newer "$refusal"
+  expect "a release refused on main fails" 1 "$status"
+  publish dev built
+  expect "a publication that works is green" 0 "$status"
+}
+
+# The step of release.yml, with a `gh` for a dev whose head is `tip`, main behind it.
+# release <commit> <workflows of the commit> <workflows of the head>; sets `status`, `out`, `calls`.
+release() {
+  dir=$(mktemp -d "$work/release.XXXXXX")
+  cd "$dir" || exit 1
+  mkdir bin
+  cat >bin/gh <<'EOF'
+#!/bin/sh
+echo "$*" >>calls
+case "$*" in
+  *git/ref/heads/dev*) echo "$TIP" ;;
+  *git/ref/heads/main*) echo behind ;;
+  *contents/.github/workflows?ref="$TIP"*) printf '%s\n' "$HEAD_FILES" ;;
+  *contents/.github/workflows?ref=*) printf '%s\n' "$COMMIT_FILES" ;;
+  *compare/behind...*) echo ahead ;;
+  *compare/*) echo ahead ;;
+  *"-X PATCH"* | "workflow run "*) ;;
+  *) echo "unexpected: gh $*" >&2; exit 2 ;;
+esac
+EOF
+  chmod 755 bin/gh
+  job_of release release.yml | run_of "Move main forward" >step.sh
+  status=0
+  out=$(PATH="$dir/bin:$PATH" COMMIT=$1 COMMIT_FILES=$2 HEAD_FILES=$3 TIP=$(printf 'f%.0s' {1..40}) \
+    GH_REPO=o/r GITHUB_REF=refs/heads/dev bash -e step.sh 2>&1) || status=$?
+  calls=$(cat calls)
+}
+older=$(printf 'a%.0s' {1..40})
+
+a_release_of_an_older_commit_with_other_workflows_is_refused_at_the_start() {
+  release "$older" $'ci.yml 111\nrelease.yml 222' $'ci.yml 333\nrelease.yml 222'
+  expect "it fails" 1 "$status"
+  expect_in "it says what to do" "Release the head of dev" "$out"
+  expect_not_in "main does not move" "PATCH" "$calls"
+  expect_not_in "nothing is built" "workflow run" "$calls"
+}
+
+a_release_with_the_workflows_of_dev_goes_on() {
+  release "$older" $'ci.yml 111' $'ci.yml 111\nrelease.yml 222'
+  expect "an older commit with no file of its own is released: $out" 0 "$status"
+  expect_in "main moves" "sha=$older" "$calls"
+  release dev 'ci.yml 111' 'ci.yml 111'
+  expect "the head of dev is released: $out" 0 "$status"
+  expect_in "it is built" "workflow run ci.yml --ref main" "$calls"
 }
 
 # --- the APK of phones --------------------------------------------------------------------------
@@ -560,6 +665,11 @@ scenarios=(
   an_apk_with_another_processor_is_refused
   the_published_apk_is_for_phones_only
   android_sign_is_given_the_apk_of_phones_and_nothing_else
+  a_beta_refused_after_dev_moved_on_ends_green_with_a_notice
+  a_beta_refused_while_dev_did_not_move_stays_red
+  another_failure_of_a_publication_stays_red
+  a_release_of_an_older_commit_with_other_workflows_is_refused_at_the_start
+  a_release_with_the_workflows_of_dev_goes_on
 )
 if [ $# -gt 0 ]; then scenarios=("$@"); fi
 for current in "${scenarios[@]}"; do

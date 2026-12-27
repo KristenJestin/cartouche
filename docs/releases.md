@@ -46,12 +46,21 @@ by area, then lists every commit.
    an update signed with the key of the app it has. **The key is never replaced.**
 5. `publish` makes the release, all its files at once.
 
+A beta can be overtaken: GitHub refuses a workflow's token a release of a commit whose
+`.github/workflows` add to or change those at the head of `dev`. When a pull request that changes a
+workflow is merged while a run of `dev` builds, `publish` says in a notice that the beta is skipped,
+and ends green. The next beta holds its changes.
+
 `beta-cleanup.yml` keeps the last ten betas of each version.
 
 ## Making a release
 
 `gh workflow run release.yml --ref dev` moves `main` forward to the head of `dev` (or to an older
 commit of `dev` with `-f commit=<full SHA>`), then builds and publishes it. Nobody pushes on `main`.
+
+An older commit whose workflows are not those of the head of `dev` is refused at the start, as
+GitHub would refuse to publish it: release the head of `dev`. If a workflow is merged into `dev`
+while a release builds, its publication fails: run the release again, for the head of `dev`.
 
 ## The Android app updates itself
 

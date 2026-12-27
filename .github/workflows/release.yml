@@ -61,6 +61,17 @@ jobs:
               exit 1
               ;;
           esac
+          # GitHub gives no workflow's token the right to tag a commit whose workflows are not those
+          # of dev, the default branch: its release would be built, then refused (docs/releases.md).
+          if [ "$commit" != "$tip" ]; then
+            files='.[] | .name + " " + .sha'
+            theirs=$(gh api "repos/$GH_REPO/contents/.github/workflows?ref=$commit" --jq "$files")
+            ours=$(gh api "repos/$GH_REPO/contents/.github/workflows?ref=$tip" --jq "$files")
+            if grep -qvxF -f <(printf '%s\n' "$ours") <<< "$theirs"; then
+              echo "::error::The workflows of $commit differ from those of dev, so GitHub would refuse to publish it. Release the head of dev (-f commit=dev), or a commit with the workflows of dev: nothing was released."
+              exit 1
+            fi
+          fi
           main=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
           status=$(gh api "repos/$GH_REPO/compare/$main...$commit" --jq .status)
           case "$status" in

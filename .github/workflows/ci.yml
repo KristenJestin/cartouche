@@ -395,4 +395,18 @@ jobs:
           kind=(--prerelease --latest=false)
           if [ "$BRANCH" = main ]; then kind=(--latest); fi
           # The files go with the release in this one call: it is public only once they are all there.
-          gh release create "$tag" files/* --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${kind[@]}"
+          if ! said=$(gh release create "$tag" files/* --target "$GITHUB_SHA" --title "$tag" --notes-file notes.md "${kind[@]}" 2>&1); then
+            echo "$said"
+            # GitHub refuses this token a tag on a commit whose workflows differ from those at the
+            # head of dev (docs/releases.md). The next beta holds the changes of this one.
+            refusal='HTTP (403: Resource not accessible by integration|404: Not Found)'
+            if [ "$BRANCH" = dev ] && [[ $said =~ $refusal ]]; then
+              tip=$(gh api "repos/$GH_REPO/git/ref/heads/dev" --jq .object.sha)
+              if [ "$tip" != "$GITHUB_SHA" ]; then
+                echo "::notice::$tag is not published: dev has moved on and GitHub refused it. The next beta holds its changes."
+                exit 0
+              fi
+            fi
+            exit 1
+          fi
+          echo "$said"

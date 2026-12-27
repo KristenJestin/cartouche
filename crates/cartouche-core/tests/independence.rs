@@ -48,5 +48,7 @@ fn the_core_does_not_depend_on_the_interface() {
         !rune_under("cartouche-app").is_empty(),
         "the app draws with Rune: not seeing it means this test reads the lock file wrong"
     );
-    assert_eq!(rune_under("cartouche-core"), Vec::<String>::new());
+    for core in ["cartouche-core", "cartouche-emu"] {
+        assert_eq!(rune_under(core), Vec::<String>::new(), "{core}");
+    }
 }

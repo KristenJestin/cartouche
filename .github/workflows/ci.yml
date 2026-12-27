@@ -131,7 +131,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest
-      - run: cargo nextest run --locked --profile ci
+      - uses: ./.github/actions/cores
+      # The ignored tests are the ones that need the cores.
+      - run: cargo nextest run --locked --profile ci --run-ignored all
       - name: Flaky tests
         if: ${{ !cancelled() }}
         run: |
@@ -168,6 +170,11 @@ jobs:
         with:
           path: target/rune-cli
           key: rune-cli-${{ runner.os }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml') }}
+      - uses: ./.github/actions/cores
+        with:
+          systems: android-arm64-v8a android-x86_64
+      # The app does not use this crate yet: built here, or nothing would say it breaks on Android.
+      - run: cargo check --locked -p cartouche-emu --target aarch64-linux-android --target x86_64-linux-android
       - run: tools/android-build.sh
         env:
           CARTOUCHE_VERSION: ${{ needs.version.outputs.version }}
@@ -215,7 +222,8 @@ jobs:
         with:
           tool: nextest
       - run: cargo build --locked --bins --examples
-      - run: cargo nextest run --locked --profile ci
+      - uses: ./.github/actions/cores
+      - run: cargo nextest run --locked --profile ci --run-ignored all
       - name: The window opens
         run: target/debug/examples/window_opens
 

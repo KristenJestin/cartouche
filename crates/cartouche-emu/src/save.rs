@@ -1,0 +1,611 @@
+//! The save of a game on disk, and when to write it.
+//!
+//! A DS game writes its save over several seconds. A copy taken in between looks corrupt to the
+//! game, so what is known to be whole and what may not be never share a file:
+//!
+//! - `<save>` is only ever replaced by a save the game had finished writing;
+//! - `<save>.previous` is the one it replaced;
+//! - `<save>.unsettled` is what was in memory when the game was paused or closed too soon to know.
+//!   It is the newest, so it is what the game finds next time, and it goes away with the next
+//!   finished save;
+//! - `<save>.kept-1`, `.kept-2`... are saves put aside for good, because the game went on from
+//!   another one: nothing here ever writes over them or removes them.
+//!
+//! Why the game gets the unsettled save, which may be half of one, and not the finished one: a save
+//! made just before leaving is whole and looks the same, and giving the older one would lose it
+//! without a word. Should it be a half, the game says so, or starts anew; the finished save was put
+//! aside before the game ran, so nothing the game then writes can reach it.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::System;
+
+/// Added to the save's name: the finished save before this one.
+pub const PREVIOUS: &str = ".previous";
+/// Added to the save's name: what a pause or a stop caught before the game had finished writing.
+pub const UNSETTLED: &str = ".unsettled";
+/// Added to the save's name, with a number from 1: a save put aside for good.
+pub const KEPT: &str = ".kept-";
+const PART: &str = ".part";
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = OsString::from(path);
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// What is done to files, one step at a time, so that a test can stop at any of them.
+trait Disk {
+    /// Creates the file or empties it, writes it, and waits until it is on the disk.
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+    /// Replaces `to` if it exists.
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove(&mut self, path: &Path) -> io::Result<()>;
+
+    /// The new file is whole before it takes the old one's name.
+    fn write_atomic(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let part = beside(path, PART);
+        self.write(&part, bytes)?;
+        self.rename(&part, path)
+    }
+}
+
+struct RealDisk;
+
+impl Disk for RealDisk {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)?;
+        // The new name itself must survive a power cut. Windows cannot open a folder this way, and
+        // needs no such thing.
+        if let Some(Ok(folder)) = to.parent().map(File::open) {
+            folder.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(path)
+    }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    RealDisk.write_atomic(path, bytes)
+}
+
+/// `None` when there is no such file. Any other failure is one: taking an unreadable save for a
+/// missing one would start the game anew over it.
+fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The three files of one game's save.
+struct Files<D> {
+    path: PathBuf,
+    disk: D,
+}
+
+impl<D: Disk> Files<D> {
+    /// The newest save, and whether the game is known to have finished writing it.
+    fn load(&self) -> io::Result<Option<(Vec<u8>, bool)>> {
+        let finished = read(&self.path)?;
+        if let Some(bytes) = read(&beside(&self.path, UNSETTLED))? {
+            let same = finished.as_ref() == Some(&bytes);
+            return Ok(Some((bytes, same)));
+        }
+        Ok(finished.map(|bytes| (bytes, true)))
+    }
+
+    fn has_unsettled(&self) -> bool {
+        beside(&self.path, UNSETTLED).exists()
+    }
+
+    fn write_unsettled(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let path = beside(&self.path, UNSETTLED);
+        self.disk.write_atomic(&path, bytes)
+    }
+
+    fn forget_unsettled(&mut self) -> io::Result<()> {
+        if self.has_unsettled() {
+            self.disk.remove(&beside(&self.path, UNSETTLED))?;
+        }
+        Ok(())
+    }
+
+    /// Puts `bytes` aside under a name of their own, and says which. The same bytes are never put
+    /// aside twice.
+    fn keep(&mut self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let mut number = 1;
+        loop {
+            let path = beside(&self.path, &format!("{KEPT}{number}"));
+            match read(&path)? {
+                Some(kept) if kept == bytes => return Ok(path),
+                Some(_) => number += 1,
+                None => {
+                    self.disk.write_atomic(&path, bytes)?;
+                    return Ok(path);
+                }
+            }
+        }
+    }
+
+    /// Whatever step this stops at, [`Files::load`] gives the save before or this one, whole, and
+    /// a finished save is still there. `keep` puts the replaced one aside, and says where.
+    fn write_finished(&mut self, bytes: &[u8], keep: bool) -> io::Result<Option<PathBuf>> {
+        // `load` prefers the unsettled file: it must not be older than the finished one.
+        if self.has_unsettled() {
+            self.write_unsettled(bytes)?;
+        }
+        let old = read(&self.path)?;
+        let mut kept = None;
+        // Already there when only the last step failed: the previous save must not become this one.
+        if old.as_deref() != Some(bytes) {
+            if let Some(old) = old {
+                if keep {
+                    kept = Some(self.keep(&old)?);
+                }
+                let previous = beside(&self.path, PREVIOUS);
+                self.disk.write_atomic(&previous, &old)?;
+            }
+            self.disk.write_atomic(&self.path, bytes)?;
+        }
+        self.forget_unsettled()?;
+        Ok(kept)
+    }
+}
+
+/// How long the memory must stay the same for the game to have finished writing.
+const QUIET: Duration = Duration::from_secs(1);
+/// How often a GBA game that never stops writing gets its memory copied all the same.
+const RESTLESS: Duration = Duration::from_secs(10);
+
+/// A change of the memory that `<save>` does not hold yet.
+struct Pending {
+    /// When the memory last changed, and the frames run since.
+    still_since: Instant,
+    still_frames: f64,
+    /// When the memory was last copied to the disk, or first changed.
+    copied_at: Instant,
+    /// Whether the unsettled file holds the memory as it is.
+    copied: bool,
+}
+
+/// Watches the save memory of the running game and writes it when it is time.
+pub(crate) struct Keeper {
+    files: Files<RealDisk>,
+    system: System,
+    /// What `<save>` holds, as the memory looks. Empty when it holds nothing.
+    finished: Vec<u8>,
+    seen: Vec<u8>,
+    pending: Option<Pending>,
+    /// The memory does not come from `<save>`: a reset or a state cut the story in two. The next
+    /// finished save puts `<save>` aside instead of only pushing it to `.previous`.
+    strayed: bool,
+}
+
+/// A finished save was written. `kept` is where the one it replaced was put aside, if it was.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Finished {
+    pub kept: Option<PathBuf>,
+}
+
+/// mGBA only learns the real size of the memory while the game runs, and then gives a shorter one:
+/// that is not a change.
+fn changed(memory: &[u8], old: &[u8]) -> bool {
+    old.get(..memory.len()) != Some(memory)
+}
+
+impl Keeper {
+    /// Puts the newest save into the memory of a game that has not run yet. When that is not the
+    /// finished one, says where the finished one was put aside.
+    pub fn load(
+        path: PathBuf,
+        system: System,
+        memory: Option<&mut [u8]>,
+    ) -> io::Result<(Keeper, Option<PathBuf>)> {
+        if let Some(folder) = path.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let mut files = Files {
+            path,
+            disk: RealDisk,
+        };
+        let loaded = files.load()?;
+        let settled = loaded.as_ref().is_none_or(|(_, settled)| *settled);
+        let mut seen = Vec::new();
+        if let Some(memory) = memory {
+            if let Some((bytes, _)) = loaded {
+                let n = bytes.len().min(memory.len());
+                memory[..n].copy_from_slice(&bytes[..n]);
+            }
+            seen = memory.to_vec();
+        } else if loaded.is_some() {
+            // Playing on would sooner or later write over a save the game never saw.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the game has no memory to put it in",
+            ));
+        }
+        let mut kept = None;
+        if !settled && let Some(finished) = read(&files.path)? {
+            kept = Some(files.keep(&finished)?);
+        }
+        let keeper = Keeper {
+            files,
+            system,
+            finished: if settled { seen.clone() } else { Vec::new() },
+            seen,
+            pending: None,
+            strayed: false,
+        };
+        Ok((keeper, kept))
+    }
+
+    /// After each frame. `frame` is the length of one. Says when a finished save was written.
+    pub fn watch(
+        &mut self,
+        memory: &[u8],
+        now: Instant,
+        frame: f64,
+    ) -> io::Result<Option<Finished>> {
+        self.look(memory, now);
+        let Some(pending) = &mut self.pending else {
+            return Ok(None);
+        };
+        pending.still_frames += frame;
+        // Both clocks: a game that runs slowly also writes slowly, and a device that slept wrote
+        // nothing at all.
+        if now - pending.still_since >= QUIET && pending.still_frames >= QUIET.as_secs_f64() {
+            // Should the write fail, the next try is a second away.
+            pending.still_since = now;
+            pending.still_frames = 0.0;
+            if !changed(memory, &self.finished) {
+                // It changed, then came back to what `<save>` holds: nothing new to keep.
+                self.files.forget_unsettled()?;
+                self.pending = None;
+                return Ok(None);
+            }
+            let kept = self.files.write_finished(memory, self.strayed)?;
+            self.finished = memory.to_vec();
+            self.pending = None;
+            self.strayed = false;
+            return Ok(Some(Finished { kept }));
+        }
+        if self.system == System::Gba && now - pending.copied_at >= RESTLESS {
+            pending.copied_at = now;
+            self.files.write_unsettled(memory)?;
+            pending.copied = true;
+        }
+        Ok(None)
+    }
+
+    /// Before the game stops running for a while or for good: whatever it wrote is on the disk.
+    pub fn flush(&mut self, memory: &[u8], now: Instant) -> io::Result<()> {
+        self.look(memory, now);
+        if let Some(pending) = &mut self.pending
+            && !pending.copied
+            && (changed(memory, &self.finished) || self.files.has_unsettled())
+        {
+            self.files.write_unsettled(memory)?;
+            pending.copied = true;
+        }
+        Ok(())
+    }
+
+    /// Before a state replaces the present moment: puts the memory aside if `<save>` does not hold
+    /// it, and says where.
+    pub fn keep(&mut self, memory: &[u8]) -> io::Result<Option<PathBuf>> {
+        if !changed(memory, &self.finished) {
+            return Ok(None);
+        }
+        self.files.keep(memory).map(Some)
+    }
+
+    /// After a reset or a state, `memory` is not what the game was writing any more, and nobody
+    /// will finish it: only what the game writes from now on can make a finished save.
+    pub fn stray(&mut self, memory: &[u8]) {
+        self.seen = memory.to_vec();
+        self.pending = None;
+        self.strayed |= changed(memory, &self.finished);
+    }
+
+    /// Time spent paused is not time the memory stayed the same.
+    pub fn resume(&mut self, now: Instant) {
+        if let Some(pending) = &mut self.pending {
+            pending.still_since = now;
+            pending.still_frames = 0.0;
+        }
+    }
+
+    fn look(&mut self, memory: &[u8], now: Instant) {
+        if !changed(memory, &self.seen) {
+            return;
+        }
+        self.seen.clear();
+        self.seen.extend_from_slice(memory);
+        self.pending = Some(Pending {
+            still_since: now,
+            still_frames: 0.0,
+            copied_at: self.pending.as_ref().map_or(now, |p| p.copied_at),
+            copied: false,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disk whose program dies at step `left`. A write that dies has written half.
+    struct Dying {
+        left: usize,
+    }
+
+    impl Dying {
+        fn step(&mut self) -> io::Result<()> {
+            self.left = self
+                .left
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("stopped here"))?;
+            Ok(())
+        }
+    }
+
+    impl Disk for Dying {
+        fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            if let Err(stopped) = self.step() {
+                std::fs::write(path, &bytes[..bytes.len() / 2])?;
+                return Err(stopped);
+            }
+            RealDisk.write(path, bytes)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            self.step()?;
+            RealDisk.rename(from, to)
+        }
+        fn remove(&mut self, path: &Path) -> io::Result<()> {
+            self.step()?;
+            RealDisk.remove(path)
+        }
+    }
+
+    const OLDER: &[u8] = b"the save before the last";
+    const OLD: &[u8] = b"the last finished save";
+    const CAUGHT: &[u8] = b"half of the n";
+    const NEW: &[u8] = b"the new save, finished";
+
+    /// Runs `write` with a stop at each of its steps in turn, and `check` on what each one left.
+    /// Says how many steps there are.
+    fn stopped_everywhere(
+        unsettled: bool,
+        write: impl Fn(&mut Files<Dying>) -> io::Result<()>,
+        check: impl Fn(&Files<RealDisk>, usize),
+    ) -> usize {
+        for left in 0.. {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("a.sav");
+            std::fs::write(&path, OLD).unwrap();
+            std::fs::write(beside(&path, PREVIOUS), OLDER).unwrap();
+            if unsettled {
+                std::fs::write(beside(&path, UNSETTLED), CAUGHT).unwrap();
+            }
+            let mut files = Files {
+                path: path.clone(),
+                disk: Dying { left },
+            };
+            let done = write(&mut files).is_ok();
+            let files = Files {
+                path,
+                disk: RealDisk,
+            };
+            check(&files, left);
+            if done {
+                return left;
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_write_cut_in_the_middle_leaves_the_previous_save_whole() {
+        for unsettled in [false, true] {
+            let before = if unsettled { CAUGHT } else { OLD };
+            let steps = stopped_everywhere(
+                unsettled,
+                |files| files.write_finished(NEW, false).map(drop),
+                |files, step| {
+                    let (newest, _) = files.load().unwrap().unwrap();
+                    assert!(newest == before || newest == NEW, "step {step}");
+                    // The last finished save is still there under one of the two names.
+                    let main = read(&files.path).unwrap().unwrap();
+                    let previous = read(&beside(&files.path, PREVIOUS)).unwrap().unwrap();
+                    assert!(main == OLD || main == NEW, "step {step}");
+                    assert!(previous == OLD || previous == OLDER, "step {step}");
+                    assert!(main == OLD || previous == OLD, "step {step}");
+                },
+            );
+            assert_eq!(steps, if unsettled { 7 } else { 4 });
+        }
+    }
+
+    #[test]
+    fn a_retry_after_a_failed_last_step_leaves_the_previous_save() {
+        let last_step = 6;
+        stopped_everywhere(
+            true,
+            |files| files.write_finished(NEW, false).map(drop),
+            |files, step| {
+                if step == last_step {
+                    let mut files = Files {
+                        path: files.path.clone(),
+                        disk: RealDisk,
+                    };
+                    assert!(files.has_unsettled());
+                    files.write_finished(NEW, false).unwrap();
+                    let previous = read(&beside(&files.path, PREVIOUS)).unwrap();
+                    assert_eq!(previous.as_deref(), Some(OLD));
+                    assert_eq!(files.load().unwrap(), Some((NEW.to_vec(), true)));
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn a_pause_cut_in_the_middle_leaves_the_previous_save_whole() {
+        let steps = stopped_everywhere(
+            false,
+            |files| files.write_unsettled(CAUGHT),
+            |files, step| {
+                let (newest, _) = files.load().unwrap().unwrap();
+                assert!(newest == OLD || newest == CAUGHT, "step {step}");
+                assert_eq!(read(&files.path).unwrap().unwrap(), OLD);
+            },
+        );
+        assert_eq!(steps, 2);
+    }
+
+    #[test]
+    fn a_finished_save_replaces_the_unsettled_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut files = Files {
+            path: folder.path().join("a.sav"),
+            disk: RealDisk,
+        };
+        assert!(files.load().unwrap().is_none());
+        files.write_finished(OLD, false).unwrap();
+        files.write_unsettled(CAUGHT).unwrap();
+        assert_eq!(files.load().unwrap(), Some((CAUGHT.to_vec(), false)));
+        files.write_finished(NEW, false).unwrap();
+        assert_eq!(files.load().unwrap(), Some((NEW.to_vec(), true)));
+        assert!(!files.has_unsettled());
+        let previous = read(&beside(&files.path, PREVIOUS)).unwrap();
+        assert_eq!(previous.as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_read_is_not_a_missing_save() {
+        let folder = tempfile::tempdir().unwrap();
+        // A folder where the save should be: there, and unreadable on every system.
+        let path = folder.path().join("a.sav");
+        std::fs::create_dir(&path).unwrap();
+        assert!(Keeper::load(path, System::Ds, Some(&mut [0; 4])).is_err());
+    }
+
+    #[test]
+    fn a_save_the_game_has_no_memory_for_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.sav");
+        assert!(Keeper::load(path.clone(), System::Ds, None).is_ok());
+        std::fs::write(&path, OLD).unwrap();
+        assert!(Keeper::load(path.clone(), System::Ds, None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), OLD);
+    }
+
+    /// A save of 8 bytes, watched at 60 frames per second.
+    struct Watched {
+        _folder: tempfile::TempDir,
+        path: PathBuf,
+        keeper: Keeper,
+        now: Instant,
+    }
+
+    const FRAME: f64 = 1.0 / 60.0;
+
+    impl Watched {
+        fn new(system: System) -> Watched {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("a.sav");
+            std::fs::write(&path, OLD).unwrap();
+            let mut memory = [0; 8];
+            let (keeper, kept) = Keeper::load(path.clone(), system, Some(&mut memory)).unwrap();
+            assert_eq!(kept, None);
+            assert_eq!(memory, OLD[..8]);
+            Watched {
+                _folder: folder,
+                path,
+                keeper,
+                now: Instant::now(),
+            }
+        }
+
+        fn frames(&mut self, n: u32, memory: impl Fn(u32) -> Vec<u8>) -> bool {
+            (0..n).fold(false, |saved, i| {
+                self.now += Duration::from_secs_f64(FRAME);
+                let wrote = self.keeper.watch(&memory(i), self.now, FRAME).unwrap();
+                saved | wrote.is_some()
+            })
+        }
+
+        fn on_disk(&self) -> Vec<u8> {
+            std::fs::read(&self.path).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_pause_is_not_a_quiet_second() {
+        let mut w = Watched::new(System::Ds);
+        w.frames(1, |_| b"halfway ".to_vec());
+        w.keeper.flush(b"halfway ", w.now).unwrap();
+        assert_eq!(w.on_disk(), OLD);
+        let caught = std::fs::read(beside(&w.path, UNSETTLED)).unwrap();
+        assert_eq!(caught, b"halfway ");
+
+        w.now += Duration::from_secs(3600);
+        w.keeper.resume(w.now);
+        assert!(!w.frames(30, |_| b"halfway ".to_vec()));
+        assert!(w.frames(90, |_| b"finished".to_vec()));
+        assert_eq!(w.on_disk(), b"finished");
+    }
+
+    #[test]
+    fn a_device_that_slept_without_a_pause_is_not_a_quiet_second() {
+        let mut w = Watched::new(System::Ds);
+        w.frames(1, |_| b"halfway ".to_vec());
+        w.now += Duration::from_secs(3600);
+        assert!(!w.frames(30, |_| b"halfway ".to_vec()));
+        assert_eq!(w.on_disk(), OLD);
+    }
+
+    #[test]
+    fn a_memory_that_comes_back_to_the_finished_save_is_not_a_new_save() {
+        let mut w = Watched::new(System::Ds);
+        w.frames(1, |_| b"halfway ".to_vec());
+        w.keeper.flush(b"halfway ", w.now).unwrap();
+        assert!(!w.frames(90, |_| OLD[..8].to_vec()));
+        assert_eq!(w.on_disk(), OLD);
+        assert!(!beside(&w.path, UNSETTLED).exists());
+        assert!(!beside(&w.path, PREVIOUS).exists());
+    }
+
+    #[test]
+    fn a_shorter_memory_is_not_a_change() {
+        let mut w = Watched::new(System::Gba);
+        assert!(!w.frames(200, |_| OLD[..4].to_vec()));
+        w.keeper.flush(&OLD[..4], w.now).unwrap();
+        assert_eq!(w.on_disk(), OLD);
+        assert!(!beside(&w.path, UNSETTLED).exists());
+    }
+
+    #[test]
+    fn a_gba_game_that_never_stops_writing_is_copied_every_ten_seconds() {
+        for (system, copied) in [(System::Gba, true), (System::Ds, false)] {
+            let mut w = Watched::new(system);
+            assert!(!w.frames(630, |i| (u64::from(i) + 1).to_le_bytes().to_vec()));
+            assert_eq!(w.on_disk(), OLD);
+            assert_eq!(beside(&w.path, UNSETTLED).exists(), copied);
+        }
+    }
+}

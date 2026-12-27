@@ -53,6 +53,7 @@ esac
 # signs the APK again.
 tools/licences.sh "$work/assets/licenses"
 (cd "$work" && zip -q -r "$apk" assets)
+tools/android-cores.sh "$apk" "$ANDROID_HOME/build-tools/$BUILD_TOOLS"
 
 # 16 KB pages: the libraries aligned in the APK, and their segments aligned in each library.
 "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c -P 16 4 "$apk" ||

@@ -1,0 +1,328 @@
+//! A libretro core that plays a script instead of a game.
+//!
+//! The "game" is text, one `key=value` per line:
+//!
+//! - `save=N`: N bytes of save memory, 0xFF at first;
+//! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save;
+//! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
+//! - `state=without-save`: a state leaves the save memory alone, as mGBA's does;
+//! - `pitch=N`: how many bytes the picture says its rows are apart;
+//! - `ask=a,b`: options to ask the frontend for;
+//! - `refuse`: the game is not accepted.
+//!
+//! What happens to it is written in `log.txt`, in the save folder, one line per event.
+
+#![allow(clippy::missing_safety_doc)]
+
+use std::ffi::{CStr, CString, c_char, c_uint, c_void};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+type Environment = unsafe extern "C" fn(c_uint, *mut c_void) -> bool;
+type VideoRefresh = unsafe extern "C" fn(*const c_void, c_uint, c_uint, usize);
+type AudioBatch = unsafe extern "C" fn(*const i16, usize) -> usize;
+type InputState = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint) -> i16;
+
+struct Fake {
+    environment: Environment,
+    video: Option<VideoRefresh>,
+    batch: Option<AudioBatch>,
+    input: Option<InputState>,
+    log: Option<PathBuf>,
+    save: Vec<u8>,
+    write: std::ops::Range<u32>,
+    ds: bool,
+    wide: bool,
+    state_has_save: bool,
+    pitch: usize,
+    frame: u32,
+    last_input: [i16; 4],
+}
+
+static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
+
+fn with<T>(f: impl FnOnce(&mut Fake) -> T) -> T {
+    f(FAKE
+        .lock()
+        .unwrap()
+        .as_mut()
+        .expect("retro_set_environment came first"))
+}
+
+impl Fake {
+    fn log(&self, line: &str) {
+        let Some(path) = &self.log else { return };
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.create(true).append(true).open(path).unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    unsafe fn folder(&self, command: c_uint) -> PathBuf {
+        let mut path: *const c_char = std::ptr::null();
+        unsafe {
+            assert!((self.environment)(command, (&raw mut path).cast()));
+            PathBuf::from(CStr::from_ptr(path).to_str().unwrap())
+        }
+    }
+
+    unsafe fn option(&self, key: &str) -> String {
+        let key = CString::new(key).unwrap();
+        let mut variable: [*const c_char; 2] = [key.as_ptr(), std::ptr::null()];
+        unsafe {
+            if !(self.environment)(15, variable.as_mut_ptr().cast()) {
+                return "(none)".into();
+            }
+            CStr::from_ptr(variable[1]).to_str().unwrap().into()
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SystemInfo {
+    name: *const c_char,
+    version: *const c_char,
+    extensions: *const c_char,
+    need_fullpath: bool,
+    block_extract: bool,
+}
+
+#[repr(C)]
+pub struct GameInfo {
+    path: *const c_char,
+    data: *const u8,
+    size: usize,
+    meta: *const c_char,
+}
+
+#[repr(C)]
+pub struct AvInfo {
+    geometry: [c_uint; 4],
+    aspect_ratio: f32,
+    fps: f64,
+    sample_rate: f64,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_get_system_info(info: *mut SystemInfo) {
+    unsafe {
+        *info = SystemInfo {
+            name: c"Fake core".as_ptr(),
+            version: c"2.0".as_ptr(),
+            extensions: c"gba|nds".as_ptr(),
+            need_fullpath: false,
+            block_extract: false,
+        };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_environment(environment: Environment) {
+    *FAKE.lock().unwrap() = Some(Fake {
+        environment,
+        video: None,
+        batch: None,
+        input: None,
+        log: None,
+        save: Vec::new(),
+        write: 0..0,
+        ds: false,
+        wide: false,
+        state_has_save: true,
+        pitch: 0,
+        frame: 0,
+        last_input: [0; 4],
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_init() {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_video_refresh(f: VideoRefresh) {
+    with(|fake| fake.video = Some(f));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_audio_sample(_: unsafe extern "C" fn(i16, i16)) {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_audio_sample_batch(f: AudioBatch) {
+    with(|fake| fake.batch = Some(f));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_input_poll(_: unsafe extern "C" fn()) {}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_input_state(f: InputState) {
+    with(|fake| fake.input = Some(f));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_set_controller_port_device(_: c_uint, _: c_uint) {}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
+    let script = unsafe { std::slice::from_raw_parts((*info).data, (*info).size) };
+    let script = std::str::from_utf8(script).unwrap();
+    with(|fake| unsafe {
+        fake.log = Some(fake.folder(31).join("log.txt"));
+        fake.log(&format!(
+            "load {}",
+            CStr::from_ptr((*info).path).to_str().unwrap()
+        ));
+        let system = std::fs::read_dir(fake.folder(9)).unwrap().count();
+        fake.log(&format!("system folder holds {system}"));
+        for line in script.lines() {
+            match line.split_once('=').unwrap_or((line, "")) {
+                ("save", n) => fake.save = vec![0xff; n.parse().unwrap()],
+                ("write", range) => {
+                    let (from, to) = range.split_once('-').unwrap();
+                    fake.write = from.parse().unwrap()..to.parse().unwrap();
+                }
+                ("screen", screen) => fake.ds = screen == "ds",
+                ("format", format) => {
+                    fake.wide = format == "8888";
+                    let mut id: c_uint = if fake.wide { 1 } else { 2 };
+                    assert!((fake.environment)(10, (&raw mut id).cast()));
+                }
+                ("state", what) => fake.state_has_save = what != "without-save",
+                ("pitch", n) => fake.pitch = n.parse().unwrap(),
+                ("ask", keys) => {
+                    for key in keys.split(',') {
+                        fake.log(&format!("option {key}={}", fake.option(key)));
+                    }
+                }
+                ("refuse", _) => return false,
+                _ => panic!("unknown line in the script: {line}"),
+            }
+        }
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_get_system_av_info(info: *mut AvInfo) {
+    unsafe {
+        *info = AvInfo {
+            geometry: [240, 160, 256, 384],
+            aspect_ratio: 0.0,
+            fps: 60.0,
+            sample_rate: 30_000.0,
+        };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_run() {
+    with(|fake| unsafe {
+        if fake.write.contains(&fake.frame) {
+            let at = (fake.frame - fake.write.start) as usize % fake.save.len();
+            fake.save[at] = 0x5a;
+        }
+
+        let ask = fake.input.unwrap();
+        let input = [
+            ask(0, 1, 0, 256),
+            ask(0, 6, 0, 0),
+            ask(0, 6, 0, 1),
+            ask(0, 6, 0, 2),
+        ];
+        if input != fake.last_input {
+            fake.last_input = input;
+            let [buttons, x, y, pressed] = input;
+            fake.log(&format!("input {buttons} pointer {x} {y} {pressed}"));
+        }
+
+        let mut wanted: c_uint = 3;
+        assert!((fake.environment)(47 | 0x10000, (&raw mut wanted).cast()));
+        let (width, height) = if fake.ds { (256, 384) } else { (240, 160) };
+        let pitch = |row: usize| if fake.pitch > 0 { fake.pitch } else { row };
+        if wanted & 1 == 0 {
+            fake.log(&format!("frame {} not drawn", fake.frame));
+        } else if fake.wide {
+            let color = |row| {
+                if row < height / 2 {
+                    0x00ff_0000u32
+                } else {
+                    0x0000_00ff
+                }
+            };
+            let pixels: Vec<u32> = (0..height).flat_map(|row| vec![color(row); 256]).collect();
+            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, pitch(256 * 4));
+        } else {
+            let color = |row| if row < height / 2 { 0xf800u16 } else { 0x001f };
+            let pixels: Vec<u16> = (0..height).flat_map(|row| vec![color(row); 256]).collect();
+            fake.video.unwrap()(pixels.as_ptr().cast(), width, height, pitch(256 * 2));
+        }
+        if wanted & 2 != 0 {
+            let samples = [7i16; 1000];
+            assert_eq!(fake.batch.unwrap()(samples.as_ptr(), 500), 500);
+        }
+        fake.frame += 1;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_reset() {
+    with(|fake| {
+        fake.frame = 0;
+        fake.log("reset");
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_serialize_size() -> usize {
+    with(|fake| 4 + fake.save.len())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
+    with(|fake| {
+        let data = unsafe { std::slice::from_raw_parts_mut(data, size) };
+        data[..4].copy_from_slice(&fake.frame.to_le_bytes());
+        data[4..].copy_from_slice(&fake.save);
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool {
+    with(|fake| {
+        if size != 4 + fake.save.len() {
+            return false;
+        }
+        let data = unsafe { std::slice::from_raw_parts(data, size) };
+        fake.frame = u32::from_le_bytes(data[..4].try_into().unwrap());
+        if fake.state_has_save {
+            fake.save.copy_from_slice(&data[4..]);
+        }
+        fake.log(&format!("back to frame {}", fake.frame));
+        true
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_get_memory_data(id: c_uint) -> *mut u8 {
+    with(|fake| match id {
+        0 if !fake.save.is_empty() => fake.save.as_mut_ptr(),
+        _ => std::ptr::null_mut(),
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_get_memory_size(id: c_uint) -> usize {
+    with(|fake| if id == 0 { fake.save.len() } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_unload_game() {
+    with(|fake| fake.log("unload"));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn retro_deinit() {
+    with(|fake| fake.log("deinit"));
+    *FAKE.lock().unwrap() = None;
+}

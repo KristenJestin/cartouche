@@ -115,8 +115,8 @@ jobs:
       - uses: ./.github/actions/cores
         with:
           systems: android-arm64-v8a android-x86_64
-      # The app does not use this crate yet: built here, or nothing would say it breaks on Android.
-      - run: cargo check --locked -p cartouche-emu --target aarch64-linux-android --target x86_64-linux-android
+      # The app does not use these crates yet: built here, or nothing would say they break on Android.
+      - run: cargo check --locked -p cartouche-emu -p cartouche-core --target aarch64-linux-android --target x86_64-linux-android
       - run: tools/android-build.sh
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/dev' && steps.packager.outputs.cache-hit != 'true'

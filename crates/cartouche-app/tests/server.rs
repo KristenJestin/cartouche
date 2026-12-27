@@ -180,6 +180,7 @@ fn a_sign_in_left_before_its_end_is_forgotten() {
         player.press(Key::Escape);
     }
     assert!(player.shows("add-first") && !player.shows("add-screen"));
+    let before = asked(&server, "/device/token");
     server.state().player = Who::Accepts;
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1500) {
@@ -187,6 +188,11 @@ fn a_sign_in_left_before_its_end_is_forgotten() {
     }
     assert!(!player.says("You are signed in."));
     assert!(vault.0.lock().unwrap().is_none());
+    assert_eq!(
+        asked(&server, "/device/token"),
+        before,
+        "nobody asks any more"
+    );
 }
 
 #[test]
@@ -319,11 +325,11 @@ fn without_network_the_games_are_there_with_one_line_until_it_is_back() {
     let mut player = device.open(vault, PORTRAIT);
     player.until_said("Your server cannot be reached.");
     assert!(player.says("Tide Runner"));
+    player.0.set_network_status(NetworkStatus::OFFLINE);
+    player.wait_a_little();
 
     server.state().instead = None;
     server.has(7, "Comet Drift.gba", &game_bytes(1, 500));
-    player.0.set_network_status(NetworkStatus::OFFLINE);
-    player.wait_a_little();
     player
         .0
         .set_network_status(NetworkStatus::online_with(NetworkKind::Wifi));

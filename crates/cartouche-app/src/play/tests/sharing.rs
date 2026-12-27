@@ -1070,6 +1070,33 @@ fn the_same_save_come_again_later_does_not_skip_where_the_player_left() {
     assert!(phone.last_start().is_some(), "where they left");
 }
 
+#[test]
+fn a_save_made_after_leaving_starts_the_game_even_once_it_came_back_from_the_server() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    // A minute later, the program killed before it could say where the player was.
+    phone.leaves_another_save(0x66);
+    let games = std::fs::read_dir(device.folder.path().join("data/saves")).unwrap();
+    let save = games.flatten().next().unwrap().path().join("game.sav");
+    let save = std::fs::File::options().write(true).open(save).unwrap();
+    save.set_modified(SystemTime::now() + Duration::from_secs(60))
+        .unwrap();
+    drop(phone);
+    drop(device.opens(QUIET));
+    has_made_at(&server, 9, now() + 600, &there(0x66));
+    let mut phone = device.opens(QUIET);
+    let here = phone.list();
+    assert!(here.iter().any(|entry| entry.from.is_some()));
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    assert_eq!(phone.last_start(), None);
+    assert_eq!(phone.save(), Some(there(0x66)));
+}
+
 // The answer.
 
 #[test]

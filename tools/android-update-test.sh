@@ -41,6 +41,7 @@ badge() { # <apk> <name>
 }
 code() { adb shell dumpsys package "$app" | sed -n 's/.*versionCode=\([0-9]*\).*/\1/p' | head -n 1; }
 booted() { [ "$(adb shell getprop sys.boot_completed)" = 1 ]; }
+rooted() { [ "$(adb shell id -u)" = 0 ]; }
 updated() { [ "$(code)" = "$(badge "$new" versionCode)" ]; }
 # Taps the middle of what shows this text, read from the screen as a screen reader would.
 tap() { # <text, a regular expression>
@@ -68,8 +69,9 @@ nice -n 19 "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$port" -read-onl
   -no-audio -no-boot-anim -gpu swiftshader_indirect >"$out/emulator.log" 2>&1 &
 adb wait-for-device
 until_true "the emulator does not start" booted
-adb root >/dev/null
-adb wait-for-device
+# The connection may drop once or twice just after the start.
+until_true "the emulator does not give root" adb root
+until_true "the emulator is lost after root" rooted
 adb reverse "tcp:$web" "tcp:$web" >/dev/null
 adb shell setprop debug.cartouche.releases "http://127.0.0.1:$web/releases.json"
 

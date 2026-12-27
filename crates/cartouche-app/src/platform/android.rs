@@ -115,13 +115,17 @@ pub(crate) fn cores() -> PathBuf {
     PathBuf::new()
 }
 
-/// In a debug build only, the game put in the app's own `try` folder: `adb shell run-as
-/// org.cartouche.app` writes there, and refuses to for a released build.
-pub(crate) fn game_to_open(data: &Path) -> Option<PathBuf> {
+/// Where a computer allowed by the phone may put a game to try, before games are added in the app:
+/// `adb push a-game.nds <this folder>/`.
+const TRY: &str = "/sdcard/Android/data/org.cartouche.app/files/try";
+
+/// Only in a build with debug assertions (`CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true
+/// tools/android-build.sh`): a published one does not look there.
+pub(crate) fn game_to_open(_: &Path) -> Option<PathBuf> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    let mut files = std::fs::read_dir(data.join("try")).ok()?;
+    let mut files = std::fs::read_dir(TRY).ok()?;
     files.find_map(|file| Some(file.ok()?.path()))
 }
 

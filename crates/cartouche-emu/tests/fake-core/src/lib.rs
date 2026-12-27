@@ -285,12 +285,12 @@ fn scene(ds: bool, x: u32, y: u32, frame: u32) -> u16 {
             () if within(16, 288, 104, 60) => 0x32e8,
             () if within(136, 288, 104, 60) => 0xcd91,
             () if within(16, 358, 224, 18) => 0xf75b,
-            () if y % 4 == 0 => 0x29aa,
+            () if y.is_multiple_of(4) => 0x29aa,
             () => 0x1928,
         };
     }
     let walk = 24 + frame / 2 % 180;
-    let tree = x % 48 >= 32 && (x / 48 + y / 40) % 3 == 0;
+    let tree = x % 48 >= 32 && (x / 48 + y / 40).is_multiple_of(3);
     match () {
         () if within(walk, 82, 10, 6) => 0xe289,
         () if within(walk + 2, 88, 6, 4) => 0xf6f6,
@@ -298,13 +298,13 @@ fn scene(ds: bool, x: u32, y: u32, frame: u32) -> u16 {
         () if within(88, 36, 48, 16) => 0x89c7,
         () if within(108, 60, 8, 12) => 0x4945,
         () if within(92, 52, 40, 20) => 0xe6d6,
-        () if (80..112).contains(&y) && (x * 7 + y * 13) % 61 == 0 => 0xb50f,
+        () if (80..112).contains(&y) && (x * 7 + y * 13).is_multiple_of(61) => 0xb50f,
         () if (80..112).contains(&y) => 0xcd91,
-        () if within(64, 124, 80, 28) && (x / 6 + y) % 11 == 0 => 0x5c79,
+        () if within(64, 124, 80, 28) && (x / 6 + y).is_multiple_of(11) => 0x5c79,
         () if within(64, 124, 80, 28) => 0x3b74,
         () if tree && y % 40 < 14 => 0x2246,
         () if tree && y % 40 < 18 && x % 48 >= 38 && x % 48 < 42 => 0x5a05,
-        () if (x / 16 + y / 16) % 2 == 0 => 0x4beb,
+        () if (x / 16 + y / 16).is_multiple_of(2) => 0x4beb,
         () => 0x4349,
     }
 }

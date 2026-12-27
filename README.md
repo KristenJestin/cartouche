@@ -20,13 +20,17 @@ each system needs and how a version is made.
 
 ## Building
 
-`cargo run` opens the app on Linux, Windows and macOS. `tools/android-build.sh` makes the Android APKs,
-the published one for arm64 and one with x86_64 too for emulators; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
+`cargo run` opens the app on Linux, Windows and macOS; on Linux it needs `libudev-dev`, for the
+gamepads. `tools/android-build.sh` makes the Android APKs, the published one for arm64 and one with
+x86_64 too for emulators; it says what it needs. `tools/fetch-cores.sh` fetches the emulators pinned in
 `tools/cores.txt`; `cargo test -- --ignored` then tries them.
 
-`cargo run -- path/to/a-game.nds` plays a game at once, with the mouse as the stylus and these keys,
-by their place on a QWERTY keyboard: the arrows, X and Z for A and B, S and A for X and Y, Q and W for
-L and R, Enter for Start, Backspace or the right Shift for Select, Escape to pause.
+`cargo run -- path/to/a-game.nds` plays a game at once, with the mouse as the stylus and these keys, by
+their place on a QWERTY keyboard: the arrows, X and Z for A and B, S and A for X and Y, Q and W for L
+and R, Enter for Start, Backspace or the right Shift for Select, Escape to pause. A gamepad plays too,
+with A on the right as on the console: its middle button, or Select and Start together, pauses, and on
+the DS its right stick moves the stylus, which touches while the stick is pressed. "Change the keys"
+changes all of them.
 
 ## Licence
 

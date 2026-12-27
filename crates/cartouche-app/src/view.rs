@@ -20,7 +20,7 @@ use crate::library::{Console, Game, Library, Place};
 use crate::measure::Pass;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 use crate::update::{Step, Updates};
-use crate::{invented, play, strings};
+use crate::{controls, invented, play, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let accent = colour::accent();
@@ -56,21 +56,28 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(colour::background())
+        // The arrows, which are also a gamepad's directions, go to what is on that side.
+        .directional_focus()
         .pt(top)
         .pr(right)
         .pl(left)
         .motion(motion::MOVE);
-    root = root.child(home(s, &frame, cx.wall_time()).hidden(!matches!(s.screen, Screen::Home)));
+    let keys = s.controls.screen.as_ref();
+    let home_shows = matches!(s.screen, Screen::Home) && keys.is_none();
+    root = root.child(home(s, &frame, cx.wall_time()).hidden(!home_shows));
     match &s.screen {
         Screen::Home => {}
         Screen::Search => root = root.child(search(s, &frame)),
         Screen::Add(add) => root = root.child(add::view::add(s, add, frame.bottom)),
         Screen::Measure(measure) => root = root.child(measured(s, measure, &frame)),
-        Screen::Play(play) => root = root.child(play::view::play(play, cx)),
+        Screen::Play(play) => root = root.child(play::view::play(play, cx).hidden(keys.is_some())),
+    }
+    if let Some(screen) = keys {
+        root = root.child(controls::view::keys(s, screen, window.0, bottom_room));
     }
     if let Some(words) = &s.notice {
         root = root.child(notice(words, safe, (width, height)));
-    } else if let (Screen::Home, Some(line)) = (&s.screen, update) {
+    } else if let (true, Some(line)) = (home_shows, update) {
         root = root.child(
             // Over the shelves: beside them, the buttons of the card must stay free.
             at_the_bottom("update-place", size::BUTTON, safe, height)
@@ -202,6 +209,7 @@ fn top_bar() -> El {
         .child(name);
     bar().child(name).child(
         row()
+            .child(controls::view::change_keys())
             .child(
                 icon_button("search", strings::SEARCH, &icons::SEARCH)
                     .on_press(|s: &mut State, tx: &mut Tx| s.open_search(tx)),

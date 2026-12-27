@@ -1,0 +1,538 @@
+//! A gamepad that is not real: what the system would say of it is said by the test.
+
+use cartouche_input::{Axis, Control, Device, Event, Way};
+use rune::{Key as Typed, KeyEvent};
+
+use super::*;
+
+const PAD: u32 = 7;
+
+const Y: u16 = 1;
+const SELECT: u16 = 2;
+const X: u16 = 9;
+const R: u16 = 11;
+
+fn device(name: &str) -> Device {
+    Device {
+        name: name.into(),
+        vendor: 0x1234,
+        product: 0x0001,
+        has_face_buttons: true,
+        has_directions: true,
+        is_keyboard: false,
+    }
+}
+
+impl Phone {
+    fn say(&mut self, event: Event) {
+        self.app
+            .update_if(move |state, tx| state.gamepad(event, tx));
+        self.frame();
+    }
+
+    fn plug(&mut self) {
+        self.say(Event::Came(PAD, device("A gamepad")));
+        self.settle();
+    }
+
+    fn unplug(&mut self) {
+        self.say(Event::Left(PAD));
+        self.settle();
+    }
+
+    fn pad(&mut self, control: Control, pressed: bool) {
+        self.say(Event::Button(PAD, control, pressed));
+    }
+
+    fn axis(&mut self, axis: Axis, value: f32) {
+        self.say(Event::Axis(PAD, axis, value));
+    }
+
+    /// Pressed, released, and what it opens is there.
+    fn hit(&mut self, control: Control) {
+        self.pad(control, true);
+        self.pad(control, false);
+        self.settle();
+    }
+
+    fn focus(&self) -> String {
+        let all = self.screen.elements().into_iter();
+        let mut focused = all.filter(|each| each.focused);
+        focused.next().and_then(|each| each.key).unwrap_or_default()
+    }
+
+    fn keys_of_pad(&self) -> cartouche_input::Keys {
+        let of = cartouche_input::Of::Pad(device("").model());
+        self.screen.state.controls.store.keys(&of).clone()
+    }
+
+    /// With the gamepad: the pause, then the screen of the keys.
+    fn open_the_keys(&mut self) {
+        self.hit(Control::Middle);
+        self.hit(Control::Dpad(Way::Down));
+        self.hit(Control::East);
+        assert!(self.shows("keys-screen"), "from {}", self.focus());
+    }
+
+    fn typed(&mut self, key: PhysicalKeyCode, name: Typed) {
+        // As the system does: what takes the first keeps the second from going on.
+        let input = PhysicalInput::Key {
+            key,
+            mods: Mods::default(),
+            pressed: true,
+            repeat: false,
+            text: None,
+            consumed_mods: Mods::default(),
+        };
+        let typed = KeyEvent::from(name);
+        self.screen.physical_key_input(input, typed, None);
+        self.frame();
+        self.key(key, false);
+        self.settle();
+    }
+}
+
+#[test]
+fn a_gamepad_connected_in_game_takes_the_place_of_the_touch_buttons() {
+    for window in [PORTRAIT, LANDSCAPE] {
+        for game in [GBA, DS] {
+            let mut phone = Phone::playing(game, window);
+            // Of the DS's two together: one may give a little to the other.
+            let area = |phone: &Phone| -> f32 {
+                let screens = ["top-screen", "bottom-screen"].into_iter();
+                let screens = screens.filter(|key| phone.shows(key));
+                screens
+                    .map(|key| phone.place(key))
+                    .map(|[_, _, w, h]| w * h)
+                    .sum()
+            };
+            let before = area(&phone);
+            phone.plug();
+            for key in ["a", "b", "l", "r", "start", "select", "dpad"] {
+                assert!(!phone.shows(key), "{key} in {window:?}");
+            }
+            let now = area(&phone);
+            assert!(now >= before, "{game:?} in {window:?}: {before} then {now}");
+            assert!(phone.shows("menu"), "a finger still opens the menu");
+            assert!(!phone.shows("sheet"), "the game goes on");
+            phone.pad(Control::East, true);
+            phone.holds(&[A]);
+        }
+    }
+}
+
+#[test]
+fn a_gamepad_that_leaves_in_game_pauses_it_and_the_touch_buttons_come_back() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    let before = phone.place("top-screen");
+    phone.plug();
+    phone.pad(Control::East, true);
+    phone.axis(Axis::HatX, 1.0);
+    phone.holds(&[A, RIGHT]);
+    phone.unplug();
+    assert!(phone.shows("sheet") && phone.shows("a") && phone.shows("dpad"));
+    assert_eq!(phone.place("top-screen"), before);
+    assert!(phone.is_still());
+    phone.tap("resume-game");
+    phone.holds(&[]);
+}
+
+#[test]
+fn a_gamepad_there_before_the_game_hides_the_touch_buttons_from_the_start() {
+    let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
+    phone.until("the home", |phone| phone.shows("GBA"));
+    phone.plug();
+    let library = phone.screen.state.library.clone().unwrap();
+    let key = library.games()[0].key.unwrap();
+    phone.screen.click(&format!("GBA/line/{key}"));
+    phone.until("the game runs", |phone| phone.shows("top-screen"));
+    assert!(!phone.shows("a"));
+}
+
+#[test]
+fn a_phantom_device_does_not_hide_the_touch_buttons() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    let keyboard = Device {
+        is_keyboard: true,
+        ..device("A keyboard")
+    };
+    let sensor = Device {
+        has_face_buttons: false,
+        has_directions: false,
+        ..device("A fingerprint reader")
+    };
+    phone.say(Event::Came(1, keyboard));
+    phone.say(Event::Came(2, sensor));
+    phone.say(Event::Button(2, Control::Dpad(Way::Up), true));
+    phone.say(Event::Axis(2, Axis::LeftX, 1.0));
+    phone.settle();
+    assert!(phone.shows("a") && phone.shows("dpad"));
+    assert_eq!(phone.held().0, 0);
+    phone.say(Event::Left(1));
+    phone.settle();
+    assert!(!phone.shows("sheet"), "it was not what the player holds");
+}
+
+#[test]
+fn a_stick_at_rest_off_its_centre_presses_nothing() {
+    let mut phone = Phone::playing(DS, PORTRAIT);
+    phone.plug();
+    for axis in [Axis::LeftX, Axis::LeftY, Axis::RightX, Axis::RightY] {
+        phone.axis(axis, 0.17);
+    }
+    phone.settle();
+    assert_eq!(phone.held(), (0, None));
+    phone.axis(Axis::LeftX, -0.9);
+    phone.holds(&[LEFT]);
+    phone.axis(Axis::LeftX, 0.17);
+    phone.holds(&[]);
+}
+
+#[test]
+fn two_keys_on_one_button_release_it_with_the_last() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    phone.pad(Control::L1, true);
+    phone.axis(Axis::L2, 1.0);
+    phone.holds(&[L]);
+    phone.pad(Control::L1, false);
+    // Something else that the game sees, to know that it saw the release too.
+    phone.pad(Control::East, true);
+    phone.holds(&[L, A]);
+    phone.axis(Axis::L2, 0.0);
+    phone.holds(&[A]);
+}
+
+#[test]
+fn a_press_shorter_than_a_frame_reaches_the_game() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    for _ in 0..10 {
+        let before = phone.log().matches("input 256 ").count();
+        phone.app.update_if(|state, tx| {
+            state.gamepad(Event::Button(PAD, Control::East, true), tx)
+                | state.gamepad(Event::Button(PAD, Control::East, false), tx)
+        });
+        phone.until("the game saw it", |phone| {
+            phone.log().matches("input 256 ").count() > before && phone.held().0 == 0
+        });
+    }
+}
+
+#[test]
+fn every_button_is_the_console_s_by_its_place() {
+    let mut phone = Phone::playing(DS, PORTRAIT);
+    phone.plug();
+    let places = [
+        (Control::East, A),
+        (Control::South, B),
+        (Control::North, X),
+        (Control::West, Y),
+        (Control::R1, R),
+        (Control::R2, R),
+        (Control::L1, L),
+        (Control::Start, START),
+        (Control::Select, SELECT),
+        (Control::Dpad(Way::Up), UP),
+        (Control::Dpad(Way::Left), LEFT),
+    ];
+    for (control, button) in places {
+        phone.pad(control, true);
+        phone.holds(&[button]);
+        phone.pad(control, false);
+        phone.holds(&[]);
+    }
+}
+
+#[test]
+fn the_middle_button_or_select_and_start_open_the_menu() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    phone.hit(Control::Middle);
+    assert!(phone.shows("sheet"));
+    phone.hit(Control::Middle);
+    assert!(!phone.shows("sheet"), "it closes what it opened");
+    phone.pad(Control::Select, true);
+    assert!(!phone.shows("sheet"));
+    phone.pad(Control::Start, true);
+    phone.settle();
+    assert!(phone.shows("sheet"));
+    phone.pad(Control::Select, false);
+    phone.pad(Control::Start, false);
+    phone.hit(Control::East);
+    assert!(!phone.shows("sheet"));
+    phone.holds(&[]);
+}
+
+#[test]
+fn the_way_back_of_a_gamepad_never_closes_the_game() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    for _ in 0..5 {
+        phone.hit(Control::Select);
+        phone.hit(Control::South);
+    }
+    assert!(phone.play().is_some() && !phone.shows("sheet"));
+    phone.hit(Control::Middle);
+    phone.hit(Control::South);
+    assert!(phone.play().is_some() && !phone.shows("sheet"));
+}
+
+#[test]
+fn a_press_while_the_game_runs_builds_nothing_again() {
+    let mut phone = Phone::playing(DS, PORTRAIT);
+    phone.plug();
+    phone.screen.check_live_only(true);
+    let built = phone.screen.present_view_commits();
+    phone.pad(Control::East, true);
+    phone.axis(Axis::HatX, 1.0);
+    phone.axis(Axis::RightX, 1.0);
+    phone.pad(Control::R3, true);
+    phone.settle();
+    phone.pad(Control::East, false);
+    phone.settle();
+    assert_eq!(phone.screen.present_view_commits(), built);
+    assert_eq!(phone.screen.live_only_warnings(), &[] as &[String]);
+}
+
+#[test]
+fn nothing_stays_held_after_a_pause_the_app_leaving_or_another_window_in_front() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    phone.pad(Control::East, true);
+    phone.holds(&[A]);
+    phone.back();
+    phone.pad(Control::East, false);
+    phone.back();
+    phone.holds(&[]);
+
+    phone.pad(Control::East, true);
+    phone.holds(&[A]);
+    phone.seen(false);
+    phone.seen(true);
+    phone.holds(&[]);
+    phone.pad(Control::East, false);
+
+    phone.pad(Control::East, true);
+    phone.holds(&[A]);
+    phone.app.update(|state, tx| state.listens(false, tx));
+    phone.holds(&[]);
+    // It plays another program now.
+    phone.pad(Control::East, false);
+    phone.pad(Control::South, true);
+    phone.pad(Control::Middle, true);
+    phone.settle();
+    assert!(!phone.shows("sheet"));
+    assert_eq!(phone.held().0, 0);
+    phone.pad(Control::South, false);
+    phone.app.update(|state, tx| state.listens(true, tx));
+    phone.pad(Control::South, true);
+    phone.holds(&[B]);
+}
+
+#[test]
+fn the_right_stick_is_a_stylus_and_so_is_the_finger() {
+    let mut phone = Phone::playing(DS, PORTRAIT);
+    phone.plug();
+    phone.pad(Control::R3, true);
+    phone.until("the stylus is down", |phone| phone.held().1.is_some());
+    let middle = phone.held().1.unwrap();
+    phone.axis(Axis::RightX, 1.0);
+    phone.until("it slides to the edge", |phone| {
+        phone.held().1.is_some_and(|at| at.0 > 32_400)
+    });
+    phone.axis(Axis::RightX, 0.0);
+    let edge = phone.held().1.unwrap();
+    assert!((edge.1 - middle.1).abs() < 200, "{edge:?} {middle:?}");
+    phone.pad(Control::R3, false);
+    phone.until("the stylus is up", |phone| phone.held().1.is_none());
+
+    phone.down(1, "bottom-screen");
+    phone.until("the finger is one", |phone| phone.held().1.is_some());
+    phone.touch(1, TouchPhase::Ended, (0.0, 0.0));
+    phone.until("it is lifted", |phone| phone.held().1.is_none());
+}
+
+#[test]
+fn the_gamepad_goes_around_the_home_and_starts_a_game() {
+    let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
+    phone.until("the home", |phone| phone.shows("GBA"));
+    phone.plug();
+    phone.hit(Control::Dpad(Way::Down));
+    assert_ne!(phone.focus(), "", "something has the focus");
+    for _ in 0..6 {
+        phone.axis(Axis::LeftY, 1.0);
+        phone.axis(Axis::LeftY, 0.0);
+        phone.settle();
+    }
+    let on = phone.focus();
+    phone.hit(Control::East);
+    assert!(phone.play().is_some(), "from {on}");
+    phone.until("the game is there", |phone| phone.shows("top-screen"));
+    phone.hit(Control::Middle);
+    phone.hit(Control::Dpad(Way::Down));
+    phone.hit(Control::Dpad(Way::Down));
+    assert_eq!(phone.focus(), "leave-game");
+    phone.hit(Control::East);
+    phone.until("the home is back", |phone| phone.play().is_none());
+    // One press goes on with it.
+    phone.until("the home resumes it", |phone| phone.shows("resume"));
+    phone.settle();
+    assert_eq!(phone.focus(), "resume");
+}
+
+#[test]
+fn a_direction_held_goes_on_and_stops_with_it() {
+    let mut phone = Phone::playing(GBA, LANDSCAPE);
+    phone.plug();
+    phone.open_the_keys();
+    assert_eq!(phone.focus(), "key-a");
+    phone.pad(Control::Dpad(Way::Down), true);
+    let first = phone.focus();
+    assert_ne!(first, "key-a");
+    phone.settle();
+    assert_ne!(phone.focus(), first, "it repeats");
+    phone.pad(Control::Dpad(Way::Down), false);
+    let last = phone.focus();
+    phone.settle();
+    assert_eq!(phone.focus(), last);
+}
+
+#[test]
+fn the_gamepad_changes_its_own_keys_and_puts_them_back() {
+    for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
+        let mut phone = Phone::playing(GBA, window);
+        phone.plug();
+        phone.open_the_keys();
+        assert!(!phone.shows("default-keys"), "nothing was changed");
+        phone.hit(Control::East);
+        assert!(phone.shows("awaited"), "in {window:?}");
+        phone.hit(Control::South);
+        assert!(!phone.shows("awaited"));
+        assert_eq!(
+            phone.keys_of_pad().action("south"),
+            Some(Action::Button(Button::A))
+        );
+        assert_eq!(
+            phone.keys_of_pad().action("east"),
+            Some(Action::Button(Button::B)),
+            "no button of the console is left without a key"
+        );
+        // A is at the bottom now, in the menus too. The way back to the default is the last line.
+        for _ in 0..20 {
+            phone.hit(Control::Dpad(Way::Down));
+        }
+        assert_eq!(phone.focus(), "default-keys", "in {window:?}");
+        phone.hit(Control::South);
+        assert!(!phone.shows("default-keys"));
+        assert_eq!(
+            phone.keys_of_pad().action("east"),
+            Some(Action::Button(Button::A))
+        );
+        phone.hit(Control::South);
+        assert!(!phone.shows("keys-screen") && phone.shows("sheet"));
+        assert_eq!(phone.focus(), "change-keys-in-game");
+    }
+}
+
+#[test]
+fn a_changed_key_plays_and_is_kept_for_this_model_only() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    phone.open_the_keys();
+    phone.hit(Control::East);
+    phone.hit(Control::Other(5));
+    phone.hit(Control::South);
+    phone.hit(Control::South);
+    assert!(!phone.shows("sheet"));
+    phone.pad(Control::Other(5), true);
+    phone.holds(&[A]);
+    phone.pad(Control::Other(5), false);
+
+    let kept = phone.folder.path().join("data/keys.json");
+    let again = cartouche_input::Store::open(kept);
+    let of = |device: Device| cartouche_input::Of::Pad(device.model());
+    assert!(again.is_changed(&of(device("The same model"))));
+    let other = Device {
+        product: 2,
+        ..device("Another")
+    };
+    assert!(!again.is_changed(&of(other)));
+}
+
+#[test]
+fn a_key_that_does_not_come_is_not_awaited_for_ever() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    phone.plug();
+    phone.open_the_keys();
+    phone.hit(Control::East);
+    assert!(phone.shows("awaited"));
+    for _ in 0..6 * 60 {
+        phone.frame();
+    }
+    assert!(!phone.shows("awaited"));
+    // A finger takes it back too, and Android's back.
+    phone.tap("key-b");
+    assert!(phone.shows("awaited"));
+    phone.back();
+    assert!(!phone.shows("awaited") && phone.shows("keys-screen"));
+    phone.back();
+    assert!(!phone.shows("keys-screen") && phone.shows("sheet"));
+}
+
+#[test]
+fn the_keys_of_the_keyboard_change_too() {
+    let mut phone = Phone::playing(GBA, DESKTOP);
+    phone.screen.key(KeyEvent::from(Typed::Escape));
+    phone.settle();
+    phone.screen.click("change-keys-in-game");
+    phone.settle();
+    assert!(phone.shows("keys-screen"));
+    phone.typed(PhysicalKeyCode::Enter, Typed::Enter);
+    assert!(
+        phone.shows("awaited"),
+        "the press that chose A is not its key"
+    );
+    phone.typed(PhysicalKeyCode::ArrowUp, Typed::Up);
+    assert!(!phone.shows("awaited"));
+    assert_eq!(phone.focus(), "key-a", "the arrow did not move the focus");
+    for _ in 0..2 {
+        phone.screen.key(KeyEvent::from(Typed::Escape));
+        phone.settle();
+    }
+    phone.key(PhysicalKeyCode::ArrowUp, true);
+    phone.holds(&[A]);
+    phone.key(PhysicalKeyCode::ArrowUp, false);
+    phone.key(PhysicalKeyCode::KeyX, true);
+    phone.holds(&[UP]);
+}
+
+#[test]
+fn the_screen_of_the_keys_opens_from_the_home() {
+    for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
+        let mut phone = Phone::with(("Comet Drift.gba", GBA.1), window, true, true);
+        phone.until("the home", |phone| phone.shows("home-screen"));
+        phone.screen.click("change-keys");
+        phone.settle();
+        assert!(phone.shows("keys-screen") && phone.place("home-screen")[2] == 0.0);
+        phone.screen.click("back");
+        phone.settle();
+        assert!(phone.place("home-screen")[2] > 0.0 && !phone.shows("keys-screen"));
+    }
+}
+
+#[test]
+fn a_file_of_keys_that_cannot_be_read_gives_the_default_and_is_said() {
+    let mut phone = Phone::playing(GBA, PORTRAIT);
+    let kept = phone.folder.path().join("data/keys.json");
+    std::fs::write(&kept, "{ not json").unwrap();
+    phone.app.update(move |state, _| {
+        state.controls = crate::controls::Controls::new(cartouche_input::Store::open(kept));
+    });
+    phone.until("it is said", |phone| {
+        phone.screen.state.notice == Some(strings::KEYS_UNREADABLE.into())
+    });
+    phone.plug();
+    phone.pad(Control::East, true);
+    phone.holds(&[A]);
+}

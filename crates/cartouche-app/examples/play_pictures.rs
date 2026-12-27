@@ -2,7 +2,9 @@
 //!
 //! `cargo run --example play_pictures -- ds --snap ds.png --realtime --at 2 --size 360x800 --scale 3`
 //!
-//! The first word is the console: `gba` or `ds`, played by a core that only draws a landscape
+//! The first word is the console: `gba` or `ds`, then may come what a gamepad did: `pad` (it is
+//! connected), `stylus`, `pause`, `keys` (their screen) or `changed` (with one changed and one
+//! awaited). The game is played by a core that only draws a landscape
 //! (`cartouche-emu/tests/fake-core`). A wide window is a computer's, without touch buttons. The rest
 //! goes to Rune.
 
@@ -10,6 +12,7 @@ use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 
 use cartouche_app::library::Library;
 use cartouche_app::{Folders, Machine, Source, app_that_plays};
+use cartouche_input::{Axis, Control, Device, Event, Way};
 
 fn main() {
     let words: Vec<String> = std::env::args().collect();
@@ -38,5 +41,48 @@ fn main() {
         touch_buttons: !words.iter().any(|word| word == "1280x800"),
     };
     let library = Source::Library(Library::default());
-    app_that_plays(library, None, machine, Some(folder.join(file))).run();
+    let app = app_that_plays(library, None, machine, Some(folder.join(file)));
+    let state = app.handle();
+    let mut events = did(words.get(2).map_or("", String::as_str));
+    if !events.is_empty() {
+        let gamepad = Device {
+            name: "Wireless Controller".into(),
+            has_face_buttons: true,
+            has_directions: true,
+            ..Device::default()
+        };
+        events.insert(0, Event::Came(1, gamepad));
+    }
+    std::thread::spawn(move || {
+        // The game is there by then.
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        for event in events {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            state.update_if(move |state, tx| state.gamepad(event, tx));
+        }
+    });
+    app.run();
+}
+
+fn did(what: &str) -> Vec<Event> {
+    let hits = |controls: &[Control]| {
+        let both = controls
+            .iter()
+            .map(|control| [true, false].map(|pressed| Event::Button(1, *control, pressed)));
+        both.flatten().collect::<Vec<_>>()
+    };
+    let down = Control::Dpad(Way::Down);
+    let keys = [Control::Middle, down, Control::East];
+    let changed = [Control::East, Control::R3, down, Control::R3];
+    match what {
+        "pad" => hits(&[Control::East]),
+        "stylus" => vec![
+            Event::Axis(1, Axis::RightX, 0.6),
+            Event::Axis(1, Axis::RightY, -0.4),
+        ],
+        "pause" => hits(&keys[..2]),
+        "keys" => hits(&keys),
+        "changed" => hits(&[&keys[..], &changed[..]].concat()),
+        _ => Vec::new(),
+    }
 }

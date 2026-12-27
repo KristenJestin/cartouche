@@ -1,5 +1,7 @@
 //! Every text the player reads.
 
+use cartouche_core::layout::Button;
+use cartouche_input::{Action, Control, Way};
 use cartouche_library::Error;
 
 use crate::update::Version;
@@ -82,6 +84,21 @@ pub const SAVE_FAILED: &str = "The game's save could not be written.";
 pub const START_BUTTON: &str = "Start";
 pub const SELECT_BUTTON: &str = "Select";
 
+pub const CHANGE_KEYS: &str = "Change the keys";
+pub const KEYS_TITLE: &str = "Keys";
+pub const KEYBOARD: &str = "Keyboard";
+pub const KEYS_TEXT: &str = "Choose a button of the console, then press the key you want for it.";
+pub const NO_GAMEPAD: &str = "Connect a gamepad to change its keys here too.";
+pub const PRESS_ON_GAMEPAD: &str = "Press a button…";
+pub const PRESS_ON_KEYBOARD: &str = "Press a key…";
+pub const DEFAULT_KEYS: &str = "Back to the default keys";
+pub const KEYS_UNREADABLE: &str =
+    "Your changed keys could not be read: these are the default ones.";
+pub const KEYS_NOT_KEPT: &str =
+    "These keys last until you close Cartouche: they could not be written.";
+pub const STYLUS: &str = "Stylus";
+pub const ON_DS: &str = "DS";
+
 pub const PLAY_MEASURE_FINGER: &str = "Keep a finger on the screen";
 pub const PLAY_MEASURE_NO_TOUCH: &str = "Lift your fingers, and wait";
 pub const PLAY_MEASURE_OVER: &str = "Something is drawn over the game";
@@ -105,6 +122,85 @@ pub const MEASURE_DRAWING: &str = "Longest drawing";
 pub const MEASURE_AGAIN: &str = "Again";
 pub const MEASURE_CLOSE: &str = "Close";
 pub const MEASURE_NO_FRAME: &str = "No image was shown.";
+
+/// The buttons by the console's names.
+pub fn action(action: Action) -> &'static str {
+    match action {
+        Action::Button(button) => match button {
+            Button::A => "A",
+            Button::B => "B",
+            Button::X => "X",
+            Button::Y => "Y",
+            Button::L => "L",
+            Button::R => "R",
+            Button::Start => START_BUTTON,
+            Button::Select => SELECT_BUTTON,
+            Button::Up => "Up",
+            Button::Down => "Down",
+            Button::Left => "Left",
+            Button::Right => "Right",
+        },
+        Action::Menu => MENU,
+        Action::Touch => STYLUS,
+    }
+}
+
+/// What a screen reader says of a button of the console and of its keys.
+pub fn key_line(action: &str, keys: &str) -> String {
+    format!("{action}, {keys}")
+}
+
+/// A button of a gamepad by its place, since what is printed there changes.
+pub fn control(control: Option<Control>) -> String {
+    let way = |way| match way {
+        Way::Up => "up",
+        Way::Down => "down",
+        Way::Left => "left",
+        Way::Right => "right",
+    };
+    match control {
+        Some(Control::South) => "Bottom button".into(),
+        Some(Control::East) => "Right button".into(),
+        Some(Control::West) => "Left button".into(),
+        Some(Control::North) => "Top button".into(),
+        Some(Control::L1) => "L1".into(),
+        Some(Control::R1) => "R1".into(),
+        Some(Control::L2) => "L2".into(),
+        Some(Control::R2) => "R2".into(),
+        Some(Control::L3) => "Left stick pressed".into(),
+        Some(Control::R3) => "Right stick pressed".into(),
+        Some(Control::Select) => "Select".into(),
+        Some(Control::Start) => "Start".into(),
+        Some(Control::Middle) => "Middle button".into(),
+        Some(Control::Dpad(to)) => format!("D-pad {}", way(to)),
+        Some(Control::Stick(to)) => format!("Stick {}", way(to)),
+        Some(Control::Other(number)) => format!("Button {number}"),
+        None => "Unknown button".into(),
+    }
+}
+
+/// A key by its W3C name, for a keyboard that did not say what is written on it.
+pub fn keyboard_key(code: &str) -> String {
+    let short = code.strip_prefix("Key").or(code.strip_prefix("Digit"));
+    if let Some(short) = short {
+        return short.to_owned();
+    }
+    let (code, arrow) = match code.strip_prefix("Arrow") {
+        Some(way) => (way, " arrow"),
+        None => (code, ""),
+    };
+    // "ShiftRight" is "Shift right".
+    let mut words = String::new();
+    for letter in code.chars() {
+        if letter.is_ascii_uppercase() && !words.is_empty() {
+            words.push(' ');
+            words.push(letter.to_ascii_lowercase());
+        } else {
+            words.push(letter);
+        }
+    }
+    words + arrow
+}
 
 pub fn games(count: usize) -> String {
     match count {
@@ -284,6 +380,15 @@ pub fn unreadable(why: &Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_of_the_keyboard_has_a_name_to_read() {
+        let names = ["KeyX", "Digit4", "ArrowUp", "ShiftRight", "Enter", "F5"];
+        assert_eq!(
+            names.map(keyboard_key),
+            ["X", "4", "Up arrow", "Shift right", "Enter", "F5"]
+        );
+    }
 
     #[test]
     fn the_last_game_says_how_long_ago_it_stopped() {

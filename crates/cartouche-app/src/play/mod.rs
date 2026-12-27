@@ -6,6 +6,7 @@
 mod game;
 mod measure;
 mod output;
+mod pointer;
 pub mod sound;
 pub(crate) mod view;
 
@@ -18,12 +19,14 @@ use cartouche_core::layout::{
     Button, Console, Fingers, Fitted, Held, Hold, Layout, Part, Rect, Tap,
 };
 use cartouche_emu::Buttons;
-use rune::{BackGestureEvent, Live, PhysicalInput, PhysicalKeyCode, TouchEvent, TouchPhase, Waker};
+use cartouche_input::{Action, PadId};
+use rune::{BackGestureEvent, Live, TouchEvent, TouchPhase, Waker};
 
 use game::Game;
 pub use game::{Folders, Step};
 use measure::{Do, Figures, Measure};
 use output::{Computed, Screens};
+use pointer::Pointer;
 use sound::{Keeper, Speakers};
 
 use crate::measure::Recorder;
@@ -42,6 +45,20 @@ pub struct Machine {
 
 /// The mouse, among the fingers.
 const MOUSE: u64 = u64::MAX;
+
+/// Which device a key is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum From {
+    Keyboard,
+    Pad(PadId),
+}
+
+/// A key held since the game runs. Two keys may do the same: each is held on its own.
+struct Key {
+    from: From,
+    name: String,
+    action: Action,
+}
 
 pub(crate) enum Mode {
     Playing,
@@ -76,11 +93,14 @@ pub(crate) struct Play {
     /// What the game was last asked: to run, or not.
     runs: bool,
     touch_buttons: bool,
+    /// One is connected: it takes the place of the touch buttons.
+    gamepad: bool,
     /// The DS's two screens took each other's place.
     swapped: Cell<bool>,
     placed: RefCell<Placed>,
     fingers: RefCell<Fingers>,
-    keys: Vec<Button>,
+    keys: Vec<Key>,
+    pointer: Pointer,
     lights: Lights,
     title_presses: (u32, f64),
 }
@@ -153,10 +173,12 @@ impl Play {
             away: false,
             runs: true,
             touch_buttons: machine.touch_buttons,
+            gamepad: false,
             swapped: Cell::new(false),
             placed: RefCell::default(),
             fingers: RefCell::default(),
             keys: Vec::new(),
+            pointer: Pointer::default(),
             lights: Lights::new(),
             title_presses: (0, 0.0),
         };
@@ -261,6 +283,16 @@ impl Play {
         self.follow();
     }
 
+    /// Whether a key plays, rather than moves around what is over the game.
+    pub(crate) fn takes_presses(&self) -> bool {
+        self.runs() && self.failure.is_none()
+    }
+
+    /// A gamepad came, or the last one left. The view is built again.
+    pub(crate) fn set_gamepad(&mut self, gamepad: bool) {
+        self.gamepad = gamepad;
+    }
+
     pub(crate) fn swap(&mut self) -> Then {
         self.swapped.set(!self.swapped.get());
         self.fingers.get_mut().clear();
@@ -287,6 +319,11 @@ impl Play {
         }
         if platform::called() && self.pause() == Then::Redraw {
             return Then::Redraw;
+        }
+        let (runs, fitted) = (self.runs(), self.placed.get_mut().fitted.clone());
+        let on = self.touch_screen(&fitted);
+        if self.pointer.step(now, runs, on) && self.touches() {
+            self.send();
         }
         self.poll_measure(now)
     }
@@ -358,7 +395,7 @@ impl Play {
             (window.0 - left - right).max(1.0),
             (window.1 - top - bottom).max(1.0),
         );
-        let hold = match self.touch_buttons {
+        let hold = match self.touch_buttons && !self.gamepad {
             false => Hold::HandsOff,
             true if area.width > area.height => Hold::Landscape,
             true => Hold::Portrait,
@@ -373,6 +410,8 @@ impl Play {
             };
             drop(placed);
             self.fingers.borrow_mut().clear();
+            let on = self.touch_screen(&self.placed.borrow().fitted);
+            self.pointer.place(on);
             self.send();
             return self.placed.borrow().fitted.clone();
         }
@@ -423,34 +462,60 @@ impl Play {
         }
     }
 
-    /// Returns whether the key is one of the game's.
-    pub(crate) fn key(&mut self, input: &PhysicalInput) -> bool {
-        match input {
-            PhysicalInput::Key {
-                key, pressed, mods, ..
-            } => {
-                let Some(button) = button_of(*key) else {
-                    return false;
-                };
-                self.keys.retain(|held| *held != button);
-                // With one of these the key is a shortcut of the app or of the system.
-                let shortcut = mods.ctrl || mods.alt || mods.logo;
-                if *pressed && self.runs() && !shortcut {
-                    self.keys.push(button);
-                }
-                self.send();
-                self.runs()
-            }
-            PhysicalInput::FocusLost => {
-                self.keys.clear();
-                self.send();
-                false
-            }
-            PhysicalInput::Modifiers(_) => false,
+    /// A key goes down while the game runs: at once in the game, however short.
+    pub(crate) fn press(&mut self, from: From, name: &str, action: Action) -> Then {
+        if !self.takes_presses() {
+            return Then::Nothing;
+        }
+        self.keys
+            .retain(|key| !(key.from == from && key.name == name));
+        self.keys.push(Key {
+            from,
+            name: name.to_owned(),
+            action,
+        });
+        if action == Action::Touch {
+            self.pointer.show();
+        }
+        self.send();
+        // The two together are the menu of a gamepad without a button in the middle.
+        let together = |button| {
+            let mut keys = self.keys.iter();
+            keys.any(|key| key.from == from && key.action == Action::Button(button))
+        };
+        let on_a_pad = from != From::Keyboard;
+        if action == Action::Menu || on_a_pad && together(Button::Select) && together(Button::Start)
+        {
+            return self.pause();
+        }
+        Then::Nothing
+    }
+
+    /// A key that was not pressed in the game releases nothing.
+    pub(crate) fn release(&mut self, from: From, name: &str) {
+        let before = self.keys.len();
+        self.keys
+            .retain(|key| !(key.from == from && key.name == name));
+        if self.keys.len() != before {
+            self.send();
         }
     }
 
-    fn let_go(&mut self) {
+    pub(crate) fn release_keyboard(&mut self) {
+        self.keys.retain(|key| key.from != From::Keyboard);
+        self.send();
+    }
+
+    pub(crate) fn right_stick(&mut self, stick: (f32, f32)) {
+        self.pointer.stick = stick;
+    }
+
+    /// A key puts the stylus on the screen.
+    fn touches(&self) -> bool {
+        self.keys.iter().any(|key| key.action == Action::Touch)
+    }
+
+    pub(crate) fn let_go(&mut self) {
         self.keys.clear();
         self.fingers.get_mut().clear();
         self.send();
@@ -464,7 +529,13 @@ impl Play {
             mut buttons,
             stylus,
         } = self.fingers.borrow().held(&placed.fitted, touch);
-        buttons.extend(&self.keys);
+        let keys = self.keys.iter();
+        buttons.extend(keys.filter_map(|key| match key.action {
+            Action::Button(button) => Some(button),
+            Action::Menu | Action::Touch => None,
+        }));
+        let stylus =
+            stylus.or_else(|| (touch.is_some() && self.touches()).then(|| self.pointer.at()));
         self.lights.show(&buttons);
         let buttons = buttons
             .into_iter()
@@ -494,27 +565,6 @@ fn wire(button: Button) -> Buttons {
         Button::Left => Buttons::LEFT,
         Button::Right => Buttons::RIGHT,
     }
-}
-
-/// By where the key is, whatever is written on it: the hand rests at the same place on every
-/// keyboard. On a QWERTY one: X and Z are A and B, S and A are X and Y, W and Q are R and L.
-fn button_of(key: PhysicalKeyCode) -> Option<Button> {
-    use PhysicalKeyCode::*;
-    Some(match key {
-        ArrowUp => Button::Up,
-        ArrowDown => Button::Down,
-        ArrowLeft => Button::Left,
-        ArrowRight => Button::Right,
-        KeyX => Button::A,
-        KeyZ => Button::B,
-        KeyS => Button::X,
-        KeyA => Button::Y,
-        KeyQ => Button::L,
-        KeyW => Button::R,
-        Enter | NumpadEnter => Button::Start,
-        ShiftRight | Backspace => Button::Select,
-        _ => return None,
-    })
 }
 
 #[cfg(test)]

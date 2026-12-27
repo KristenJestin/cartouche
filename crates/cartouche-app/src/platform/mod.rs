@@ -8,7 +8,14 @@ mod android;
 mod around;
 #[cfg(not(target_os = "android"))]
 mod desktop;
+#[cfg(not(target_os = "android"))]
+mod gilrs;
 mod keychain;
+#[cfg(target_os = "android")]
+mod pads;
+/// What Android says of a gamepad, read the same on a computer to be tried there.
+#[cfg(any(target_os = "android", test))]
+mod pads_read;
 
 #[cfg(target_os = "android")]
 pub(crate) use android::{GameThread, HAS_TOUCH, cores, game_to_open, speakers, updates};
@@ -16,7 +23,11 @@ pub(crate) use android::{GameThread, HAS_TOUCH, cores, game_to_open, speakers, u
 pub(crate) use around::{called, playing};
 #[cfg(not(target_os = "android"))]
 pub(crate) use desktop::{GameThread, HAS_TOUCH, called, cores, game_to_open, playing, speakers};
+#[cfg(not(target_os = "android"))]
+pub(crate) use gilrs::gamepads;
 pub(crate) use keychain::Keychain;
+#[cfg(target_os = "android")]
+pub(crate) use pads::gamepads;
 
 /// On a computer a new version is downloaded by hand.
 #[cfg(not(target_os = "android"))]

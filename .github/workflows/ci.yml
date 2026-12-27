@@ -114,6 +114,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
+      # The gamepads, on Linux.
+      - run: tools/apt-install.sh libudev-dev
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -132,6 +134,7 @@ jobs:
         with:
           tool: nextest
       - uses: ./.github/actions/cores
+      - run: tools/apt-install.sh libudev-dev
       # The ignored tests are the ones that need the cores.
       - run: cargo nextest run --locked --profile ci --run-ignored all
       - name: Flaky tests
@@ -263,6 +266,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       - uses: ./.github/actions/cores
+      - if: matrix.system == 'linux'
+        run: tools/apt-install.sh libudev-dev
       - run: tools/desktop-archive.sh "$VERSION"
         env:
           VERSION: ${{ needs.version.outputs.version }}

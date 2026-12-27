@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use cartouche_app::library::{Console, Game, Library};
+use cartouche_app::library::{self, Console, Game, Library};
 use cartouche_app::update::{Installer, Place, Step, Updates, Version};
 use cartouche_app::{Source, State, app_with, strings};
 use rune::{Env, Runtime};
@@ -431,11 +431,13 @@ fn an_update_never_touches_the_files_of_the_player() {
 /// The home of an empty library, or of one game, at the size of a phone.
 fn home(updates: Option<Updates>, games: usize) -> Runtime<State> {
     let game = Game {
+        key: None,
         title: "Made up".to_owned(),
         console: Console::ALL[0],
         cover: None,
         last_played: Some(SystemTime::now()),
         picture: None,
+        place: library::Place::OnDevice(None),
     };
     let library = Source::Library(Library::new(vec![game; games]));
     let mut screen = app_with(library, updates).headless_runtime(PHONE, Env::default());

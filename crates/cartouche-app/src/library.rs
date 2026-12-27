@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use cartouche_library::Key;
+
 use crate::strings;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,12 +34,35 @@ impl Console {
 
 #[derive(Clone, Debug)]
 pub struct Game {
+    /// The same for ever. `None` for an invented game.
+    pub key: Option<Key>,
     pub title: String,
     pub console: Console,
     pub cover: Option<PathBuf>,
     pub last_played: Option<SystemTime>,
     /// The game's screen when the player left it.
     pub picture: Option<PathBuf>,
+    pub place: Place,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// With the file to play, which an invented game does not have.
+    OnDevice(Option<PathBuf>),
+    /// On the player's server. In bytes, what a download already brought here.
+    Elsewhere {
+        done: u64,
+        total: u64,
+        downloading: bool,
+    },
+}
+
+impl Game {
+    /// What names it in a list: a list that changes keeps its place around the games it still has.
+    pub fn name_in_list(&self, index: usize) -> String {
+        self.key
+            .map_or_else(|| index.to_string(), |key| key.to_string())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,11 +137,13 @@ mod tests {
 
     fn game(title: &str, console: Console, played: Option<u64>) -> Game {
         Game {
+            key: None,
             title: title.into(),
             console,
             cover: None,
             last_played: played.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
             picture: None,
+            place: Place::OnDevice(None),
         }
     }
 

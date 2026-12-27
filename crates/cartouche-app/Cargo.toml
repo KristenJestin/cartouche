@@ -17,6 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 cartouche-core.workspace = true
+cartouche-library.workspace = true
+cartouche-romm.workspace = true
 # jpeg-encode, svg-text: the covers of the invented games (`invented.rs`), drawn at run time.
 rune = { workspace = true, features = ["jpeg-encode", "svg-text"] }
 # The updates (`src/update`): GitHub's list of releases, the download and its sum.
@@ -31,6 +33,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 jni = { version = "0.21", default-features = false }
 
 [dev-dependencies]
+log = "0.4"
+# Of the fake server, which is the one of cartouche-romm's own tests.
+md-5 = "0.10"
+sha1 = "0.10"
 tempfile = "3"
 
 [package.metadata.rune.android]

@@ -46,11 +46,16 @@ name = "cartouche-app"
 version = "0.1.0"
 dependencies = [
  "cartouche-core",
+ "cartouche-library",
+ "cartouche-romm",
  "jni",
+ "log",
+ "md-5",
  "rune",
  "rustls",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tempfile",
  "ureq",

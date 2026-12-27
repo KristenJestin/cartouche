@@ -1,23 +1,29 @@
 //! Cartouche's interface, drawn with Rune: the same screens on Android, Linux, Windows and macOS.
 
+mod add;
 pub mod covers;
+mod games;
 mod home;
 pub mod invented;
 pub mod layout;
 pub mod library;
 mod measure;
 mod platform;
+mod server;
 pub mod strings;
 mod theme;
 pub mod update;
 mod view;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{App, AppSpec, ColorScheme, dirs::AppDirs};
 
+pub use games::Games;
 pub use home::{Source, State};
 use update::Updates;
 
@@ -48,6 +54,10 @@ pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
         )
     };
     spec.with_state(State::new(source, recorder, updates))
+        .on_visibility(State::seen)
+        .on_network_change(State::network_changed)
+        .on_save_state(State::to_find_again)
+        .on_restore_state(State::find_again)
         // The app is dark whatever the system is: Android would otherwise put dark icons on it.
         .color_scheme(ColorScheme::Dark)
         .on_frame_encoded(move |frame| encoded.borrow_mut().encoded(frame))
@@ -57,12 +67,20 @@ pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
 
 pub fn run() {
     rune::set_app_id(APP_ID);
-    // Until the library is there (#9), the app shows invented games.
-    let cache =
-        AppDirs::new(APP_ID).map_or_else(std::env::temp_dir, |dirs| dirs.cache().to_path_buf());
+    let dirs = AppDirs::new(APP_ID);
+    let folder = |of: fn(&AppDirs) -> &Path| {
+        let own = dirs.as_ref().map(|dirs| of(dirs).to_owned());
+        own.unwrap_or_else(|| std::env::temp_dir().join(APP_ID))
+    };
+    let library = folder(AppDirs::data).join("library");
+    let games = Games::new(
+        library,
+        folder(AppDirs::cache),
+        Arc::new(platform::Keychain),
+    );
     let updates = platform::updates();
     if let Some(updates) = &updates {
         updates.start();
     }
-    app_with(Source::Invented { cache }, updates).run();
+    app_with(Source::Games(games), updates).run();
 }

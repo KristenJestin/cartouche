@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 cartouche-core = { path = "crates/cartouche-core" }
+cartouche-library = { path = "crates/cartouche-library" }
 # Rune is pre-release: one commit, for the library and for its Android packager
 # (tools/android-build.sh reads this line).
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }

@@ -194,6 +194,9 @@ struct Present {
     /// What [`Live::moves`] was when the present moment was last in the timeline: a game that did
     /// not move since has nothing more to keep.
     kept_at: u64,
+    /// The same, for its last entry that says the player left there. Another cause does not say it.
+    /// `None` once the game is taken elsewhere.
+    left_at: Option<u64>,
     /// Names what is played without going back, resetting, or starting from elsewhere. Written
     /// with each snapshot: the last one of a line is the only copy of where it led.
     line: String,
@@ -234,6 +237,10 @@ fn with_save(timeline: &Timeline, save: Vec<u8>) -> Beginning {
     Beginning::Save(Box::new(move || timeline.replace(&save)))
 }
 
+fn pictures_of(timeline: &Timeline, id: &EntryId) -> Vec<Picture> {
+    timeline.picture(id).unwrap_or_default()
+}
+
 fn stopped() -> Error {
     Error::Game(cartouche_emu::Error::Stopped)
 }
@@ -272,8 +279,11 @@ impl Session {
             }
         };
         let loaded = from.filter(|_| matches!(beginning, Beginning::Snapshot(_)));
+        let is_left = loaded.is_some_and(|id| timeline.newest_left().as_ref() == Some(id));
 
         let live = Arc::new(Live::default());
+        // What is seen until the first frame.
+        *lock(&live.screens) = loaded.map_or_else(Vec::new, |id| pictures_of(timeline, id));
         let output = Arc::new(Mutex::new(output));
         let (jobs, inbox) = mpsc::channel();
         let launch: Launch = {
@@ -316,6 +326,7 @@ impl Session {
             present: Mutex::new(Present {
                 // Until the first frame, the game is at an entry.
                 kept_at: 0,
+                left_at: is_left.then_some(0),
                 line: line.unwrap_or_else(new_line),
             }),
             _playing: playing,
@@ -382,6 +393,8 @@ impl Session {
         self.keep(&mut turn, Cause::BeforeReset)?;
         turn.line = new_line();
         self.with_player(Player::reset)?;
+        turn.left_at = None;
+        lock(&self.live.screens).clear();
         self.timeline.thin();
         Ok(())
     }
@@ -408,9 +421,11 @@ impl Session {
                     }
                     return Err(e);
                 }
+                *lock(&self.live.screens) = pictures_of(&self.timeline, id);
                 self.timeline.loaded(id);
             }
         }
+        turn.left_at = None;
         self.timeline.thin();
         Ok(())
     }
@@ -422,6 +437,7 @@ impl Session {
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
         turn.line = new_line();
         self.restart(None, present)?;
+        turn.left_at = None;
         self.timeline.thin();
         Ok(())
     }
@@ -479,14 +495,24 @@ impl Session {
         self.timeline.add(new)
     }
 
-    /// Puts the present moment in the timeline, unless it is there already, and gives it.
+    /// Puts the present moment in the timeline, unless it is there already, and gives it. For
+    /// [`Cause::Leaving`], unless it is there as such: that is how one knows where the player is.
     fn keep(&self, present: &mut Present, cause: Cause) -> Result<State, Error> {
         // Before the state: should the game move in between, the moment is kept again next time.
         let moves = self.live.moves.load(Ordering::Acquire);
         let state = self.with_player(Player::state)?;
-        if present.kept_at != moves {
+        let is_leaving = cause == Cause::Leaving;
+        let is_there = if is_leaving {
+            present.left_at == Some(moves)
+        } else {
+            present.kept_at == moves
+        };
+        if !is_there {
             self.write_snapshot(cause, &state, &present.line)?;
             present.kept_at = moves;
+            if is_leaving {
+                present.left_at = Some(moves);
+            }
         }
         Ok(state)
     }
@@ -519,13 +545,21 @@ impl Session {
             Some(save) => with_save(&self.timeline, save),
             None => Beginning::Newest,
         };
+        // They are of the moment that is left.
+        let screens = std::mem::take(&mut *lock(&self.live.screens));
         let (again, done) = match launch(beginning) {
             Ok(again) => (again, Ok(())),
             Err(e) => {
                 let e = Error::from(e);
-                match launch(Beginning::Snapshot(present)) {
+                *lock(&self.live.screens) = screens;
+                match launch(Beginning::Snapshot(present.clone())) {
                     Ok(again) => (again, Err(e)),
-                    Err(_) => return Err(Error::Ended(Box::new(e))),
+                    Err(_) => {
+                        // Nobody can ask the game any more. Should this fail, the moment is still
+                        // in the list, as what was kept before.
+                        let _ = self.write_snapshot(Cause::Leaving, &present, &new_line());
+                        return Err(Error::Ended(Box::new(e)));
+                    }
                 }
             }
         };

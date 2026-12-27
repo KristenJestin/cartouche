@@ -30,7 +30,7 @@ impl Phone {
         self.frame();
     }
 
-    fn plug(&mut self) {
+    pub(super) fn plug(&mut self) {
         self.say(Event::Came(PAD, device("A gamepad")));
         self.settle();
     }
@@ -49,13 +49,13 @@ impl Phone {
     }
 
     /// Pressed, released, and what it opens is there.
-    fn hit(&mut self, control: Control) {
+    pub(super) fn hit(&mut self, control: Control) {
         self.pad(control, true);
         self.pad(control, false);
         self.settle();
     }
 
-    fn focus(&self) -> String {
+    pub(super) fn focus(&self) -> String {
         let all = self.screen.elements().into_iter();
         let mut focused = all.filter(|each| each.focused);
         focused.next().and_then(|each| each.key).unwrap_or_default()
@@ -70,6 +70,7 @@ impl Phone {
     fn open_the_keys(&mut self) {
         self.hit(Control::Middle);
         self.hit(Control::Dpad(Way::Down));
+        self.hit(Control::Dpad(Way::Right));
         self.hit(Control::East);
         assert!(self.shows("keys-screen"), "from {}", self.focus());
     }
@@ -370,6 +371,7 @@ fn the_gamepad_goes_around_the_home_and_starts_a_game() {
     assert!(phone.play().is_some(), "from {on}");
     phone.until("the game is there", |phone| phone.shows("top-screen"));
     phone.hit(Control::Middle);
+    phone.hit(Control::Dpad(Way::Down));
     phone.hit(Control::Dpad(Way::Down));
     phone.hit(Control::Dpad(Way::Down));
     assert_eq!(phone.focus(), "leave-game");

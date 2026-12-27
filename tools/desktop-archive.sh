@@ -24,6 +24,12 @@ mkdir -p target/archive "$stage/cores"
 cp "${CARGO_TARGET_DIR:-target}/release/cartouche$suffix" "$stage/"
 cp "cores/$system/"* "$stage/cores/"
 tools/licences.sh "$stage/licenses"
+# The entry of the applications menu and its icon, which install.sh puts in place.
+if [ "$system" = linux-x86_64 ]; then
+  mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/scalable/apps"
+  cp assets/linux/org.cartouche.app.desktop "$stage/share/applications/"
+  cp assets/linux/org.cartouche.app.svg "$stage/share/icons/hicolor/scalable/apps/"
+fi
 if [ "$system" = windows-x86_64 ]; then
   archive=$name.zip
   (cd target/archive-stage && 7z a -bso0 "../archive/$archive" "$name")

@@ -557,11 +557,15 @@ impl Games {
 /// The name another app gave to a file, fit for one of ours.
 fn file_name(name: &str, format: Format) -> String {
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    format!("{}.{}", safe_name(stem), format.extension())
+}
+
+/// A name every system takes for a file.
+pub(crate) fn safe_name(stem: &str) -> String {
     let safe = |c: char| if "/\\:*?\"<>|".contains(c) { ' ' } else { c };
     let stem: String = plain_text(stem).chars().map(safe).collect();
     // A name holds 255 bytes, and a character takes up to 4.
-    let stem: String = stem.chars().take(60).collect();
-    format!("{stem}.{}", format.extension())
+    stem.chars().take(60).collect()
 }
 
 fn add_path(library: &kept::Library, path: &Path, tell: Tell) -> Result<(), Error> {

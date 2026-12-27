@@ -659,13 +659,15 @@ fn a_save_made_just_before_leaving_is_finished_once_the_moment_is_kept() {
     for away in [false, true] {
         let folder = tempfile::tempdir().unwrap();
         let device = Device::new(folder.path());
-        device.game("save=512\nwrite=0-1\nscreen=ds");
+        // It writes while a button is held, and none is once it is left.
+        device.game("save=512\nwrite=held\nscreen=ds");
         let timeline = device.open();
         let (tell, told) = mpsc::channel();
         let output = AtTheSave(timeline.clone(), tell);
         let session = Session::start(&timeline, device.place(), None, output, |_| {}).unwrap();
+        session.input(Buttons::A, None);
         let state = || session.with_player(Player::state).unwrap().data;
-        until("the game saves", || state()[4] == 0x5a);
+        until("the game saves", || state()[4..] != [0xff; 512]);
         if away {
             session.away().unwrap();
             // The game may be killed from now on, or go on from where it was left.
@@ -676,12 +678,12 @@ fn a_save_made_just_before_leaving_is_finished_once_the_moment_is_kept() {
         session.leave().unwrap();
         assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
         // The game had not moved since the moment that is kept.
-        let (frame, _) = moment(&timeline, &entries(&timeline)[1].id);
+        let (frame, memory) = moment(&timeline, &entries(&timeline)[1].id);
         let back = format!("back to frame {frame}\n");
         assert!(device.log().contains(&back), "{back}{}", device.log());
         // What was there was kept first.
         assert_eq!(told.recv().unwrap(), [Cause::Leaving]);
-        assert_eq!(device.game_save()[..2], [0x5a, 0xff]);
+        assert_eq!(device.game_save(), memory);
         assert!(!device.saves().join("game.sav.unsettled").exists());
     }
 }
@@ -821,8 +823,11 @@ fn a_game_that_cannot_start_again_says_that_it_ended_and_loses_nothing() {
     assert_eq!(device.game_save(), save(2));
     drop(session);
     device.game(QUIET_GAME);
-    let present = entries(&timeline)[0].clone();
-    assert_eq!(present.cause, Cause::BeforeGoingBack);
+    assert_eq!(
+        causes(&timeline)[..2],
+        [Cause::Leaving, Cause::BeforeGoingBack]
+    );
+    let present = entries(&timeline)[1].clone();
     let session = device.start(&timeline, Some(&present.id)).unwrap();
     session.leave().unwrap();
 }
@@ -1061,4 +1066,133 @@ fn a_gba_save_made_after_a_snapshot_just_before_leaving_is_finished() {
         .collect();
     assert_eq!(device.game_save()[0], 0xa5);
     assert_eq!(saves, [(Cause::Saved, 0xa5), (Cause::Saved, 0x5a)]);
+}
+
+#[test]
+fn a_save_left_unfinished_is_finished_from_any_entry_of_the_moment_it_was_left() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    // It writes while a button is held, and none is once it is left.
+    device.game("save=512\nwrite=held\nscreen=ds");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    session.input(Buttons::A, None);
+    let state = || session.with_player(Player::state).unwrap().data;
+    until("the game saves", || state()[4..] != [0xff; 512]);
+    session.pause().unwrap();
+    let asked = session.snapshot().unwrap();
+    session.leave().unwrap();
+    let left = timeline.newest_left().unwrap();
+    assert_ne!(asked, left);
+    let made = device.game_save();
+    // As if the program had been killed before the save was finished, whichever entry was the last.
+    for id in [&asked, &left] {
+        std::fs::write(device.saves().join("game.sav"), save(1)).unwrap();
+        std::fs::write(device.saves().join("game.sav.unsettled"), &made).unwrap();
+        let session = device.start(&timeline, Some(id)).unwrap();
+        until("the save is finished", || device.game_save() == made);
+        // From there it is no longer pending: the note stays the one of that moment.
+        session.leave().unwrap();
+    }
+}
+
+/// Where the player really is, as the timeline says it: the newest `Leaving`.
+fn left(timeline: &Timeline) -> (u32, Vec<u8>) {
+    let all = entries(timeline);
+    let left = all.iter().find(|e| e.cause == Cause::Leaving);
+    moment(timeline, &left.expect("a place where it was left").id)
+}
+
+fn leavings(timeline: &Timeline) -> usize {
+    let all = causes(timeline);
+    all.iter().filter(|cause| **cause == Cause::Leaving).count()
+}
+
+#[test]
+fn leaving_after_a_snapshot_says_where_the_player_is() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    // The first time nothing was ever left; the second time something was.
+    for _ in 0..2 {
+        let session = device.start(&timeline, None).unwrap();
+        device.play();
+        session.pause().unwrap();
+        let asked = session.snapshot().unwrap();
+        session.leave().unwrap();
+        assert_eq!(left(&timeline), moment(&timeline, &asked));
+        let session = device.start(&timeline, None).unwrap();
+        device.play();
+        device.play();
+        session.leave().unwrap();
+        assert_ne!(left(&timeline), moment(&timeline, &asked));
+    }
+}
+
+#[test]
+fn after_going_back_or_a_reset_the_player_is_at_the_new_moment_without_a_frame() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    let first = session.snapshot().unwrap();
+    let of_first = timeline.picture(&first).unwrap();
+    device.play();
+    session.away().unwrap();
+    assert_ne!(left(&timeline), moment(&timeline, &first));
+
+    session.go_back(&first).unwrap();
+    session.away().unwrap();
+    assert_eq!(left(&timeline), moment(&timeline, &first));
+    let newest = entries(&timeline)[0].clone();
+    assert_eq!(newest.cause, Cause::Leaving);
+    assert!(timeline.picture(&newest.id).unwrap() == of_first);
+    let count = leavings(&timeline);
+    session.away().unwrap();
+    assert_eq!(leavings(&timeline), count, "away twice at the same moment");
+
+    session.reset().unwrap();
+    session.away().unwrap();
+    assert_eq!(left(&timeline).0, 0);
+
+    session.go_back(&first).unwrap();
+    session.leave().unwrap();
+    assert_eq!(left(&timeline), moment(&timeline, &first));
+
+    // Started from where it was left, and left at once: it is known already.
+    let count = leavings(&timeline);
+    let newest = entries(&timeline)[0].id.clone();
+    let session = device.start(&timeline, Some(&newest)).unwrap();
+    session.pause().unwrap();
+    let is_still = session.live.moves.load(Ordering::Acquire) == 0;
+    session.leave().unwrap();
+    assert!(!is_still || leavings(&timeline) == count);
+}
+
+#[test]
+fn a_game_that_cannot_start_again_was_left_where_the_player_was() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let id = timeline.import(&save(1)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.away().unwrap();
+    session.resume().unwrap();
+    device.play();
+    session.pause().unwrap();
+    device.game("refuse");
+    assert!(matches!(session.go_back(&id), Err(Error::Ended(_))));
+    let _ = session.leave();
+    let all = entries(&timeline);
+    let kept = all.iter().find(|e| e.cause == Cause::BeforeGoingBack);
+    assert_eq!(left(&timeline), moment(&timeline, &kept.unwrap().id));
 }

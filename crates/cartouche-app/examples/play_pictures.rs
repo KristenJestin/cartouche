@@ -72,7 +72,8 @@ fn did(what: &str) -> Vec<Event> {
         both.flatten().collect::<Vec<_>>()
     };
     let down = Control::Dpad(Way::Down);
-    let keys = [Control::Middle, down, Control::East];
+    let right = Control::Dpad(Way::Right);
+    let keys = [Control::Middle, down, right, Control::East];
     let changed = [Control::East, Control::R3, down, Control::R3];
     match what {
         "pad" => hits(&[Control::East]),

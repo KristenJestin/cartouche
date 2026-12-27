@@ -1,7 +1,8 @@
 //! The running game, behind a thread that waits in the interface's place: loading, pausing and
 //! leaving write on the disk.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -24,14 +25,48 @@ pub struct Folders {
     pub data: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What to play, and from where.
+pub struct Start {
+    pub file: PathBuf,
+    /// Its saves, when they are already open: a timeline opens once at a time.
+    pub saves: Option<(Console, Timeline)>,
+    /// The entry the player goes back to. `None`: where they left the game.
+    pub from: Option<EntryId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Order {
     Pause,
     Resume,
     /// The app left the screen: it may be killed without a word.
     Away,
+    Snapshot,
+    Reset,
+    GoBack(EntryId),
     Leave,
 }
+
+/// What the player asked for, and is told the end of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Snapshot,
+    Reset,
+    GoBack,
+}
+
+impl Order {
+    fn asked(&self) -> Option<Asked> {
+        match self {
+            Order::Snapshot => Some(Asked::Snapshot),
+            Order::Reset => Some(Asked::Reset),
+            Order::GoBack(_) => Some(Asked::GoBack),
+            Order::Pause | Order::Resume | Order::Away | Order::Leave => None,
+        }
+    }
+}
+
+/// How it ended: the error is why nothing changed.
+pub type Answer = (Asked, Result<(), String>);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Step {
@@ -40,6 +75,8 @@ pub enum Step {
     Running(Console),
     /// Why it did not start.
     Failed(String),
+    /// Why it had to stop while it was played. Where the player was is in the list.
+    Stopped(String),
     Over,
 }
 
@@ -51,6 +88,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Shared {
     step: Mutex<Step>,
     session: RwLock<Option<Session>>,
+    /// While the game runs. The folder of the saves is free once this is gone too.
+    timeline: Mutex<Option<Timeline>>,
+    /// The timeline has entries that the game added by itself.
+    added: Arc<AtomicBool>,
+    answer: Mutex<Option<Answer>>,
+    /// It did not start where it was left.
+    elsewhere: AtomicBool,
 }
 
 /// Dropping it ends the game and waits for its save to be on the disk.
@@ -63,7 +107,7 @@ pub struct Game {
 
 impl Game {
     pub fn start(
-        file: PathBuf,
+        what: Start,
         folders: Folders,
         screens: Screens,
         pipe: Pipe,
@@ -88,6 +132,17 @@ impl Game {
                 waker();
             }
         };
+        let news = {
+            let (not_saved, added) = (not_saved.clone(), shared.added.clone());
+            let waker = waker.clone();
+            move |news| match news {
+                News::Added(_) => {
+                    added.store(true, Ordering::Release);
+                    waker();
+                }
+                News::Failed(error) => not_saved(error),
+            }
+        };
         let thread = std::thread::Builder::new()
             .name("game keeper".into())
             .spawn(move || {
@@ -95,15 +150,18 @@ impl Game {
                     *lock(&theirs.step) = step;
                     waker();
                 };
-                match start(file, folders, output, not_saved.clone()) {
-                    Ok((console, session)) => {
+                match start(what, folders, output, news) {
+                    Ok((console, session, elsewhere)) => {
+                        theirs.elsewhere.store(elsewhere, Ordering::Release);
+                        *lock(&theirs.timeline) = Some(session.timeline().clone());
                         *theirs
                             .session
                             .write()
                             .unwrap_or_else(PoisonError::into_inner) = Some(session);
                         say(Step::Running(console));
-                        obey(&theirs, &inbox, not_saved);
-                        say(Step::Over);
+                        let stopped = obey(&theirs, &inbox, not_saved, &waker);
+                        *lock(&theirs.timeline) = None;
+                        say(stopped.map_or(Step::Over, Step::Stopped));
                     }
                     Err(error) => say(Step::Failed(error.to_string())),
                 }
@@ -126,6 +184,25 @@ impl Game {
     /// Why a save could not be written, once.
     pub fn take_failure(&self) -> Option<String> {
         lock(&self.failed).take()
+    }
+
+    /// The end of what was asked last, once.
+    pub fn take_answer(&self) -> Option<Answer> {
+        lock(&self.shared.answer).take()
+    }
+
+    pub fn timeline(&self) -> Option<Timeline> {
+        lock(&self.shared.timeline).clone()
+    }
+
+    /// Whether the game added entries since the last call.
+    pub fn take_added(&self) -> bool {
+        self.shared.added.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the game started from its save because where it was left could not be opened, once.
+    pub fn take_elsewhere(&self) -> bool {
+        self.shared.elsewhere.swap(false, Ordering::AcqRel)
     }
 
     pub fn input(&self, buttons: Buttons, stylus: Option<(u8, u8)>) {
@@ -161,6 +238,18 @@ impl Game {
         self.order(Order::Leave);
     }
 
+    pub fn snapshot(&self) {
+        self.order(Order::Snapshot);
+    }
+
+    pub fn reset(&self) {
+        self.order(Order::Reset);
+    }
+
+    pub fn go_back(&self, to: EntryId) {
+        self.order(Order::GoBack(to));
+    }
+
     fn order(&self, order: Order) {
         if let Some(orders) = &self.orders {
             let _ = orders.send(order);
@@ -177,35 +266,58 @@ impl Drop for Game {
     }
 }
 
-fn start(
-    file: PathBuf,
-    folders: Folders,
-    output: impl Fn() -> ToDevice,
-    not_saved: impl Fn(Error) + Clone + Send + 'static,
-) -> Result<(Console, Session), Error> {
-    let (system, id) = identify(&file)?;
-    let timeline = Timeline::open(&folders.data.join("saves").join(id), system)?;
-    let place = Place {
-        game: file,
-        cores: folders.cores,
-        folder: folders.data.join("emulators"),
+/// How long the folder of the saves is waited for: whatever read it last is letting it go.
+const LETTING_GO: Duration = Duration::from_secs(3);
+
+/// The saves of the game in `file`.
+pub(crate) fn open_saves(file: &Path, folders: &Folders) -> Result<(Console, Timeline), Error> {
+    let (system, id) = identify(file)?;
+    let folder = folders.data.join("saves").join(id);
+    let limit = Instant::now() + LETTING_GO;
+    let timeline = loop {
+        match Timeline::open(&folder, system) {
+            Err(Error::InUse) if Instant::now() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            opened => break opened?,
+        }
     };
     let console = match system {
         System::Gba => Console::Gba,
         System::Ds => Console::Ds,
     };
-    let start = |from: Option<&EntryId>| {
-        let not_saved = not_saved.clone();
-        let news = move |news| {
-            if let News::Failed(error) = news {
-                not_saved(error);
-            }
-        };
-        Session::start(&timeline, place.clone(), from, output(), news)
+    Ok((console, timeline))
+}
+
+/// Says at the end whether the game was left somewhere it could not start from.
+fn start(
+    what: Start,
+    folders: Folders,
+    output: impl Fn() -> ToDevice,
+    news: impl Fn(News) + Clone + Send + 'static,
+) -> Result<(Console, Session, bool), Error> {
+    let (console, timeline) = match what.saves {
+        Some(saves) => saves,
+        None => open_saves(&what.file, &folders)?,
     };
+    let place = Place {
+        game: what.file,
+        cores: folders.cores,
+        folder: folders.data.join("emulators"),
+    };
+    let start = |from: Option<&EntryId>| {
+        Session::start(&timeline, place.clone(), from, output(), news.clone())
+    };
+    if let Some(chosen) = &what.from {
+        // Anywhere else would not be what the player asked for.
+        return Ok((console, start(Some(chosen))?, false));
+    }
     // Another version of the emulator may refuse where the game was left: its save remains.
-    let left = left(&timeline).and_then(|id| start(Some(&id)).ok());
-    Ok((console, left.map_or_else(|| start(None), Ok)?))
+    let left = left(&timeline);
+    if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
+        return Ok((console, session, false));
+    }
+    Ok((console, start(None)?, left.is_some()))
 }
 
 /// A save this much newer than where the game was left was made by leaving it.
@@ -213,7 +325,7 @@ const LEAVING: Duration = Duration::from_secs(10);
 
 /// Where the player left the game, unless the game saved since: the program was then killed, and
 /// its save is what is newest.
-fn left(timeline: &Timeline) -> Option<EntryId> {
+pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
     let entries: Vec<_> = timeline
         .list()
         .into_iter()
@@ -233,22 +345,45 @@ fn left(timeline: &Timeline) -> Option<EntryId> {
     (!is_newer).then(|| left.id.clone())
 }
 
-/// Does what is asked until the game is left.
-fn obey(shared: &Shared, inbox: &Receiver<Order>, not_saved: impl Fn(Error)) {
+/// Does what is asked until the game is left. Gives why when the game had to stop before.
+fn obey(
+    shared: &Shared,
+    inbox: &Receiver<Order>,
+    not_saved: impl Fn(Error),
+    waker: &Waker,
+) -> Option<String> {
+    let mut stopped = None;
     for order in inbox {
         let session = shared
             .session
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         let Some(session) = &*session else { break };
-        let done = match order {
+        let done = match &order {
             Order::Pause => session.pause(),
             Order::Away => session.away(),
             Order::Resume => session.resume(),
+            Order::Snapshot => session.snapshot().map(drop),
+            Order::Reset => session.reset(),
+            Order::GoBack(to) => session.go_back(to),
             Order::Leave => break,
         };
-        if let Err(error) = done {
-            not_saved(error);
+        if order == Order::Away {
+            // Where the player is, or fewer of the old ones.
+            shared.added.store(true, Ordering::Release);
+            waker();
+        }
+        match (done, order.asked()) {
+            (Err(Error::Ended(why)), _) => {
+                stopped = Some(why.to_string());
+                break;
+            }
+            (done, Some(asked)) => {
+                *lock(&shared.answer) = Some((asked, done.map_err(|error| error.to_string())));
+                waker();
+            }
+            (Err(error), None) => not_saved(error),
+            (Ok(()), None) => {}
         }
     }
     let session = shared
@@ -256,7 +391,11 @@ fn obey(shared: &Shared, inbox: &Receiver<Order>, not_saved: impl Fn(Error)) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .take();
-    if let Some(Err(error)) = session.map(Session::leave) {
-        not_saved(error);
+    match session.map(Session::leave) {
+        // It stopped before, once where the player was was kept.
+        Some(Err(Error::Game(cartouche_emu::Error::Stopped))) if stopped.is_some() => {}
+        Some(Err(error)) => not_saved(error),
+        _ => {}
     }
+    stopped
 }

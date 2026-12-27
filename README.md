@@ -18,6 +18,17 @@ The [releases](https://github.com/KristenJestin/cartouche/releases) have an APK 
 which then updates itself, and an archive for Linux, Windows and macOS. `docs/releases.md` says what
 each system needs and how a version is made.
 
+On Linux (x86_64), one command installs Cartouche for your user, without root, with its entry in the
+applications menu; run it again to update:
+
+```
+curl -fsSL https://raw.githubusercontent.com/KristenJestin/cartouche/dev/install.sh | sh
+```
+
+It takes the newest release, or the newest beta while there is none. Options go after `sh -s --`:
+`--channel stable` or `beta`, `--version X.Y.Z[-beta.N]`, `--uninstall` (your games and saves stay).
+`PREFIX=/some/where` before `sh` installs elsewhere than `~/.local`.
+
 ## Building
 
 `cargo run` opens the app on Linux, Windows and macOS; on Linux it needs `libudev-dev`, for the

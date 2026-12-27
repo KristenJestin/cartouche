@@ -53,6 +53,14 @@ pub(crate) fn key_of(id: &EntryId) -> String {
     format!("entry-{id}")
 }
 
+/// When something was made, as the list says it: the day, and the time.
+pub(crate) fn moment(time: SystemTime) -> (String, String) {
+    let now = SystemTime::now();
+    let yesterday = local(now - Duration::from_secs(24 * 3600));
+    let at = local(time);
+    (strings::day(at, local(now), yesterday), strings::time(at))
+}
+
 fn local(time: SystemTime) -> LocalTime {
     let millis = |distance: Duration| i64::try_from(distance.as_millis()).unwrap_or(i64::MAX);
     LocalTime::at(match time.duration_since(UNIX_EPOCH) {

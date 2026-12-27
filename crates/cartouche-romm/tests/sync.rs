@@ -13,8 +13,14 @@ use cartouche_romm::Romm;
 use cartouche_sync::{Done, Sync};
 use fake::FakeRomm;
 
-/// One launch of the app on a device whose files are in `folder`.
+/// One launch of the app on a device whose files are in `folder`, where the player already said once
+/// from where the game goes on.
 fn launch(server: &FakeRomm, folder: &Path) -> (Timeline, Sync, Romm, Key) {
+    let answers = folder.join("sync/answers.json");
+    if !answers.exists() {
+        std::fs::create_dir_all(folder.join("sync")).unwrap();
+        std::fs::write(&answers, r#"{"stayed":[],"first":"Stayed"}"#).unwrap();
+    }
     let timeline = Timeline::open(&folder.join("game"), System::Gba).unwrap();
     let sync = Sync::open(&timeline, &folder.join("sync"));
     let romm = Romm::open(&server.signed_in()).unwrap().unwrap();

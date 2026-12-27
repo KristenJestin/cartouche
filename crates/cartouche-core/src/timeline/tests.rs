@@ -1053,3 +1053,30 @@ fn a_timeline_opens_once_at_a_time() {
     drop(timeline);
     open(&folder);
 }
+
+#[test]
+fn saves_made_elsewhere_are_in_the_order_of_their_dates_whichever_comes_first() {
+    let folder = folder();
+    let timeline = open(&folder);
+    let receive = |n: u8, seconds| {
+        let received = Received {
+            id: EntryId::parse(&format!("{n:032x}")).unwrap(),
+            from: "A handheld".into(),
+            time: at(seconds),
+            save: save(n),
+        };
+        timeline.receive(received).unwrap();
+    };
+    timeline.game_saves(&save(9));
+    receive(5, 50);
+    // The game does not wait for the others.
+    timeline.game_saves(&save(8));
+    let place = newest_place(folder.path()).unwrap();
+    for (n, seconds) in [(1, 10), (3, 30), (2, 20), (4, 45), (6, 60)] {
+        receive(n, seconds);
+    }
+    assert_eq!(timeline.contents(), [9, 1, 2, 3, 4, 5, 8, 6]);
+    assert_eq!(newest_place(folder.path()).unwrap(), place + 1);
+    drop(timeline);
+    assert_eq!(open(&folder).contents(), [9, 1, 2, 3, 4, 5, 8, 6]);
+}

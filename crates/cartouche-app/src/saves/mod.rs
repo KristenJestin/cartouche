@@ -1,7 +1,7 @@
 //! The saves of a game: one list, and going back to any of its entries. It is over the home when
 //! the game does not run, and over the paused game when it does.
 
-mod list;
+pub(crate) mod list;
 mod pictures;
 pub(crate) mod view;
 
@@ -248,12 +248,14 @@ impl State {
                 return;
             };
             saves.doing = Some(Doing::GoingBack(to.clone()));
+            let share = self.share_of(key);
             // The game starts under the list, which leaves once it runs.
             self.start_game(
                 Start {
                     file,
                     saves: Some(opened),
                     from: to,
+                    share,
                 },
                 tx,
             );
@@ -281,7 +283,8 @@ impl State {
         if saves.game.is_none() {
             return false;
         }
-        if play.has_started() {
+        // It may ask something before it runs.
+        if play.has_started() || play.is_asking() {
             let was_somewhere = saves
                 .rows
                 .as_ref()
@@ -323,7 +326,13 @@ impl State {
                     // Where the player is may have been kept before it failed.
                     saves.clerk.ask(Job::Read);
                 }
-                self.say_in_saves(strings::not_gone_back(&why), tx);
+                let words = strings::not_gone_back(&why);
+                if self.saves.is_some() {
+                    self.say_in_saves(words, tx);
+                } else {
+                    // It was the save of the server, offered over the game.
+                    self.say(words, tx);
+                }
             }
         }
     }

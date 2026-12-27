@@ -11,20 +11,23 @@ use ureq::http::header::LOCATION;
 
 use crate::address::Address;
 use crate::http::{Http, Send, read_json, status};
-use crate::kept::Kept;
+use crate::kept::{Kept, Who};
 use crate::romm::Romm;
 use crate::wire;
 
 const HEARTBEAT: &str = "/api/heartbeat";
+/// Who the player is, to know them again by another address or from another install.
+const WHO: &str = "me.read";
 /// What this app does, and nothing more: read the games, read and add saves, say which device they
-/// come from. The player sees this list when they confirm.
-const SCOPES: [&str; 6] = [
+/// come from and whose they are. The player sees this list when they confirm.
+const SCOPES: [&str; 7] = [
     "roms.read",
     "platforms.read",
     "assets.read",
     "assets.write",
     "devices.read",
     "devices.write",
+    WHO,
 ];
 
 /// A RomM server that answered, before anyone signs in.
@@ -84,7 +87,10 @@ impl Server {
     pub fn sign_in(&self, device: &Device, vault: Arc<dyn Vault>) -> Result<SignIn, Error> {
         // What cannot be read now is only a name for this device: a new one does.
         let before = Kept::read(&vault).unwrap_or_default();
-        let install = before.map_or_else(new_install, |kept| kept.install);
+        let (install, before) = match before {
+            Some(kept) => (kept.install, Some((kept.device, kept.who))),
+            None => (new_install(), None),
+        };
         let ask = json!({
             "client_device_identifier": install,
             "name": device.name,
@@ -117,6 +123,7 @@ impl Server {
             http: self.http.clone(),
             vault,
             install,
+            before,
             device_code: Secret::new(started.device_code),
             code,
             lasts: Duration::from_secs(started.expires_in),
@@ -136,6 +143,8 @@ pub struct SignIn {
     http: Http,
     vault: Arc<dyn Vault>,
     install: String,
+    /// The device and the player of the last sign-in.
+    before: Option<(String, Who)>,
     /// The one the player does not see: it is worth the token.
     device_code: Secret,
     code: String,
@@ -200,14 +209,28 @@ impl SignIn {
                 if token.device_id.is_empty() || !token.device_id.chars().all(is_id) {
                     return Err(Error::Nonsense("a device that is not one"));
                 }
+                let may_ask = token.scopes.iter().any(|scope| scope == WHO);
+                let who = match &self.before {
+                    // A device is of one player on one server.
+                    Some((device, who @ Who::Told(_))) if *device == token.device_id => who.clone(),
+                    _ if may_ask => Who::ToAsk,
+                    _ => Who::Untold,
+                };
                 let kept = Kept {
                     address: self.http.address().as_text(),
                     token: token.access_token,
                     device: token.device_id,
                     install: self.install.clone(),
+                    who,
                 };
                 kept.write(&self.vault)?;
-                Romm::new(kept).map(|romm| Answer::SignedIn(Box::new(romm)))
+                let romm = Romm::new(kept)?;
+                // The sign-in is good without the answer, or without keeping it: it is then asked
+                // for later.
+                if romm.ask_account().is_ok() {
+                    let _ = romm.keep_account(&self.vault);
+                }
+                Ok(Answer::SignedIn(Box::new(romm)))
             }
         }
     }

@@ -1,18 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cartouche_core::{Cause, Entry, EntryId, Kind, Listed, Received, Timeline};
 use cartouche_emu::{Disk, RealDisk};
-use cartouche_library::{Error as SourceError, Key, NewSave, Save, SaveId, Source};
+use cartouche_library::{Error as SourceError, Key, NewSave, Save, SaveId, SaveKey, Source};
 use sha2::{Digest, Sha256};
 
 use crate::Error;
-use crate::state::{Failed, Fate, READER, State, There, turn};
+use crate::state::{Answers, Failed, Fate, First, READER, State, There, turn};
 use crate::unpack::unpack;
 
 const FILE: &str = "sync.json";
+const ANSWERS: &str = "answers.json";
 /// How many saves in a row may fail before the server is left alone.
 const FAILED_IN_A_ROW: usize = 3;
 
@@ -20,12 +21,18 @@ const FAILED_IN_A_ROW: usize = 3;
 pub struct Sync {
     timeline: Timeline,
     file: PathBuf,
+    /// What the player answered: a file of its own, since a run alone writes the other.
+    answers: PathBuf,
+    /// Whether an entry made here may be sent to this server.
+    may_leave: MayLeave,
     /// What the file holds.
     state: Mutex<State>,
     now: Mutex<Now>,
     /// Held during a whole run: one at a time.
     disk: Mutex<Box<dyn Disk>>,
 }
+
+type MayLeave = Box<dyn Fn(&Entry) -> bool + Send + std::marker::Sync>;
 
 #[derive(Default)]
 struct Now {
@@ -46,10 +53,12 @@ pub struct Status {
     pub unfinished: usize,
     /// How many saves are not on the server, as the last run saw it, and will not be sent: those
     /// that were removed from it, those that were imported, and those that came from another
-    /// server.
+    /// server, or were made for one.
     pub only_here: usize,
     /// The saves of the server that made no entry, the oldest first.
     pub passed_over: Vec<PassedOver>,
+    /// The newest of them, when it is later than all the saves of the server that could be read.
+    pub unread: Option<PassedOver>,
     /// What stopped the last run, if anything did.
     pub trouble: Option<Error>,
 }
@@ -89,7 +98,8 @@ pub struct Done {
     pub sent: usize,
 }
 
-/// A save of the server that is later than what this device has.
+/// A save of the server that is later than what this device has, or the newest one there as long
+/// as the player never answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Newer {
     /// To go back to, or to start from. `None` while it is not here yet.
@@ -97,6 +107,10 @@ pub struct Newer {
     pub made: SystemTime,
     /// The device or the app it comes from.
     pub from: String,
+    /// The player never answered: it may be older than what is here.
+    pub is_first: bool,
+    /// A more recent one cannot be read: see [`Status::unread`].
+    pub has_unread: bool,
 }
 
 impl Sync {
@@ -113,8 +127,22 @@ impl Sync {
             timeline: timeline.clone(),
             state: Mutex::new(State::read(&file)),
             file,
+            answers: folder.join(ANSWERS),
+            may_leave: Box::new(|_| true),
             now: Mutex::default(),
             disk: Mutex::new(disk),
+        }
+    }
+
+    /// Sends only the entries that `may_leave`, which is asked each time: the others stay here, as
+    /// those made for another player.
+    pub fn sending(
+        self,
+        may_leave: impl Fn(&Entry) -> bool + Send + std::marker::Sync + 'static,
+    ) -> Sync {
+        Sync {
+            may_leave: Box::new(may_leave),
+            ..self
         }
     }
 
@@ -157,7 +185,7 @@ impl Sync {
             let id = save_id(&entry.id);
             if entry.cause == Cause::Unfinished {
                 unfinished += 1;
-            } else if !is_ours(entry) || state.sent.contains(&id) {
+            } else if !self.leaves(entry) || state.sent.contains(&id) {
                 only_here += usize::from(!there.contains(&*entry.sha256));
             } else if let Some(failed) = state.unsent.get(&id).filter(|f| f.is_late()) {
                 refused.push(Unsent {
@@ -172,6 +200,7 @@ impl Sync {
             }
         }
         let mut passed_over: Vec<_> = state.there.values().filter_map(passed_over).collect();
+        let unread = unread(&state);
         drop(state);
         passed_over.sort_by_key(|passed| passed.made);
         let now = lock(&self.now);
@@ -182,6 +211,7 @@ impl Sync {
             unfinished,
             only_here,
             passed_over,
+            unread,
             trouble: now.trouble.clone(),
         }
     }
@@ -191,42 +221,166 @@ impl Sync {
     /// nothing starts from it by itself. It reads the disk, and asks nothing of the network.
     ///
     /// The clocks of two devices differ, so this may be wrong: that is why it is only an offer. It is
-    /// not made again once the game has saved here after the save was seen.
+    /// not made again once the game has saved here after the save was seen, nor after
+    /// [`Sync::stay`].
+    ///
+    /// Until the first answer it is the newest save of the server, whatever is here: a game that
+    /// was opened from nothing, and saved by itself, says nothing of weeks of play elsewhere.
     pub fn newer(&self) -> Result<Option<Newer>, Error> {
+        let answers = Answers::read(&self.answers);
+        let news = match answers.first {
+            None => self.first_news()?,
+            Some(_) => self.news(&answers)?,
+        };
+        let newest = news.found.into_iter().max_by_key(|(there, _)| there.made);
+        let Some((there, entry)) = newest else {
+            return Ok(None);
+        };
+        if entry.as_ref().map(|entry| &entry.sha256) == news.current.as_ref() && entry.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(Newer {
+            entry: entry.map(|entry| entry.id),
+            made: time(there.made),
+            from: there.from,
+            is_first: answers.first.is_none(),
+            has_unread: unread(&lock(&self.state)).is_some(),
+        }))
+    }
+
+    /// Whether the player ever said from where this game goes on: from a save of the server
+    /// ([`Sync::played_from`]), or from what is here ([`Sync::stay`]).
+    pub fn is_answered(&self) -> bool {
+        Answers::read(&self.answers).first.is_some()
+    }
+
+    /// The game was started from this entry, or went back to it. A save that came from the server
+    /// is an answer.
+    pub fn played_from(&self, id: &EntryId) -> Result<(), Error> {
+        let is_it = |entry: &Entry| entry.id == *id && entry.from.is_some();
+        if !self.entries().iter().any(is_it) {
+            return Ok(());
+        }
+        // The game may have saved since.
+        let chosen = self
+            .timeline
+            .last_chosen()
+            .filter(|chosen| chosen.id == *id);
+        let after = chosen.map_or_else(|| newest_order(&self.timeline), |chosen| chosen.after);
+        let took = First::Took(after);
+        self.answer(|answers| {
+            answers.first.get_or_insert(took);
+        })
+    }
+
+    /// The player goes on from what is here: neither this save nor those before it are offered
+    /// again. They stay in the list. It waits for the disk, and for no run.
+    pub fn stay(&self, offered: &Newer) -> Result<(), Error> {
+        let refused: Vec<_> = {
+            let state = lock(&self.state);
+            let there = state.there.iter();
+            let refused = there.filter(|(_, there)| there.made <= seconds(offered.made));
+            refused.map(|(key, there)| (*key, there.made)).collect()
+        };
+        self.answer(|answers| {
+            answers.stayed.extend(refused);
+            answers.first = Some(First::Stayed);
+        })
+    }
+
+    fn answer(&self, change: impl FnOnce(&mut Answers)) -> Result<(), Error> {
+        let before = Answers::read(&self.answers);
+        let mut answers = before.clone();
+        change(&mut answers);
+        if answers == before {
+            return Ok(());
+        }
+        if let Some(folder) = self.answers.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let bytes = serde_json::to_vec(&answers).map_err(std::io::Error::from)?;
+        // Not the disk of the runs, which one of them may hold for as long as the network takes.
+        RealDisk.write_atomic(&self.answers, &bytes)?;
+        Ok(())
+    }
+
+    /// The newest save of the server that can be read, unless it is one made here.
+    fn first_news(&self) -> Result<News, Error> {
         let current = self.timeline.current_save()?;
+        let entries = self.entries();
+        let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
+        let current = current.as_ref().and_then(find);
+        let state = lock(&self.state);
+        let can_be_read = |there: &&There| match &there.fate {
+            Fate::Passed { .. } => false,
+            Fate::Failed(failed) => !failed.is_late(),
+            _ => true,
+        };
+        let listed = state.there.values().filter(|there| there.listed);
+        let newest = listed.filter(can_be_read).max_by_key(|there| there.made);
+        let found = newest.and_then(|there| {
+            let entry = holder(there).as_ref().and_then(find).cloned();
+            let is_from_here = entry.as_ref().is_some_and(|entry| entry.from.is_none());
+            (!is_from_here).then(|| (there.clone(), entry))
+        });
+        Ok(News {
+            found: found.into_iter().collect(),
+            current: current.map(|entry| entry.sha256.clone()),
+        })
+    }
+
+    /// Whether what was made here has to wait. A fresh start must not pass for the newest save on
+    /// the other devices: it waits for the first answer, and when the player went away from it, for
+    /// the game to save again.
+    fn is_held(&self) -> Result<bool, Error> {
+        Ok(match Answers::read(&self.answers).first {
+            None => self.newer()?.is_some(),
+            Some(First::Stayed) => false,
+            Some(First::Took(after)) => {
+                let mut entries = self.entries().into_iter();
+                !entries.any(|entry| self.leaves(&entry) && entry.order > after)
+            }
+        })
+    }
+
+    /// The saves of the server that are later than all this device made, and not refused.
+    fn news(&self, answers: &Answers) -> Result<News, Error> {
+        let current = self.timeline.current_save()?;
+        let stayed = &answers.stayed;
         let entries = self.entries();
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
         let current = current.as_ref().and_then(find);
         let last = entries.iter().rev().find(|entry| entry.from.is_none());
 
         let state = lock(&self.state);
-        let holder = |there: &There| match &there.fate {
-            Fate::Here(id) | Fate::Ours(id) => entry_id(id).as_ref().and_then(find),
-            _ => None,
+        let holder = |there: &There| holder(there).as_ref().and_then(find);
+        // The server may call the same save something else since.
+        let refused = |(key, made): &(SaveKey, u64)| {
+            let there = state.there.get(key).filter(|there| there.made == *made)?;
+            Some((*made, &holder(there)?.id))
+        };
+        let refused: HashSet<_> = stayed.iter().filter_map(refused).collect();
+        let is_refused = |key: &SaveKey, there: &There| {
+            stayed.contains(&(*key, there.made))
+                || holder(there).is_some_and(|entry| refused.contains(&(there.made, &entry.id)))
         };
         // All that is no news goes first: a save dated in the future must hide no other.
-        let is_news = |there: &&There| {
+        let is_news = |(key, there): &(&SaveKey, &There)| {
             let is_later = |entry: &Entry| seconds(entry.time) < there.made;
             there.listed
                 && !matches!(there.fate, Fate::Passed { .. })
                 && current.into_iter().chain(last).all(is_later)
                 && last.is_none_or(|last| last.order <= there.after)
                 && !(matches!(there.fate, Fate::Ours(_)) && !holder(there).is_some_and(is_later))
+                && !is_refused(key, there)
         };
-        let news = state.there.values().filter(is_news);
-        let Some(newest) = news.max_by_key(|there| there.made) else {
-            return Ok(None);
-        };
-        let entry = holder(newest);
-        let is_the_same = |(current, entry): (&Entry, &Entry)| current.sha256 == entry.sha256;
-        if current.zip(entry).is_some_and(is_the_same) {
-            return Ok(None);
-        }
-        Ok(Some(Newer {
-            entry: entry.map(|entry| entry.id.clone()),
-            made: time(newest.made),
-            from: newest.from.clone(),
-        }))
+        let found = state.there.iter().filter(is_news);
+        Ok(News {
+            found: found
+                .map(|(_, there)| (there.clone(), holder(there).cloned()))
+                .collect(),
+            current: current.map(|entry| entry.sha256.clone()),
+        })
     }
 
     /// Every save that can be read, the oldest first.
@@ -239,12 +393,24 @@ impl Sync {
         .collect()
     }
 
-    /// What this device sends, in order.
+    /// What this device made, in order.
     fn ours(&self) -> Vec<Entry> {
         let mut entries = self.entries();
         entries.retain(is_ours);
         entries
     }
+
+    /// Whether this device sends it.
+    fn leaves(&self, entry: &Entry) -> bool {
+        is_ours(entry) && (self.may_leave)(entry)
+    }
+}
+
+struct News {
+    /// With the entry that holds each, once it is here.
+    found: Vec<(There, Option<Entry>)>,
+    /// The sha256 of the save the game starts from.
+    current: Option<String>,
 }
 
 /// One run, which alone writes the state.
@@ -296,6 +462,7 @@ impl Run<'_> {
         let size = self.sync.timeline.save_size();
         let current = self.sync.timeline.current_save()?;
         let holder = |id: &SaveId| entries.iter().find(|entry| save_id(&entry.id) == *id);
+        let ours: Vec<_> = entries.iter().filter(|e| self.sync.leaves(e)).collect();
         self.change(|state| {
             for there in state.there.values_mut() {
                 there.listed = false;
@@ -339,7 +506,7 @@ impl Run<'_> {
             // The server lost the save the game starts from: it leaves again, once. The older ones do
             // not: the player may have removed them.
             let current = current.as_ref().and_then(|id| holder(&save_id(id)));
-            let mut ours = entries.iter().rev().filter(|entry| is_ours(entry));
+            let mut ours = ours.into_iter().rev();
             if let Some(current) = current
                 && let Some(entry) = ours.find(|entry| entry.sha256 == current.sha256)
                 && !there_now(state, &entries).contains(&*entry.sha256)
@@ -361,17 +528,30 @@ impl Run<'_> {
             let state = lock(&self.sync.state);
             let fate = |save: &Save| state.there.get(&save.key).map(|there| &there.fate);
             saves.retain(|save| matches!(fate(save), Some(Fate::New | Fate::Failed(_))));
-            // The oldest first: the timeline shows them as they arrive.
+            // The oldest first, but for the newest: it is the one the player may want to play from.
             saves.sort_by_key(|save| (turn(fate(save).and_then(failed)), save.made, save.key));
             saves.dedup_by_key(|save| save.key);
         }
+        let is_in_turn = |save: &Save| {
+            let state = lock(&self.sync.state);
+            let there = state.there.get(&save.key);
+            turn(there.and_then(|there| failed(&there.fate))) == 0
+        };
+        // Those that failed are at the end. As long as one cannot be read, the next newest follows.
+        let mut newest: Vec<_> = saves.iter().filter(|save| is_in_turn(save)).collect();
+        let mut has_newest = false;
+        let mut saves: VecDeque<_> = saves.iter().collect();
         let mut in_a_row = 0;
-        for (n, save) in saves.iter().enumerate() {
-            self.now(Doing::Receiving(saves.len() - n));
+        while !saves.is_empty() {
+            self.now(Doing::Receiving(saves.len()));
+            let next = if has_newest { None } else { newest.pop() };
+            let at = next.and_then(|next| saves.iter().position(|save| save.key == next.key));
+            let save = saves.remove(at.unwrap_or(0)).expect("one is left");
             let error = match self.source.save(self.game, &save.key) {
                 Ok(bytes) => {
                     in_a_row = 0;
                     let fate = self.keep(save, bytes, done)?;
+                    has_newest |= matches!(fate, Fate::Here(_));
                     self.set_fate(save, fate)?;
                     continue;
                 }
@@ -465,7 +645,7 @@ impl Run<'_> {
         let mut tried = HashSet::new();
         let mut in_a_row = 0;
         // Looked for again each time: the game may be saving meanwhile.
-        while let Some((entry, left)) = self.next(&tried) {
+        while let Some((entry, left)) = self.next(&tried)? {
             let id = save_id(&entry.id);
             tried.insert(id);
             self.now(Doing::Sending(left));
@@ -520,8 +700,12 @@ impl Run<'_> {
     }
 
     /// The next entry to send, and how many there are with it.
-    fn next(&self, tried: &HashSet<SaveId>) -> Option<(Entry, usize)> {
-        let mut ours = self.sync.ours();
+    fn next(&self, tried: &HashSet<SaveId>) -> Result<Option<(Entry, usize)>, Error> {
+        if self.sync.is_held()? {
+            return Ok(None);
+        }
+        let mut ours = self.sync.entries();
+        ours.retain(|entry| self.sync.leaves(entry));
         let state = lock(&self.sync.state);
         ours.retain(|entry| {
             let id = save_id(&entry.id);
@@ -531,8 +715,8 @@ impl Run<'_> {
         let turn = |entry: &Entry| turn(state.unsent.get(&save_id(&entry.id)));
         let next = ours
             .into_iter()
-            .min_by_key(|entry| (turn(entry), entry.order))?;
-        Some((next, left))
+            .min_by_key(|entry| (turn(entry), entry.order));
+        Ok(next.map(|next| (next, left)))
     }
 
     /// Notes that a save could not be sent, and says whether the others now go before it.
@@ -567,6 +751,33 @@ fn seen(save: &Save, after: u64, fate: Fate) -> There {
         after,
         fate,
     }
+}
+
+/// The entry that holds a save of the server.
+fn holder(there: &There) -> Option<EntryId> {
+    match &there.fate {
+        Fate::Here(id) | Fate::Ours(id) => entry_id(id),
+        _ => None,
+    }
+}
+
+/// See [`Status::unread`]. One that failed once or twice is still on its way.
+fn unread(state: &State) -> Option<PassedOver> {
+    let is_read = |there: &&There| there.listed && holder(there).is_some();
+    let read = state.there.values().filter(is_read);
+    let newest = read.map(|there| there.made).max();
+    let is_unread = |there: &&There| {
+        let is_given_up = match &there.fate {
+            Fate::Passed { .. } => true,
+            Fate::Failed(failed) => failed.is_late(),
+            _ => false,
+        };
+        is_given_up && newest.is_none_or(|newest| there.made > newest)
+    };
+    let unread = state.there.values().filter(is_unread);
+    unread
+        .filter_map(passed_over)
+        .max_by_key(|unread| unread.made)
 }
 
 fn failed(fate: &Fate) -> Option<&Failed> {

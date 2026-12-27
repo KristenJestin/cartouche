@@ -232,9 +232,13 @@ pub struct Session {
 }
 
 /// Everything the game's files hold must have an entry.
-fn with_save(timeline: &Timeline, save: Vec<u8>) -> Beginning {
-    let timeline = timeline.clone();
-    Beginning::Save(Box::new(move || timeline.replace(&save)))
+fn with_save(timeline: &Timeline, id: &EntryId, save: Vec<u8>) -> Beginning {
+    let (timeline, id) = (timeline.clone(), id.clone());
+    Beginning::Save(Box::new(move || {
+        timeline.replace(&save)?;
+        timeline.chose(&id);
+        Ok(())
+    }))
 }
 
 fn pictures_of(timeline: &Timeline, id: &EntryId) -> Vec<Picture> {
@@ -267,14 +271,14 @@ impl Session {
         // The game is about to write over its files: what has no entry yet gets one first.
         let (late, trouble) = timeline.adopt(None, &[]);
         let mut line = None;
-        let beginning = match content {
+        let beginning = match from.zip(content) {
             None => Beginning::Newest,
-            Some(Content::Save(save)) => match trouble {
+            Some((id, Content::Save(save))) => match trouble {
                 Some(e) => return Err(e),
-                None => with_save(timeline, save),
+                None => with_save(timeline, id, save),
             },
-            Some(Content::Snapshot(state)) => {
-                line = from.and_then(|id| timeline.line_after(id));
+            Some((id, Content::Snapshot(state))) => {
+                line = timeline.line_after(id);
                 Beginning::Snapshot(state)
             }
         };
@@ -313,6 +317,7 @@ impl Session {
         };
         if let Some(id) = loaded {
             timeline.loaded(id);
+            timeline.chose(id);
         }
         Ok(Session {
             timeline: timeline.clone(),
@@ -437,7 +442,7 @@ impl Session {
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
         turn.line = new_line();
         match content {
-            Content::Save(save) => self.restart(Some(save), present)?,
+            Content::Save(save) => self.restart(Some((id, save)), present)?,
             Content::Snapshot(state) => {
                 if let Err(e) = self.with_player(|player| player.load_state(state)) {
                     // The emulator may have loaded half of it.
@@ -448,6 +453,10 @@ impl Session {
                 }
                 *lock(&self.live.screens) = pictures_of(&self.timeline, id);
                 self.timeline.loaded(id);
+                // What was put aside is of before the choice: an entry after it would be a save the
+                // game made since.
+                self.drain();
+                self.timeline.chose(id);
             }
         }
         turn.left_at = None;
@@ -544,7 +553,7 @@ impl Session {
 
     /// Restarts the game from `save`, or from its newest one. If that cannot be, brings the game
     /// back to `present`.
-    fn restart(&self, save: Option<Vec<u8>>, present: State) -> Result<(), Error> {
+    fn restart(&self, save: Option<(&EntryId, Vec<u8>)>, present: State) -> Result<(), Error> {
         // Whatever was saved gets its entry while the game only waits: without space for it, the
         // game just goes on.
         let ready = self.with_player(Player::pause).and_then(|()| {
@@ -567,7 +576,7 @@ impl Session {
         // The pause wrote all there was to write.
         let _ = player.take().ok_or_else(stopped)?.stop();
         let beginning = match save {
-            Some(save) => with_save(&self.timeline, save),
+            Some((id, save)) => with_save(&self.timeline, id, save),
             None => Beginning::Newest,
         };
         // They are of the moment that is left.

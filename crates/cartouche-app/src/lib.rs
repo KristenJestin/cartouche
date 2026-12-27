@@ -1,5 +1,6 @@
 //! Cartouche's interface, drawn with Rune: the same screens on Android, Linux, Windows and macOS.
 
+mod accounts;
 mod add;
 mod controls;
 pub mod covers;
@@ -13,6 +14,7 @@ mod platform;
 pub mod play;
 mod saves;
 mod server;
+mod sharing;
 pub mod strings;
 mod theme;
 pub mod update;

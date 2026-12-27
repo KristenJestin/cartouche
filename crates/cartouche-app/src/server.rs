@@ -15,14 +15,37 @@ pub(crate) struct Signed {
     pub source: Arc<dyn Source>,
     /// To be shown, or to sign in again.
     pub address: String,
+    romm: Arc<Romm>,
 }
 
 impl Signed {
     fn new(romm: Romm) -> Self {
+        let romm = Arc::new(romm);
         Signed {
             address: romm.address(),
-            source: Arc::new(romm),
+            source: romm.clone(),
+            romm,
         }
+    }
+
+    /// Names the player on their server, and is fit for a file. `None` until the server says who
+    /// they are.
+    pub(crate) fn account(&self) -> Option<String> {
+        self.romm.account()
+    }
+
+    /// Another name of the same player, known at once.
+    pub(crate) fn other_name(&self) -> String {
+        self.romm.device_account()
+    }
+
+    /// Asks the server who the player is, when that is not known.
+    pub(crate) fn ask_account(&self) -> Result<(), Error> {
+        self.romm.ask_account()
+    }
+
+    pub(crate) fn keep_account(&self, vault: &Arc<dyn Vault>) -> Result<(), Error> {
+        self.romm.keep_account(vault)
     }
 }
 

@@ -598,54 +598,74 @@ fn elsewhere(state: String, percent: u64, downloading: bool, cover: (f32, f32)) 
     lines
 }
 
-/// One line on the player's server above the shelves, when there is something to say of it.
+/// One line above the shelves, when there is something to say of the player's server or of the saves
+/// it does not have.
 fn server_line(s: &State) -> Option<El> {
     let look = s.games.as_ref()?.look();
-    let (words, name) = match look.server {
-        Server::SignedOut => (strings::SIGNED_OUT, strings::SIGN_IN),
-        _ if look.not_kept => (strings::NOT_KEPT, strings::OK),
-        Server::Unreachable => (strings::OFFLINE, strings::TRY_AGAIN),
-        Server::Silent | Server::Reached => return None,
+    let of_server = match look.server {
+        Server::SignedOut => Some((strings::SIGNED_OUT, strings::SIGN_IN)),
+        _ if look.not_kept => Some((strings::NOT_KEPT, strings::OK)),
+        Server::Unreachable => Some((strings::OFFLINE, strings::TRY_AGAIN)),
+        Server::Silent | Server::Reached => None,
     };
+    if of_server.is_none() && look.saves.is_empty() {
+        return None;
+    }
     let (server, not_kept) = (look.server, look.not_kept);
-    let action = el()
-        .key("server-action")
-        .role("button")
-        .label(name)
-        .focusable(true)
-        .h(size::LINE_BUTTON)
-        .px(size::CARD_PADDING)
-        .radius(size::LINE_BUTTON / 2.0)
-        .center()
-        .fill(colour::raised())
-        .press_fill(colour::raised_pressed())
-        .press_scale(motion::PRESSED)
-        .on_press(move |s: &mut State, tx: &mut Tx| match (server, &s.games) {
-            (Server::SignedOut, _) => s.sign_in_again(tx),
-            (_, Some(games)) if not_kept => games.not_kept_is_read(),
-            (_, Some(games)) => games.refresh(),
-            _ => {}
-        })
-        .child(text(name).font(type_::COUNT).color(colour::text()));
+    let action = of_server.map(|(_, name)| {
+        el().key("server-action")
+            .role("button")
+            .label(name)
+            .focusable(true)
+            .h(size::LINE_BUTTON)
+            .px(size::CARD_PADDING)
+            .radius(size::LINE_BUTTON / 2.0)
+            .center()
+            .fill(colour::raised())
+            .press_fill(colour::raised_pressed())
+            .press_scale(motion::PRESSED)
+            .on_press(move |s: &mut State, tx: &mut Tx| match (server, &s.games) {
+                (Server::SignedOut, _) => s.sign_in_again(tx),
+                (_, Some(games)) if not_kept => games.not_kept_is_read(),
+                (_, Some(games)) => games.refresh(),
+                _ => {}
+            })
+            .child(text(name).font(type_::COUNT).color(colour::text()))
+    });
+    let line = |key: &'static str, words: String| {
+        text(words)
+            .key(key)
+            .w_full()
+            .font(type_::BODY)
+            .color(colour::dim())
+            .wrap()
+    };
+    let of_saves =
+        (!look.saves.is_empty()).then(|| line("unshared-saves", strings::unshared(&look.saves)));
+    let height = if action.is_some() {
+        size::TOUCH
+    } else {
+        size::LINE_BUTTON
+    };
     Some(
         row()
             .key("server-line")
             .w_full()
-            .min_h(size::TOUCH)
+            .min_h(height)
             .px(size::MARGIN)
+            .py(size::MENU_GAP)
             .gap(size::BUTTON_GAP)
             .items_center()
             .justify_between()
             .transition(motion::rise())
             .child(
-                text(words)
+                col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .font(type_::BODY)
-                    .color(colour::dim())
-                    .wrap(),
+                    .children(of_server.map(|(words, _)| line("of-server", words.into())))
+                    .children(of_saves),
             )
-            .child(action),
+            .children(action),
     )
 }
 

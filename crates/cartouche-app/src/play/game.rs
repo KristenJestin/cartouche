@@ -1,20 +1,25 @@
 //! The running game, behind a thread that waits in the interface's place: loading, pausing and
 //! leaving write on the disk.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use cartouche_core::layout::Console;
-use cartouche_core::{Cause, EntryId, Error, Kind, Listed, News, Place, Session, Timeline};
+use cartouche_core::{
+    Cause, Entry, EntryId, Error, Kind, Listed, MadeBy, News, Place, Session, Timeline,
+};
 use cartouche_emu::{Buttons, System, identify};
+use cartouche_sync::Newer;
 use rune::Waker;
 
 use super::output::{Computed, Screens, ToDevice};
 use super::sound::{Feed, Pipe};
+use crate::sharing::Share;
 
 /// Where the program keeps what a game needs.
 #[derive(Clone, Debug)]
@@ -25,6 +30,18 @@ pub struct Folders {
     pub data: PathBuf,
 }
 
+impl Folders {
+    /// Where the saves of a game are, by its sha256.
+    pub(crate) fn saves_of(&self, game: &str) -> PathBuf {
+        self.saves().join(game)
+    }
+
+    /// One folder for each game.
+    pub(crate) fn saves(&self) -> PathBuf {
+        self.data.join("saves")
+    }
+}
+
 /// What to play, and from where.
 pub struct Start {
     pub file: PathBuf,
@@ -32,6 +49,8 @@ pub struct Start {
     pub saves: Option<(Console, Timeline)>,
     /// The entry the player goes back to. `None`: where they left the game.
     pub from: Option<EntryId>,
+    /// How its saves are shared, when it is a game of the library.
+    pub share: Option<Share>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +62,12 @@ enum Order {
     Snapshot,
     Reset,
     GoBack(EntryId),
+    /// Before the game starts: from the save of the server that is offered.
+    Take,
+    /// From what is here.
+    Stay(Newer),
+    /// Without waiting for the server any longer.
+    Without,
     Leave,
 }
 
@@ -60,7 +85,13 @@ impl Order {
             Order::Snapshot => Some(Asked::Snapshot),
             Order::Reset => Some(Asked::Reset),
             Order::GoBack(_) => Some(Asked::GoBack),
-            Order::Pause | Order::Resume | Order::Away | Order::Leave => None,
+            Order::Pause
+            | Order::Resume
+            | Order::Away
+            | Order::Take
+            | Order::Stay(_)
+            | Order::Without
+            | Order::Leave => None,
         }
     }
 }
@@ -72,6 +103,14 @@ pub type Answer = (Asked, Result<(), String>);
 pub enum Step {
     #[default]
     Starting,
+    /// The game has no save of its own here: the one of the server is looked for, for a few seconds.
+    Looking,
+    /// The server has a newer save than this device: the game waits for the player's answer.
+    Offering {
+        newer: Newer,
+        /// There is nothing else to play from.
+        is_first: bool,
+    },
     Running(Console),
     /// Why it did not start.
     Failed(String),
@@ -150,17 +189,49 @@ impl Game {
                     *lock(&theirs.step) = step;
                     waker();
                 };
-                match start(what, folders, output, news) {
-                    Ok((console, session, elsewhere)) => {
+                let opened = match open(what, &folders) {
+                    Ok(opened) => opened,
+                    Err(error) => return say(Step::Failed(error.to_string())),
+                };
+                let Some((from, is_paused)) = opened.before(&inbox, say) else {
+                    return say(Step::Over);
+                };
+                let chosen = from.clone();
+                let news = {
+                    let (share, lent) = (opened.share.clone(), opened.lent.clone());
+                    move |what: News| {
+                        if let (News::Added(entry), Some(share)) = (&what, &share)
+                            && entry.cause == Cause::Saved
+                        {
+                            share.go(&lent);
+                        }
+                        news(what);
+                    }
+                };
+                match start(&opened, from, folders, output, news) {
+                    Ok((session, elsewhere)) => {
+                        if is_paused && let Err(error) = session.pause() {
+                            not_saved(error);
+                        }
+                        if let Some(share) = &opened.share {
+                            if let Some(chosen) = &chosen {
+                                share.played_from(&opened.lent, chosen);
+                            }
+                            share.look_again(&opened.lent);
+                        }
                         theirs.elsewhere.store(elsewhere, Ordering::Release);
                         *lock(&theirs.timeline) = Some(session.timeline().clone());
                         *theirs
                             .session
                             .write()
                             .unwrap_or_else(PoisonError::into_inner) = Some(session);
-                        say(Step::Running(console));
-                        let stopped = obey(&theirs, &inbox, not_saved, &waker);
+                        say(Step::Running(opened.lent.console));
+                        let stopped = obey(&theirs, &inbox, &opened, not_saved, &waker);
                         *lock(&theirs.timeline) = None;
+                        // What leaving kept, in the background of whatever comes next.
+                        if let Some(share) = &opened.share {
+                            share.go(&opened.lent);
+                        }
                         say(stopped.map_or(Step::Over, Step::Stopped));
                     }
                     Err(error) => say(Step::Failed(error.to_string())),
@@ -250,6 +321,18 @@ impl Game {
         self.order(Order::GoBack(to));
     }
 
+    pub fn take(&self) {
+        self.order(Order::Take);
+    }
+
+    pub fn stay(&self, offered: Newer) {
+        self.order(Order::Stay(offered));
+    }
+
+    pub fn without(&self) {
+        self.order(Order::Without);
+    }
+
     fn order(&self, order: Order) {
         if let Some(orders) = &self.orders {
             let _ = orders.send(order);
@@ -269,13 +352,64 @@ impl Drop for Game {
 /// How long the folder of the saves is waited for: whatever read it last is letting it go.
 const LETTING_GO: Duration = Duration::from_secs(3);
 
+/// The saves that are open in this program, for whoever needs them too: a folder opens once at a
+/// time, and a save may still be leaving when its game is opened again.
+static LENT: Mutex<BTreeMap<PathBuf, (usize, Console, Timeline)>> = Mutex::new(BTreeMap::new());
+
+/// Saves that others can have too, for as long as this lives.
+pub struct Lent {
+    folder: PathBuf,
+    pub console: Console,
+    pub timeline: Timeline,
+}
+
+impl Lent {
+    /// The game's sha256.
+    pub fn game(&self) -> &std::ffi::OsStr {
+        self.folder.file_name().unwrap_or_default()
+    }
+
+    pub fn is_lent(folder: &Path) -> bool {
+        lock(&LENT).contains_key(folder)
+    }
+}
+
+pub(crate) fn lend(folder: PathBuf, console: Console, timeline: Timeline) -> Lent {
+    let mut all = lock(&LENT);
+    let known = all.entry(folder.clone());
+    known.or_insert_with(|| (0, console, timeline.clone())).0 += 1;
+    Lent {
+        folder,
+        console,
+        timeline,
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        let mut all = lock(&LENT);
+        if let Some((count, ..)) = all.get_mut(&self.folder) {
+            *count -= 1;
+            if *count == 0 {
+                all.remove(&self.folder);
+            }
+        }
+    }
+}
+
 /// The saves of the game in `file`.
 pub(crate) fn open_saves(file: &Path, folders: &Folders) -> Result<(Console, Timeline), Error> {
     let (system, id) = identify(file)?;
-    let folder = folders.data.join("saves").join(id);
+    open_folder(&folders.saves_of(&id), system)
+}
+
+pub(crate) fn open_folder(folder: &Path, system: System) -> Result<(Console, Timeline), Error> {
     let limit = Instant::now() + LETTING_GO;
     let timeline = loop {
-        match Timeline::open(&folder, system) {
+        if let Some((_, console, timeline)) = lock(&LENT).get(folder) {
+            return Ok((*console, timeline.clone()));
+        }
+        match Timeline::open(folder, system) {
             Err(Error::InUse) if Instant::now() < limit => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -289,42 +423,156 @@ pub(crate) fn open_saves(file: &Path, folders: &Folders) -> Result<(Console, Tim
     Ok((console, timeline))
 }
 
+/// A game whose saves are open, and that does not run yet.
+struct Opened {
+    file: PathBuf,
+    from: Option<EntryId>,
+    share: Option<Share>,
+    lent: Arc<Lent>,
+}
+
+fn open(what: Start, folders: &Folders) -> Result<Opened, Error> {
+    let (console, timeline) = match what.saves {
+        Some(saves) => saves,
+        None => open_saves(&what.file, folders)?,
+    };
+    let folder = timeline.folder().to_owned();
+    Ok(Opened {
+        file: what.file,
+        from: what.from,
+        share: what.share,
+        lent: Arc::new(lend(folder, console, timeline)),
+    })
+}
+
+/// How long the server is waited for where the game has no save of its own.
+const LOOKING: Duration = Duration::from_secs(5);
+/// The same, once it is known that the server has a save, which is on its way.
+const COMING: Duration = Duration::from_secs(20);
+/// A quick answer makes no screen flash by.
+const AT_ONCE: Duration = Duration::from_millis(250);
+/// How often it is looked at whether the server answered.
+const GLANCE: Duration = Duration::from_millis(30);
+
+impl Opened {
+    /// What comes before the game: the saves of the server, when they are newer. Gives from where
+    /// to start, and whether the game is to wait there. `None`: the player went away.
+    fn before(
+        &self,
+        inbox: &Receiver<Order>,
+        say: impl Fn(Step),
+    ) -> Option<(Option<EntryId>, bool)> {
+        let chosen = (self.from.clone(), false);
+        let Some(share) = &self.share else {
+            return Some(chosen);
+        };
+        share.look_again(&self.lent);
+        let before = share.ended();
+        let list = self.lent.timeline.list();
+        let mut made_here = list.iter().filter_map(|listed| match listed {
+            Listed::Entry(entry) if entry.from.is_none() => Some(entry),
+            _ => None,
+        });
+        let is_first = made_here.clone().next().is_none();
+        let is_game_save = |entry: &Entry| entry.cause.made_by() == MadeBy::Game;
+        let may_wait = !made_here.any(is_game_save) && !share.is_answered(&self.lent);
+        let is_shared = share.go(&self.lent);
+        // The player chose where to go: what is newer is said once they are there.
+        if self.from.is_some() {
+            return Some(chosen);
+        }
+        let start = Instant::now();
+        let (mut is_paused, mut is_said) = (false, false);
+        let mut waits = is_shared && may_wait;
+        loop {
+            // In this order: an offer comes before the end of the run that found it.
+            let limit = if share.is_coming() { COMING } else { LOOKING };
+            waits &= share.ended() == before && start.elapsed() < limit;
+            if share.offer().is_some() || !waits {
+                break;
+            }
+            if !is_said && start.elapsed() >= AT_ONCE {
+                is_said = true;
+                say(Step::Looking);
+            }
+            match inbox.recv_timeout(GLANCE) {
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) | Ok(Order::Leave) => return None,
+                Ok(Order::Without) => waits = false,
+                Ok(order) => is_paused = waits_after(&order, is_paused),
+            }
+        }
+        // It may have come with the player's own answer: they would not wait, and it is said later.
+        let Some(newer) = share.offer() else {
+            say(Step::Starting);
+            return Some((None, is_paused));
+        };
+        say(Step::Offering {
+            newer: newer.clone(),
+            is_first,
+        });
+        loop {
+            match inbox.recv() {
+                Err(_) | Ok(Order::Leave) => return None,
+                Ok(Order::Take) => {
+                    say(Step::Starting);
+                    return Some((newer.entry, is_paused));
+                }
+                Ok(Order::Stay(offered)) => {
+                    share.stay(&self.lent, &offered);
+                    say(Step::Starting);
+                    return Some((None, is_paused));
+                }
+                Ok(order) => is_paused = waits_after(&order, is_paused),
+            }
+        }
+    }
+}
+
+/// Whether the game, which does not run yet, is to wait once it does.
+fn waits_after(order: &Order, before: bool) -> bool {
+    match order {
+        Order::Pause | Order::Away => true,
+        Order::Resume => false,
+        _ => before,
+    }
+}
+
 /// Says at the end whether the game was left somewhere it could not start from.
 fn start(
-    what: Start,
+    opened: &Opened,
+    chosen: Option<EntryId>,
     folders: Folders,
     output: impl Fn() -> ToDevice,
     news: impl Fn(News) + Clone + Send + 'static,
-) -> Result<(Console, Session, bool), Error> {
-    let (console, timeline) = match what.saves {
-        Some(saves) => saves,
-        None => open_saves(&what.file, &folders)?,
-    };
+) -> Result<(Session, bool), Error> {
+    let timeline = &opened.lent.timeline;
     let place = Place {
-        game: what.file,
+        game: opened.file.clone(),
         cores: folders.cores,
         folder: folders.data.join("emulators"),
     };
     let start = |from: Option<&EntryId>| {
-        Session::start(&timeline, place.clone(), from, output(), news.clone())
+        Session::start(timeline, place.clone(), from, output(), news.clone())
     };
-    if let Some(chosen) = &what.from {
+    if let Some(chosen) = &chosen {
         // Anywhere else would not be what the player asked for.
-        return Ok((console, start(Some(chosen))?, false));
+        return Ok((start(Some(chosen))?, false));
     }
     // Another version of the emulator may refuse where the game was left: its save remains.
-    let left = left(&timeline);
+    let left = left(timeline);
     if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
-        return Ok((console, session, false));
+        return Ok((session, false));
     }
-    Ok((console, start(None)?, left.is_some()))
+    Ok((start(None)?, left.is_some()))
 }
 
 /// A save this much newer than where the game was left was made by leaving it.
 const LEAVING: Duration = Duration::from_secs(10);
 
-/// Where the player left the game, unless the game saved since: the program was then killed, and
-/// its save is what is newest.
+/// Where the player is in the game: where they left it, or what they chose after that, if the
+/// program was killed before they left again. `None`: at the game's save, because it is what they
+/// chose, or because the game saved since.
 pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
     let entries: Vec<_> = timeline
         .list()
@@ -336,12 +584,29 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
         .collect();
     let left = entries
         .iter()
-        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving)?;
+        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving);
+    if let Some(chosen) = timeline.last_chosen()
+        && left.is_none_or(|left| left.order <= chosen.after)
+        && let Some(entry) = entries.iter().find(|entry| entry.id == chosen.id)
+    {
+        // No date is asked: a save made elsewhere has that of another clock.
+        let has_saved = entries.iter().any(|entry| {
+            let is_ours = entry.from.is_none() && entry.cause.made_by() == MadeBy::Game;
+            is_ours && entry.order > chosen.after
+        });
+        let is_there = entry.kind == Kind::Snapshot && !has_saved;
+        return is_there.then(|| entry.id.clone());
+    }
+    let left = left?;
     let save = timeline.current_save().ok()?;
     let save = entries
         .iter()
         .find(|entry| Some(&entry.id) == save.as_ref());
-    let is_newer = save.is_some_and(|save| save.time > left.time + LEAVING);
+    // One that was there before the game was left is not newer, whatever the clock it comes from.
+    // Nor is one that came from elsewhere: the same bytes may come again at any time.
+    let is_newer = save.is_some_and(|save| {
+        save.from.is_none() && save.order > left.order && save.time > left.time + LEAVING
+    });
     (!is_newer).then(|| left.id.clone())
 }
 
@@ -349,6 +614,7 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
 fn obey(
     shared: &Shared,
     inbox: &Receiver<Order>,
+    opened: &Opened,
     not_saved: impl Fn(Error),
     waker: &Waker,
 ) -> Option<String> {
@@ -365,7 +631,24 @@ fn obey(
             Order::Resume => session.resume(),
             Order::Snapshot => session.snapshot().map(drop),
             Order::Reset => session.reset(),
-            Order::GoBack(to) => session.go_back(to),
+            Order::GoBack(to) => {
+                let done = session.go_back(to);
+                if let Some(share) = &opened.share {
+                    if done.is_ok() {
+                        share.played_from(&opened.lent, to);
+                    }
+                    share.look_again(&opened.lent);
+                }
+                done
+            }
+            Order::Stay(offered) => {
+                if let Some(share) = &opened.share {
+                    share.stay(&opened.lent, offered);
+                }
+                Ok(())
+            }
+            // Pressed as the game was starting: it did.
+            Order::Take | Order::Without => Ok(()),
             Order::Leave => break,
         };
         if order == Order::Away {

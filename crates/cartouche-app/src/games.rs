@@ -17,8 +17,11 @@ use cartouche_library::{
 };
 use rune::{FileHandle, Waker};
 
+use crate::accounts::Accounts;
 use crate::library::{Console, Game, Library, Place};
+use crate::play::Folders;
 use crate::server::{self, Accepted, Attempt, Signed};
+use crate::sharing::{One, Share, Unshared};
 
 /// The home is drawn again at most this often while games arrive: a new list costs a little, and
 /// covers come by the hundred.
@@ -62,14 +65,26 @@ pub(crate) struct Look {
     /// Why the games of the device could not be read.
     pub unreadable: Option<Error>,
     pub adding: Option<Adding>,
+    pub saves: Unshared,
 }
 
 #[derive(Default)]
-struct State {
-    library: Option<kept::Library>,
-    source: Option<Arc<dyn Source>>,
-    look: Look,
-    refreshing: bool,
+pub(crate) struct State {
+    pub library: Option<kept::Library>,
+    pub source: Option<Arc<dyn Source>>,
+    /// Of `source`. `None` until it is known: nothing is shared before.
+    pub account: Option<String>,
+    /// The sign-in to `source`, while its account is not known.
+    unnamed: Option<Signed>,
+    pub accounts: Accounts,
+    pub look: Look,
+    /// `None`: this app cannot play.
+    pub folders: Option<Folders>,
+    pub shared: HashMap<Key, One>,
+    /// The games whose saves are shared next, one after the other.
+    pub to_share: VecDeque<Key>,
+    pub is_sharing: bool,
+    pub(crate) refreshing: bool,
     /// Something changed during the refresh: another follows.
     again: bool,
     asked: Option<Instant>,
@@ -86,6 +101,8 @@ struct Shared {
     /// Where a file that has no path is copied before the library takes it.
     scratch: PathBuf,
     vault: Arc<dyn Vault>,
+    /// Held to change who is signed in, or what the vault holds of it.
+    signing: Mutex<()>,
     state: Mutex<State>,
     pages: Arc<Pages>,
 }
@@ -110,7 +127,7 @@ struct Page {
 #[derive(Clone)]
 pub struct Games(Arc<Shared>);
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -195,17 +212,18 @@ impl Games {
             folder,
             scratch: scratch.join("adding"),
             vault,
+            signing: Mutex::default(),
             state: Mutex::default(),
             pages: Arc::default(),
         }))
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, State> {
         lock(&self.0.state)
     }
 
     /// Changes the state, and wakes the interface.
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+    pub(crate) fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state();
         let done = change(&mut state);
         state.changed = true;
@@ -289,7 +307,16 @@ impl Games {
     }
 
     pub(crate) fn look(&self) -> Look {
-        self.state().look.clone()
+        let state = self.state();
+        Look {
+            saves: Unshared::of(state.shared.values()),
+            ..state.look.clone()
+        }
+    }
+
+    /// The saves of this game, for whoever plays it.
+    pub(crate) fn share_of(&self, key: Key) -> Share {
+        Share::new(self.clone(), key)
     }
 
     pub(crate) fn sign_in(&self, address: String, waker: Waker) -> Attempt {
@@ -301,7 +328,10 @@ impl Games {
         let games = self.clone();
         self.change(|state| state.look.server = Server::Silent);
         thread::spawn(move || {
-            let not_kept = games.0.vault.write(&accepted.secret).is_err();
+            let not_kept = {
+                let _signing = lock(&games.0.signing);
+                games.0.vault.write(&accepted.secret).is_err()
+            };
             games.change(|state| state.look.not_kept = not_kept);
             games.has(accepted.signed);
         });
@@ -312,12 +342,45 @@ impl Games {
         self.change(|state| state.look.not_kept = false);
     }
 
-    fn has(&self, signed: Signed) {
-        self.change(|state| {
-            state.source = Some(signed.source);
-            state.look.address = Some(signed.address);
-        });
+    pub(crate) fn has(&self, signed: Signed) {
+        {
+            let _signing = lock(&self.0.signing);
+            self.takes(signed);
+        }
         self.refresh();
+    }
+
+    fn takes(&self, signed: Signed) {
+        self.turn_to(&signed);
+        self.change(|state| {
+            let account = signed.account();
+            let is_another = state.account != account;
+            for one in state.shared.values_mut() {
+                one.has_new_source(is_another);
+            }
+            state.source = Some(signed.source.clone());
+            state.look.address = Some(signed.address.clone());
+            state.unnamed = account.is_none().then_some(signed);
+            state.account = account;
+        });
+    }
+
+    /// Asks the server whose the account is, when that is not known yet. Without an answer it is
+    /// asked again at the next refresh.
+    fn ask_account(&self) {
+        let Some(signed) = self.state().unnamed.clone() else {
+            return;
+        };
+        if signed.ask_account().is_err() {
+            return;
+        }
+        let _signing = lock(&self.0.signing);
+        // The player may have signed in elsewhere meanwhile.
+        if self.state().is_from(&signed.source) {
+            // Should the vault refuse it, it is asked again at the next launch.
+            let _ = signed.keep_account(&self.0.vault);
+            self.takes(signed);
+        }
     }
 
     /// Asks the server for its games. What it says is only for the home: without an answer
@@ -350,8 +413,9 @@ impl Games {
             };
             (library.clone(), source.clone())
         };
+        self.ask_account();
         let refreshed = library.refresh(&*source);
-        self.change(|state| {
+        let again = self.change(|state| {
             let is_current = |now: &Arc<dyn Source>| Arc::ptr_eq(now, &source);
             if state.source.as_ref().is_some_and(is_current) {
                 state.look.server = match refreshed.and_then(|refreshed| refreshed.covers) {
@@ -366,7 +430,10 @@ impl Games {
             }
             state.refreshing = state.again;
             state.again
-        })
+        });
+        // Even without an answer: what waits here is to be said.
+        self.share_everything();
+        again
     }
 
     /// The app is in front again, or there is a network again.
@@ -377,12 +444,14 @@ impl Games {
             match state.look.server {
                 Server::Unreachable => true,
                 // Asking again would only say it again.
-                Server::SignedOut => false,
-                _ => state.asked.is_none_or(long_ago),
+                Server::SignedOut => return,
+                _ => state.unnamed.is_some() || state.asked.is_none_or(long_ago),
             }
         };
         if is_due {
             self.refresh();
+        } else {
+            self.share_what_matters();
         }
     }
 

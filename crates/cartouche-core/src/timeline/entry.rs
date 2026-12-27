@@ -13,7 +13,7 @@ use zip::{ZipArchive, ZipWriter};
 
 /// Names one entry for ever, on every device.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EntryId(String);
+pub struct EntryId(pub(super) String);
 
 impl EntryId {
     /// `None` when `text` is not an id: it ends up in the name of a file.

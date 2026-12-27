@@ -12,6 +12,8 @@
 //!   `screen-N.rgba`. Any zip tool gets a save back from it, without this program. One file, because
 //!   it is then there whole or not at all, and leaves whole or not at all;
 //! - `last-loaded`: the id of the last snapshot that loaded, which is never thinned;
+//! - `last-chosen`: the entry the game last started from or went back to, and the place of the newest
+//!   one then: whatever is after that place came after the choice, whatever the dates say;
 //! - `timeline.lock`: held while the folder is open. Two windows playing the same game would write
 //!   over each other's saves.
 //!
@@ -66,6 +68,7 @@ pub use entry::{Cause, Entry, EntryId, Kind, MadeBy};
 const SAVE: &str = "game.sav";
 const ENTRIES: &str = "entries";
 const LAST_LOADED: &str = "last-loaded";
+const LAST_CHOSEN: &str = "last-chosen";
 /// The sha256 of each unfinished save the player went back to, one per line: what `game.sav` holds
 /// is otherwise a finished save.
 const UNFINISHED: &str = "unfinished";
@@ -100,6 +103,22 @@ impl Listed {
             Listed::Unreadable { .. } => None,
         }
     }
+
+    /// Only saves made elsewhere ever share a place: they are there by their dates.
+    fn rank(&self) -> (u64, Option<SystemTime>, &str) {
+        match self {
+            Listed::Entry(entry) => (entry.order, Some(entry.time), &entry.id.0),
+            Listed::Unreadable { order, file, .. } => (*order, None, file),
+        }
+    }
+}
+
+/// The entry the game last started from or went back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Chosen {
+    pub id: EntryId,
+    /// The place of the newest entry then.
+    pub after: u64,
 }
 
 /// A game's save made on another device.
@@ -255,8 +274,25 @@ fn read_entries(folder: &Path, disk: &mut dyn Disk) -> io::Result<Vec<Listed>> {
             },
         });
     }
-    list.sort_by_key(Listed::order);
+    list.sort_by(|a, b| a.rank().cmp(&b.rank()));
     Ok(list)
+}
+
+/// The place of the newest entry of the timeline kept in `folder`, open or not. 0 when there is
+/// none.
+pub fn newest_place(folder: &Path) -> io::Result<u64> {
+    let entries = match std::fs::read_dir(folder.join(ENTRIES)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut newest = 0;
+    for found in entries {
+        let name = found?.file_name();
+        let order = name.to_string_lossy();
+        let order = order.split_once('-').and_then(|(n, _)| n.parse().ok());
+        newest = newest.max(order.unwrap_or(0));
+    }
+    Ok(newest)
 }
 
 /// `None` when there is no such file, or an empty one.
@@ -346,6 +382,11 @@ impl Timeline {
         Ok(timeline)
     }
 
+    /// Where it was opened.
+    pub fn folder(&self) -> &Path {
+        &self.0.folder
+    }
+
     /// Every entry, the newest first.
     pub fn list(&self) -> Vec<Listed> {
         lock(&self.0.list).iter().rev().cloned().collect()
@@ -423,7 +464,8 @@ impl Timeline {
     }
 
     /// Adds a save made on another device to the list, once: the same id again changes nothing.
-    /// The game goes on from where it was.
+    /// The game goes on from where it was. The newest may come first: among the saves made elsewhere
+    /// it takes its place by its date.
     pub fn receive(&self, received: Received) -> Result<(), Error> {
         let save = self.save_in(&received.save)?;
         let mut new = New::save(Cause::Saved, received.time, save);
@@ -537,20 +579,23 @@ impl Timeline {
 
     /// Writes an entry. It is on the disk when this returns, or nothing changed.
     pub(crate) fn add(&self, new: New) -> Result<Entry, Error> {
+        let time = entry::to_the_millisecond(new.time);
         let mut disk = lock(&self.0.disk);
         // Only whoever holds the disk adds to the list.
         let order = {
             let list = lock(&self.0.list);
+            let mut entries = list.iter().filter_map(Listed::entry);
+            let mut later = None;
             if let Some((id, _)) = &new.from {
-                let mut entries = list.iter().filter_map(Listed::entry);
-                if let Some(entry) = entries.find(|e| e.id == *id) {
+                if let Some(entry) = entries.clone().find(|e| e.id == *id) {
                     return Ok(entry.clone());
                 }
+                later = entries.find(|e| e.from.is_some() && e.time > time);
             }
-            list.last().map_or(0, Listed::order).saturating_add(1)
+            let last = || list.last().map_or(0, Listed::order).saturating_add(1);
+            later.map_or_else(last, |entry| entry.order)
         };
         let sha256 = entry::sha256(new.content);
-        let time = entry::to_the_millisecond(new.time);
         let (id, from) = match new.from {
             Some((id, from)) => (id, Some(from)),
             None => {
@@ -589,7 +634,10 @@ impl Timeline {
             let _ = disk.remove(Path::new(&part));
             return Err(e.into());
         }
-        lock(&self.0.list).push(Listed::Entry(entry.clone()));
+        let mut list = lock(&self.0.list);
+        let new = Listed::Entry(entry.clone());
+        let at = list.partition_point(|listed| listed.rank() <= new.rank());
+        list.insert(at, new);
         Ok(entry)
     }
 
@@ -744,6 +792,25 @@ impl Timeline {
         // Should this fail, only a restart forgets it.
         let path = self.0.folder.join(LAST_LOADED);
         let _ = lock(&self.0.disk).write_atomic(&path, id.to_string().as_bytes());
+    }
+
+    /// Says that the game now goes on from this entry, because it was asked to.
+    pub(crate) fn chose(&self, id: &EntryId) {
+        let after = lock(&self.0.list).last().map_or(0, Listed::order);
+        // Should this fail, dates are all there is to tell.
+        let path = self.0.folder.join(LAST_CHOSEN);
+        let _ = lock(&self.0.disk).write_atomic(&path, format!("{id} {after}").as_bytes());
+    }
+
+    /// What the game last started from, or went back to. `None` when it only ever started from its
+    /// own save.
+    pub fn last_chosen(&self) -> Option<Chosen> {
+        let chosen = std::fs::read_to_string(self.0.folder.join(LAST_CHOSEN)).ok()?;
+        let (id, after) = chosen.trim().split_once(' ')?;
+        Some(Chosen {
+            id: EntryId::parse(id)?,
+            after: after.parse().ok()?,
+        })
     }
 
     /// Removes the automatic snapshots that got old. One that cannot be removed stays.

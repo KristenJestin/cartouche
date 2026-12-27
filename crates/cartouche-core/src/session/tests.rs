@@ -1324,3 +1324,68 @@ fn a_game_that_cannot_start_again_was_left_where_the_player_was() {
     let kept = all.iter().find(|e| e.cause == Cause::BeforeGoingBack);
     assert_eq!(left(&timeline), moment(&timeline, &kept.unwrap().id));
 }
+
+#[test]
+fn what_was_chosen_last_is_known_with_all_that_was_there_then() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let chosen = |timeline: &Timeline| {
+        let chosen = timeline.last_chosen()?;
+        Some((chosen.id, chosen.after))
+    };
+    let newest = |timeline: &Timeline| entries(timeline)[0].order;
+    let brought = timeline.import(&save(3)).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    assert_eq!(chosen(&timeline), None, "its own save is no choice");
+    let moment = session.snapshot().unwrap();
+    session.go_back(&brought).unwrap();
+    assert_eq!(
+        chosen(&timeline),
+        Some((brought.clone(), newest(&timeline)))
+    );
+    session.go_back(&moment).unwrap();
+    assert_eq!(chosen(&timeline), Some((moment.clone(), newest(&timeline))));
+    let before = newest(&timeline);
+    session.leave().unwrap();
+    assert_eq!(chosen(&timeline), Some((moment, before)));
+    drop(timeline);
+    // After a restart too, and a start is a choice as well.
+    let timeline = device.open();
+    let session = device.start(&timeline, Some(&brought)).unwrap();
+    assert_eq!(chosen(&timeline).unwrap().0, brought);
+    session.leave().unwrap();
+}
+
+#[test]
+fn what_going_back_puts_aside_is_there_before_the_choice_is_noted() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    // There is always an unfinished save, and the writer is always late.
+    device.game("save=512\nwrite=2-1000000\nscreen=ds");
+    let timeline = device.open();
+    let is_late = |_| std::thread::sleep(Duration::from_millis(300));
+    let output = App(device.seen.clone());
+    let session = Session::start(&timeline, device.place(), None, output, is_late).unwrap();
+    device.play();
+    let moment = session.snapshot().unwrap();
+    device.play();
+    // The writer is still busy with the first when the second comes.
+    session.go_back(&moment).unwrap();
+    device.play();
+    session.go_back(&moment).unwrap();
+    let after = timeline.last_chosen().unwrap().after;
+    session.drain();
+    let list = entries(&timeline);
+    let aside = list.iter().filter(|e| e.cause == Cause::Unfinished);
+    let orders: Vec<u64> = aside.map(|e| e.order).collect();
+    assert_eq!(orders.len(), 2);
+    // One that comes after would be a save the game made since, and a program killed now would
+    // start from it.
+    assert!(orders[0] <= after, "{orders:?} after {after}");
+    session.leave().unwrap();
+}

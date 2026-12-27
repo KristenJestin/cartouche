@@ -25,6 +25,7 @@ use crate::library::{Game, Library, Place as Kept};
 use crate::measure::{self, Pass, Recorder};
 use crate::play::{self, Machine, Mode, Play, Start, Then};
 use crate::saves::Saves;
+use crate::sharing::Share;
 use crate::strings;
 use crate::theme::motion;
 use crate::update::Updates;
@@ -212,17 +213,21 @@ impl State {
 
     pub(crate) fn with_machine(mut self, machine: Machine, first: Option<PathBuf>) -> Self {
         self.controls = Controls::new(Store::open(machine.folders.data.join("keys.json")));
+        if let Some(games) = &self.games {
+            games.plays_in(machine.folders.clone());
+        }
         (self.machine, self.first) = (Some(machine), first);
         self
     }
 
     /// Plays the game in this file.
-    pub(crate) fn open_game(&mut self, file: PathBuf, tx: &mut Tx) {
+    pub(crate) fn open_game(&mut self, file: PathBuf, share: Option<Share>, tx: &mut Tx) {
         self.start_game(
             Start {
                 file,
                 saves: None,
                 from: None,
+                share,
             },
             tx,
         );
@@ -324,6 +329,11 @@ impl State {
             play::view::CANCEL_RESET
         } else if matches!(&self.screen, Screen::Play(play) if play.stopped().is_some()) {
             play::view::BACK_TO_GAMES
+        } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Offered(_)))
+        {
+            play::view::TAKE
+        } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Looking)) {
+            play::view::WITHOUT
         } else {
             play::view::RESUME
         };
@@ -368,7 +378,7 @@ impl State {
     /// The game of the library that is played was, until now: the home resumes the last one.
     fn was_played(&self) -> Option<JoinHandle<()>> {
         match (&self.screen, &self.games, self.played_key) {
-            (Screen::Play(play), Some(games), Some(key)) if play.failure().is_none() => {
+            (Screen::Play(play), Some(games), Some(key)) if play.has_started() => {
                 games.was_played(key)
             }
             _ => None,
@@ -390,7 +400,7 @@ impl State {
 
     fn poll_play(&mut self, now: f64, tx: &mut Tx) -> bool {
         if let Some(file) = self.first.take() {
-            self.open_game(file, tx);
+            self.open_game(file, None, tx);
             return true;
         }
         let Screen::Play(play) = &mut self.screen else {
@@ -532,7 +542,8 @@ impl State {
                 }
             }
             (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
-                self.open_game(file.clone(), tx);
+                let share = self.share_of(key);
+                self.open_game(file.clone(), share, tx);
                 self.played_key = key;
                 if let Screen::Play(play) = &mut self.screen {
                     play.set_title(&game.title);
@@ -541,6 +552,11 @@ impl State {
             // An invented game.
             _ => self.say(strings::NO_PLAY_YET, tx),
         }
+    }
+
+    /// How the saves of a game of the library are shared.
+    pub(crate) fn share_of(&self, key: Option<cartouche_library::Key>) -> Option<Share> {
+        Some(self.games.as_ref()?.share_of(key?))
     }
 
     pub(crate) fn network_changed(&mut self, network: NetworkStatus, _: &mut Tx) {

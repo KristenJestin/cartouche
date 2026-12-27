@@ -144,6 +144,137 @@ fn signing_in_again_is_the_same_device() {
     assert_eq!(names[0], names[1]);
 }
 
+/// Signs in to this server, or to another name of it.
+fn signs_in(server: &FakeRomm, address: &str, vault: &Arc<Memory>) -> Romm {
+    server.state().player = Player::Accepts;
+    let device = Device {
+        name: "Cartouche on a phone",
+        platform: "Android",
+        version: "0.1.0",
+    };
+    let found = Server::find(address).unwrap();
+    let Answer::SignedIn(romm) = found
+        .sign_in(&device, vault.clone())
+        .unwrap()
+        .check()
+        .unwrap()
+    else {
+        panic!("the player accepted");
+    };
+    *romm
+}
+
+#[test]
+fn an_account_is_the_player_whatever_the_address_and_the_install() {
+    let server = FakeRomm::start();
+    let vault = Arc::new(Memory::default());
+    let account = signs_in(&server, &server.address, &vault).account();
+    assert!(account.is_some());
+    {
+        let state = server.state();
+        let init = |request: &&fake::Request| request.path == "/api/auth/device/init";
+        let init = state.requests.iter().find(init).unwrap();
+        let sent: Value = serde_json::from_slice(&init.body).unwrap();
+        let scopes = sent["requested_scopes"].as_array().unwrap();
+        assert!(scopes.contains(&"me.read".into()), "{scopes:?}");
+    }
+    // The next launch asks nothing.
+    let asked = server.state().requests.len();
+    let kept: Arc<dyn Vault> = vault.clone();
+    let opened = Romm::open(&kept).unwrap().unwrap();
+    assert_eq!(opened.account(), account);
+    assert_eq!(server.state().requests.len(), asked);
+
+    let elsewhere = server.address.replace("127.0.0.1", "localhost");
+    assert_eq!(signs_in(&server, &elsewhere, &vault).account(), account);
+    // Another install is another device for the server.
+    server.state().device = "another-device".into();
+    let new = Arc::new(Memory::default());
+    assert_eq!(signs_in(&server, &server.address, &new).account(), account);
+    // They changed their name.
+    server.state().user["username"] = "someone".into();
+    let new = Arc::new(Memory::default());
+    assert_eq!(signs_in(&server, &server.address, &new).account(), account);
+}
+
+#[test]
+fn two_players_or_two_servers_are_two_accounts() {
+    let (server, other) = (FakeRomm::start(), FakeRomm::start());
+    let account = |server: &FakeRomm| {
+        let vault = Arc::new(Memory::default());
+        signs_in(server, &server.address, &vault).account().unwrap()
+    };
+    let first = account(&server);
+    // The first player of every server has the same id, and here the same name.
+    assert_eq!(server.state().user["id"], other.state().user["id"]);
+    assert_eq!(
+        server.state().user["username"],
+        other.state().user["username"]
+    );
+    assert_ne!(first, account(&other));
+    let since = server.state().user["created_at"].clone();
+    server.state().user = fake::user(2, 0);
+    server.state().user["created_at"] = since;
+    assert_ne!(first, account(&server));
+}
+
+#[test]
+fn a_server_that_does_not_say_who_the_player_is_is_asked_later() {
+    let server = FakeRomm::start();
+    let busy = |request: &fake::Request| {
+        (request.path == "/api/users/me").then(|| Reply::detail(503, "Busy"))
+    };
+    server.instead(busy);
+    let vault = Arc::new(Memory::default());
+    let romm = signs_in(&server, &server.address, &vault);
+    assert_eq!(romm.account(), None);
+    let vault: Arc<dyn Vault> = vault;
+    let romm = Romm::open(&vault).unwrap().unwrap();
+    assert_eq!(romm.account(), None);
+    assert_eq!(romm.ask_account(), Err(Error::Unavailable));
+    server.state().instead = None;
+    romm.ask_account().unwrap();
+    let account = romm.account();
+    assert!(account.is_some());
+    romm.keep_account(&vault).unwrap();
+    assert_eq!(Romm::open(&vault).unwrap().unwrap().account(), account);
+
+    // Known from the last sign-in of this device: it is not asked again.
+    server.instead(busy);
+    let kept = Arc::new(Memory(std::sync::Mutex::new(vault.read().unwrap())));
+    let again = signs_in(&server, &server.address, &kept);
+    assert_eq!(again.account(), account);
+    // What an old sign-in learns late does not go to the one that took its place.
+    server.state().device = "another-device".into();
+    let new = signs_in(&server, &server.address, &kept);
+    assert_eq!(new.account(), None);
+    romm.keep_account(&(kept.clone() as Arc<dyn Vault>))
+        .unwrap();
+    let kept: Arc<dyn Vault> = kept;
+    assert_eq!(Romm::open(&kept).unwrap().unwrap().account(), None);
+}
+
+#[test]
+fn a_sign_in_that_may_not_ask_is_named_after_its_device() {
+    let server = FakeRomm::start();
+    let before = Romm::open(&server.signed_in()).unwrap().unwrap();
+    assert_eq!(before.account(), Some(before.device_account()));
+    server.state().may_ask_who = false;
+    let vault = Arc::new(Memory::default());
+    let refused = signs_in(&server, &server.address, &vault);
+    assert_eq!(refused.account(), before.account());
+    refused.ask_account().unwrap();
+    let state = server.state();
+    let asks_who = |request: &fake::Request| request.path == "/api/users/me";
+    assert!(!state.requests.iter().any(asks_who));
+    drop(state);
+    // The next sign-in says that both names are of the same player.
+    server.state().may_ask_who = true;
+    let known = signs_in(&server, &server.address, &vault);
+    assert_ne!(known.account(), before.account());
+    assert_eq!(Some(known.device_account()), before.account());
+}
+
 #[test]
 fn an_expired_token_asks_to_sign_in_again_and_loses_nothing() {
     let server = FakeRomm::start();

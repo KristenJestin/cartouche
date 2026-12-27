@@ -18,4 +18,6 @@ sha2 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+# Built as a library to load at run time: cargo leaves it beside the tests.
+cartouche-fake-core = { path = "../cartouche-emu/tests/fake-core" }
 tempfile = "3"

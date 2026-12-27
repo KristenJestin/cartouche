@@ -140,6 +140,7 @@ version = "0.1.0"
 dependencies = [
  "cartouche-core",
  "cartouche-emu",
+ "cartouche-fake-core",
  "cartouche-library",
  "serde",
  "serde_json",

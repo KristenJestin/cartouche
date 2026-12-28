@@ -42,6 +42,8 @@ type MayLeave = Box<dyn Fn(&Entry) -> bool + Send + std::marker::Sync>;
 struct Now {
     doing: Doing,
     trouble: Option<Error>,
+    /// Which snapshots the server has is still to be asked.
+    is_unlisted: bool,
     /// The snapshots this run may still fetch.
     coming: HashSet<SaveKey>,
 }
@@ -182,12 +184,14 @@ impl Sync {
             game,
             on_change,
             moments: None,
+            tried: HashSet::new(),
+            lists_early: false,
         };
         let done = run.whole();
         *lock(&self.now) = Now {
             doing: Doing::Nothing,
             trouble: done.clone().err(),
-            coming: HashSet::new(),
+            ..Now::default()
         };
         on_change();
         done
@@ -342,13 +346,7 @@ impl Sync {
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
         let current = current.as_ref().and_then(find);
         let state = lock(&self.state);
-        let can_be_read = |there: &&There| match &there.fate {
-            Fate::Passed { .. } => false,
-            Fate::Failed(failed) => !failed.is_late(),
-            _ => true,
-        };
-        let listed = state.there.values().filter(|there| there.listed);
-        let newest = listed.filter(can_be_read).max_by_key(|there| there.made);
+        let newest = can_be_read(&state).max_by_key(|there| there.made);
         let found = newest.and_then(|there| {
             let entry = holder(there).as_ref().and_then(find).cloned();
             let is_from_here = entry.as_ref().is_some_and(|entry| entry.from.is_none());
@@ -364,9 +362,13 @@ impl Sync {
     /// the other devices: it waits for the first answer, and when the player went away from it, for
     /// the game to save again.
     fn is_held(&self) -> Result<bool, Error> {
-        Ok(match Answers::read(&self.answers).first {
-            // A snapshot alone says nothing of the saves.
-            None => self.newer_save(&Answers::default())?.is_some(),
+        let answers = Answers::read(&self.answers);
+        Ok(match answers.first {
+            None => {
+                self.newer_save(&answers)?.is_some()
+                    || self.may_have_a_moment()
+                    || self.first_moment(&answers).is_some()
+            }
             Some(First::Stayed) => false,
             Some(First::Took(after)) => {
                 let mut entries = self.entries().into_iter();
@@ -459,18 +461,29 @@ struct Run<'a> {
     on_change: &'a dyn Fn(),
     /// The snapshots of the server, once it said which.
     moments: Option<Vec<Save>>,
+    /// The entries it tried to send: once each.
+    tried: HashSet<SaveId>,
+    /// Whether the snapshots are asked for as soon as the newest save is here.
+    lists_early: bool,
 }
 
 impl Run<'_> {
     fn whole(&mut self) -> Result<Done, Error> {
         self.now(Doing::Looking);
+        lock(&self.sync.now).is_unlisted = self.sync.plays.is_some();
         let saves = self.source.saves(self.game)?;
         self.take(&saves)?;
-        self.list_moments()?;
+        // The server may take its time to say which snapshots it has: a save that may leave does not
+        // wait for that. One that is held until the first answer does, since they may hold it.
+        self.lists_early = self.next()?.is_none();
         let mut done = Done::default();
         let failed = self.receive(saves, &mut done)?;
+        if self.lists_early {
+            self.list_moments()?;
+        }
         // Saves that cannot be fetched must not keep those of this device from leaving.
         self.send(&mut done)?;
+        self.list_moments()?;
         // Last: whatever becomes of them, the saves are done.
         self.receive_moments(&mut done)?;
         self.send_moments(&mut done)?;
@@ -596,6 +609,9 @@ impl Run<'_> {
                     let fate = self.keep(save, bytes, done)?;
                     has_newest |= matches!(fate, Fate::Here(_));
                     self.set_fate(save, fate)?;
+                    if has_newest && self.lists_early {
+                        self.list_moments()?;
+                    }
                     continue;
                 }
                 Err(error) => error,
@@ -685,12 +701,11 @@ impl Run<'_> {
     }
 
     fn send(&mut self, done: &mut Done) -> Result<(), Error> {
-        let mut tried = HashSet::new();
         let mut in_a_row = 0;
         // Looked for again each time: the game may be saving meanwhile.
-        while let Some((entry, left)) = self.next(&tried)? {
+        while let Some((entry, left)) = self.next()? {
             let id = save_id(&entry.id);
-            tried.insert(id);
+            self.tried.insert(id);
             self.now(Doing::Sending(left));
             let bytes = match self.sync.timeline.export(&entry.id) {
                 Ok(bytes) => bytes,
@@ -743,7 +758,7 @@ impl Run<'_> {
     }
 
     /// The next entry to send, and how many there are with it.
-    fn next(&self, tried: &HashSet<SaveId>) -> Result<Option<(Entry, usize)>, Error> {
+    fn next(&self) -> Result<Option<(Entry, usize)>, Error> {
         if self.sync.is_held()? {
             return Ok(None);
         }
@@ -752,7 +767,7 @@ impl Run<'_> {
         let state = lock(&self.sync.state);
         ours.retain(|entry| {
             let id = save_id(&entry.id);
-            !state.sent.contains(&id) && !tried.contains(&id)
+            !state.sent.contains(&id) && !self.tried.contains(&id)
         });
         let left = ours.len();
         let turn = |entry: &Entry| turn(state.unsent.get(&save_id(&entry.id)));
@@ -794,6 +809,17 @@ fn seen(save: &Save, after: u64, fate: Fate) -> There {
         after,
         fate,
     }
+}
+
+/// The saves of the server that this app reads, as far as it knows.
+fn can_be_read(state: &State) -> impl Iterator<Item = &There> {
+    let can_be = |there: &&There| match &there.fate {
+        Fate::Passed { .. } => false,
+        Fate::Failed(failed) => !failed.is_late(),
+        _ => true,
+    };
+    let listed = state.there.values().filter(|there| there.listed);
+    listed.filter(can_be)
 }
 
 /// The entry that holds a save of the server.

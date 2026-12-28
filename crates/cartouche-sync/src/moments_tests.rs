@@ -32,6 +32,10 @@ struct Inner {
     /// Only when one is sent.
     adds_no_moment: Option<SourceError>,
     refuses_saves: Option<SourceError>,
+    /// Only when one is fetched.
+    breaks_moments: Option<SourceError>,
+    /// How many saves were there each time the snapshots were asked for.
+    listed_after: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -50,6 +54,7 @@ impl Server {
             size: bytes.len() as u64,
             origin: Some("A handheld".into()),
             emulator: None,
+            core: None,
             file_name: name.into(),
         }
     }
@@ -101,7 +106,9 @@ impl Source for Server {
         Ok(save)
     }
     fn moments(&self, _: &Key) -> Result<Vec<Save>, SourceError> {
-        let inner = self.inner();
+        let mut inner = self.inner();
+        let saves = inner.saves.len();
+        inner.listed_after.push(saves);
         match &inner.refuses_moments {
             Some(error) => Err(error.clone()),
             None => Ok(inner.moments.iter().map(|(s, _)| s.clone()).collect()),
@@ -110,7 +117,8 @@ impl Source for Server {
     fn moment(&self, _: &Key, key: &SaveKey) -> Result<Vec<u8>, SourceError> {
         let mut inner = self.inner();
         inner.asked.push("moment");
-        if let Some(error) = &inner.refuses_moments {
+        let error = inner.refuses_moments.as_ref();
+        if let Some(error) = error.or(inner.breaks_moments.as_ref()) {
             return Err(error.clone());
         }
         let found = inner.moments.iter().find(|(save, _)| save.key == *key);
@@ -208,6 +216,14 @@ impl Device {
         // What the files hold gets its entry when a game starts.
         self.start(None).leave().unwrap();
         later();
+    }
+
+    /// The player already said from where the game goes on.
+    fn has_answered(&self) {
+        let folder = self.folder.path().join("sync");
+        std::fs::create_dir_all(&folder).unwrap();
+        let answers = br#"{"stayed":[],"first":"Stayed"}"#;
+        std::fs::write(folder.join("answers.json"), answers).unwrap();
     }
 
     fn shares(&self, server: &Server) -> Done {
@@ -388,6 +404,7 @@ fn a_moment_the_server_refuses_holds_back_no_save() {
         SourceError::Unsupported,
     ] {
         let (server, device) = (Server::default(), Device::new());
+        device.has_answered();
         server.inner().refuses_moments = Some(error.clone());
         for n in 1..=4 {
             device.saves(&save(n));
@@ -769,4 +786,385 @@ fn a_moment_the_server_calls_something_else_is_still_refused() {
     server.inner().moments[0].0.key = SaveKey::of(&["another name"]);
     device.shares(&server);
     assert!(!device.offers_a_moment());
+}
+
+// The saves go first.
+
+#[test]
+fn a_save_that_waits_leaves_before_the_moments_are_asked_for() {
+    let _one = one_at_a_time();
+    for has_answered in [false, true] {
+        let (server, device) = (Server::default(), Device::new());
+        if has_answered {
+            device.has_answered();
+        } else {
+            // It is alone with its server: there was never anything to answer.
+            device.saves(&save(1));
+            device.shares(&server);
+        }
+        device.saves(&save(2));
+        server.inner().listed_after.clear();
+        device.shares(&server);
+        let all = server.inner().saves.len();
+        assert_eq!(server.inner().listed_after, [all], "{has_answered}");
+        assert_eq!(server.asked("send save"), all);
+    }
+}
+
+#[test]
+fn a_save_made_while_a_moment_comes_or_goes_does_not_wait_for_the_others() {
+    let _one = one_at_a_time();
+    // While one comes.
+    let (server, device) = (Server::default(), Device::new());
+    device.has_answered();
+    device.saves(&save(1));
+    device.shares(&server);
+    let later = SystemTime::now() + Duration::from_secs(60);
+    server.has_moment("a.state", later, &state_of_another_app(9, &save(1)));
+    server.inner().asked.clear();
+    let saves = std::cell::Cell::new(false);
+    let sync = device.sync();
+    let game_saves = || {
+        if sync.status().doing == Doing::Receiving(1) && !saves.replace(true) {
+            device.saves(&save(2));
+        }
+    };
+    sync.run(&server, &game(), &game_saves).unwrap();
+    assert_eq!(server.inner().asked[..2], ["moment", "send save"]);
+
+    // While two leave.
+    let (server, device) = (Server::default(), Device::new());
+    device.has_answered();
+    let session = device.start(None);
+    for _ in 0..2 {
+        session.snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    session.leave().unwrap();
+    let saves = std::cell::Cell::new(false);
+    let sync = device.sync();
+    let game_saves = || {
+        if matches!(sync.status().doing, Doing::Sending(_)) && !saves.replace(true) {
+            device.saves(&save(2));
+        }
+    };
+    sync.run(&server, &game(), &game_saves).unwrap();
+    assert_eq!(server.inner().asked[..2], ["send moment", "send save"]);
+}
+
+#[test]
+fn a_save_the_server_refuses_is_not_sent_again_before_each_moment() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    device.has_answered();
+    let session = device.start(None);
+    for _ in 0..3 {
+        session.snapshot().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    session.leave().unwrap();
+    device.shares(&server);
+    device.saves(&save(1));
+    let later = SystemTime::now() + Duration::from_secs(60);
+    for (n, name) in ["a.state", "b.state"].iter().enumerate() {
+        let made = later + Duration::from_secs(n as u64);
+        server.has_moment(name, made, &state_of_another_app(9, &save(1)));
+    }
+    server.inner().asked.clear();
+    server.inner().refuses_saves = Some(SourceError::Refused);
+    let _ = device.sync().run(&server, &game(), &|| ());
+    assert_eq!(server.asked("send save"), 1);
+    assert_eq!(server.asked("moment"), 2);
+}
+
+#[test]
+fn a_save_that_is_here_can_be_offered_while_its_moment_is_still_on_its_way() {
+    let _one = one_at_a_time();
+    let (server, phone, computer) = (Server::default(), Device::new(), Device::new());
+    phone.saves(&save(1));
+    phone.shares(&server);
+    let sync = computer.sync();
+    let seen = std::cell::Cell::new(false);
+    let look = || {
+        let offer = sync.newer().unwrap();
+        if offer.is_some_and(|offer| offer.entry.is_none()) && computer.timeline.list().len() == 1 {
+            // Whoever waited long enough looks for themselves.
+            let offer = computer.offer().unwrap();
+            assert!(!offer.is_moment && offer.entry.is_some());
+            seen.set(true);
+        }
+    };
+    sync.run(&server, &game(), &look).unwrap();
+    assert!(seen.get());
+}
+
+#[test]
+fn a_save_is_not_offered_alone_before_the_moments_are_known() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    device.has_answered();
+    let made = SystemTime::now() + Duration::from_secs(60);
+    server.has_save("a.srm", made, &save(5));
+    server.has_moment("a.state", made, &state_of_another_app(14, &save(5)));
+    // One of its own waits: the moments are asked for after it.
+    device.saves(&save(1));
+    let sync = device.sync();
+    let alone = std::cell::Cell::new(false);
+    let look = || {
+        let offer = sync.newer().unwrap();
+        alone.set(alone.get() | offer.is_some_and(|o| !o.is_moment && o.entry.is_some()));
+    };
+    sync.run(&server, &game(), &look).unwrap();
+    assert!(!alone.get(), "one offer, not two");
+    assert!(device.offers_a_moment());
+}
+
+// The first use, when the server only has a moment.
+
+/// A phone left a game that never saved, and a computer played it from nothing without network.
+fn played_apart() -> (Server, Device, Device) {
+    let (server, phone, computer) = (Server::default(), Device::new(), Device::new());
+    phone.plays(None);
+    phone.shares(&server);
+    computer.saves(&save(1));
+    server.inner().asked.clear();
+    (server, phone, computer)
+}
+
+#[test]
+fn a_moment_alone_on_the_server_is_offered_and_holds_what_was_made_here() {
+    let _one = one_at_a_time();
+    for takes in [false, true] {
+        let (server, _phone, computer) = played_apart();
+        for _ in 0..2 {
+            assert_eq!(computer.shares(&server).sent, 0);
+            let offer = computer.offer().unwrap();
+            assert!(offer.is_moment && offer.is_first && offer.entry.is_some());
+        }
+        assert_eq!(server.inner().asked, ["moment"]);
+        let offer = computer.offer().unwrap();
+        if takes {
+            computer.plays(offer.entry.as_ref());
+            computer.shares(&server);
+            // What was made before never passes for the newest.
+            assert_eq!(server.asked("send save"), 0);
+        } else {
+            computer.sync().stay(&offer).unwrap();
+            computer.shares(&server);
+            assert_eq!(server.asked("send save"), 1);
+        }
+        assert_eq!(computer.offer(), None);
+    }
+}
+
+#[test]
+fn a_moment_is_offered_even_when_it_holds_a_save_that_is_only_here() {
+    let _one = one_at_a_time();
+    // The game writes the same blank save wherever it starts, and the phone was not left since.
+    let (server, phone, computer) = (Server::default(), Device::new(), Device::new());
+    phone.saves(&save(1));
+    phone.shares(&server);
+    server.inner().saves.clear();
+    computer.saves(&save(1));
+    assert_eq!(computer.shares(&server).sent, 0);
+    assert!(computer.offers_a_moment());
+}
+
+#[test]
+fn a_moment_that_is_useless_here_holds_nothing() {
+    let _one = one_at_a_time();
+    let (server, _phone, computer) = played_apart();
+    // It says it is one of ours, and is not.
+    server.inner().moments[0].1 = b"PK\x03\x04 and nothing".to_vec();
+    computer.shares(&server);
+    assert_eq!(server.inner().asked[..2], ["moment", "send save"]);
+    // Nothing proves that this one is of this game.
+    let (server, device) = (Server::default(), Device::new());
+    let state = state_of_another_app(14, &save(1));
+    server.has_moment("a.state", SystemTime::now(), &state);
+    device.saves(&save(1));
+    device.shares(&server);
+    assert_eq!(server.asked("send save"), 1);
+}
+
+#[test]
+fn a_moment_of_another_app_is_not_even_fetched_when_no_save_can_prove_its_game() {
+    let _one = one_at_a_time();
+    let (server, _phone, computer) = played_apart();
+    let later = SystemTime::now() + Duration::from_secs(60);
+    server.has_moment("a.state", later, &state_of_another_app(14, &save(1)));
+    computer.shares(&server);
+    assert_eq!(server.asked("moment"), 1);
+    // The save it holds was made here, and may be the blank one of any game.
+    let ours = server.inner().moments[0].0.id.unwrap().to_string();
+    let offer = computer.offer().unwrap().entry.unwrap();
+    assert_eq!(offer.to_string(), ours);
+}
+
+#[test]
+fn a_moment_that_does_not_open_holds_nothing_any_more() {
+    let _one = one_at_a_time();
+    let (server, _phone, computer) = played_apart();
+    computer.shares(&server);
+    let entry = computer.offer().unwrap().entry.unwrap();
+    computer.sync().does_not_open(&entry).unwrap();
+    assert_eq!(computer.offer(), None);
+    computer.shares(&server);
+    assert_eq!(server.asked("send save"), 1);
+}
+
+#[test]
+fn a_server_that_cannot_say_which_moments_it_has_holds_no_save_for_ever() {
+    let _one = one_at_a_time();
+    for (error, runs) in [
+        (SourceError::Refused, 1),
+        (SourceError::Unsupported, 1),
+        (SourceError::Unavailable, 3),
+        (SourceError::Cut, 3),
+        (SourceError::Offline, 3),
+    ] {
+        // Of all of them, then of one.
+        for is_one in [false, true] {
+            if is_one && runs == 1 {
+                continue;
+            }
+            let (server, _phone, computer) = played_apart();
+            if is_one {
+                server.inner().breaks_moments = Some(error.clone());
+            } else {
+                server.inner().refuses_moments = Some(error.clone());
+            }
+            for run in 1..=runs {
+                assert_eq!(server.asked("send save"), 0, "{error} {is_one}");
+                computer.shares(&server);
+                let sent = usize::from(run == runs);
+                assert_eq!(server.asked("send save"), sent, "{error} {is_one}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_server_that_says_it_again_in_time_loses_no_moment() {
+    let _one = one_at_a_time();
+    let (server, _phone, computer) = played_apart();
+    server.inner().refuses_moments = Some(SourceError::Cut);
+    computer.shares(&server);
+    server.inner().refuses_moments = None;
+    computer.shares(&server);
+    assert_eq!(server.asked("send save"), 0);
+    assert!(computer.offers_a_moment());
+}
+
+// What is judged again, and what is not.
+
+#[test]
+fn a_moment_seen_before_its_save_is_offered_once_the_save_is_there() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    device.has_answered();
+    device.saves(&save(1));
+    device.shares(&server);
+    let made = SystemTime::now() + Duration::from_secs(60);
+    server.has_moment("b.state", made, &state_of_another_app(14, &save(2)));
+    for _ in 0..3 {
+        device.shares(&server);
+        assert_eq!(device.offer(), None);
+        assert_eq!(server.asked("moment"), 1, "it is fetched once");
+    }
+    server.has_save("b.srm", made, &save(2));
+    device.shares(&server);
+    assert!(device.offers_a_moment());
+    assert_eq!(server.asked("moment"), 2);
+}
+
+#[test]
+fn a_moment_of_ours_kept_before_its_save_came_goes_with_it_afterwards() {
+    let _one = one_at_a_time();
+    let (server, phone, computer) = (Server::default(), Device::new(), Device::new());
+    phone.saves(&save(1));
+    phone.shares(&server);
+    let saves = std::mem::take(&mut server.inner().saves);
+    computer.shares(&server);
+    assert!(computer.offers_a_moment());
+    server.inner().saves = saves;
+    computer.shares(&server);
+    assert!(computer.offers_a_moment(), "with its save");
+    assert_eq!(server.asked("moment"), 1);
+}
+
+#[test]
+fn what_the_bytes_say_and_a_save_that_is_known_are_not_judged_again() {
+    let _one = one_at_a_time();
+    for state in [
+        state_of_another_app(9, &save(1)),
+        state_of_another_app(14, &save(1)),
+    ] {
+        let (server, device) = (Server::default(), Device::new());
+        let ago = |seconds| SystemTime::now() - Duration::from_secs(seconds);
+        server.has_save("a.srm", ago(300), &save(1));
+        server.has_save("b.srm", ago(200), &save(2));
+        server.has_moment("c.state", ago(100), &state);
+        device.shares(&server);
+        assert_eq!(server.asked("moment"), 1);
+        server.has_save("c.srm", ago(90), &save(3));
+        device.shares(&server);
+        assert_eq!(server.asked("moment"), 1);
+        assert!(!device.offers_a_moment());
+    }
+}
+
+#[test]
+fn a_moment_the_listing_says_cannot_load_is_not_fetched() {
+    let _one = one_at_a_time();
+    let mib = 1 << 20;
+    for (size, core, is_fetched) in [
+        (7 * mib, None, false),
+        (20 * mib, None, true),
+        (20 * mib, Some(""), true),
+        (20 * mib, Some("melonDS DS"), true),
+        (20 * mib, Some("melondsds_libretro"), true),
+        (20 * mib, Some("DeSmuME"), false),
+    ] {
+        let (server, mut device) = (Server::default(), Device::new());
+        device.plays.emulator = cartouche_emu::pinned(System::Ds);
+        let made = SystemTime::now();
+        server.has_save("a.srm", made, &save(5));
+        server.has_moment("a.state", made, &state_of_another_app(14, &save(5)));
+        {
+            let mut inner = server.inner();
+            let there = &mut inner.moments[0].0;
+            (there.size, there.core) = (size, core.map(str::to_owned));
+        }
+        device.shares(&server);
+        assert_eq!(server.asked("moment"), usize::from(is_fetched), "{core:?}");
+        assert_eq!(device.offers_a_moment(), is_fetched);
+        // It was not refused for good: the server may say better.
+        {
+            let mut inner = server.inner();
+            let there = &mut inner.moments[0].0;
+            (there.size, there.core) = (20 * mib, None);
+        }
+        device.shares(&server);
+        assert!(device.offers_a_moment());
+    }
+}
+
+#[test]
+fn a_moment_that_is_not_what_was_listed_is_not_fetched_again_until_it_changes() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    let made = SystemTime::now();
+    server.has_save("a.srm", made, &save(5));
+    server.has_moment("a.state", made, &state_of_another_app(14, &save(5)));
+    server.inner().breaks_moments = Some(SourceError::WrongFile);
+    for _ in 0..3 {
+        device.shares(&server);
+        assert_eq!(server.asked("moment"), 1);
+        assert!(!device.offers_a_moment(), "the save is");
+    }
+    server.inner().breaks_moments = None;
+    server.inner().moments[0].0.size += 1;
+    device.shares(&server);
+    assert!(device.offers_a_moment());
 }

@@ -1,6 +1,7 @@
 //! The snapshots, which only come and go once the saves have. None of them ever makes a run fail.
 
 use cartouche_core::Moment;
+use cartouche_emu::may_be_of_format;
 use cartouche_library::NewMoment;
 
 use super::*;
@@ -11,9 +12,9 @@ use crate::state::{Known, Snapshot};
 const TOGETHER: u64 = 10 * 60;
 
 /// What a snapshot of the server has to be, to be offered.
-struct Wanted {
+pub(super) struct Wanted {
     /// The sha256 of the save it must hold: with another one it would take the player back behind
-    /// that save. `None`: there is no save at all.
+    /// that save. `None`: there is no save to go behind, and any will do.
     save: Option<String>,
     /// Not older than this, in seconds since 1970.
     since: u64,
@@ -53,13 +54,21 @@ impl Sync {
         save: Option<Newer>,
         answers: &Answers,
     ) -> Result<Option<Newer>, Error> {
+        if let Some(save) = &save
+            && lock(&self.now).is_unlisted
+        {
+            // One of them may go with it, and two offers in a row would be one too many.
+            return Ok(Some(Newer {
+                entry: None,
+                ..save.clone()
+            }));
+        }
         let Some(wanted) = self.wanted(save.as_ref(), answers)? else {
             return Ok(save);
         };
         let here = self.best(&wanted, answers);
         let coming = self.coming(&wanted, answers, here.as_ref().map(|(_, made)| *made));
         let (key, entry) = match (&coming, here) {
-            // Two offers in a row would be one too many.
             (Some(key), _) => (*key, None),
             (None, Some((key, _))) => (key, self.entry_of(&key)),
             (None, None) => return Ok(save),
@@ -93,6 +102,9 @@ impl Sync {
                 has_unread: save.has_unread,
             }));
         }
+        if let Some(first) = self.first_moment(answers) {
+            return Ok(Some(first));
+        }
         let current = self.timeline.current_save()?;
         let current = current.as_ref().and_then(find);
         if current.is_none() {
@@ -100,9 +112,6 @@ impl Sync {
             if has_saved || self.timeline.has_save()? {
                 // Not known yet, or lost: nothing can be compared with it.
                 return Ok(None);
-            }
-            if answers.first.is_none() {
-                return Ok(self.first_moment());
             }
         }
         let ours = || entries.iter().filter(|entry| entry.from.is_none());
@@ -125,12 +134,29 @@ impl Sync {
         }))
     }
 
-    /// As for the saves: until the first answer it is the newest of the server, whatever is here,
-    /// unless that one was made here.
-    fn first_moment(&self) -> Option<Wanted> {
+    /// Until the first answer, a snapshot is offered as a save would be when the server has no save:
+    /// the newest there, whatever is here, unless that one was made here.
+    pub(super) fn first_moment(&self, answers: &Answers) -> Option<Wanted> {
+        if answers.first.is_some() || self.plays.is_none() {
+            return None;
+        }
+        let coming = lock(&self.now).coming.clone();
         let state = lock(&self.state);
-        let listed = state.moments.there.values().filter(|there| there.listed);
-        let newest = listed.max_by_key(|there| there.made)?;
+        if can_be_read(&state).next().is_some() {
+            return None;
+        }
+        let refused = self.refused(&state, answers);
+        let may_open = |(key, there): &(&SaveKey, &Snapshot)| match &there.known {
+            Known::Ours => true,
+            _ if refused.stayed.contains(&(**key, there.made)) => false,
+            Known::Here { entry, .. } => !refused.entries.contains(entry),
+            Known::Failed(failed) => there.says_its_game && !failed.is_late(),
+            _ => there.says_its_game && coming.contains(key),
+        };
+        let listed = state.moments.there.iter().filter(|(_, there)| there.listed);
+        let (_, newest) = listed
+            .filter(may_open)
+            .max_by_key(|(_, there)| there.made)?;
         (newest.known != Known::Ours).then_some(Wanted {
             save: None,
             since: 0,
@@ -138,6 +164,28 @@ impl Sync {
             is_first: true,
             has_unread: unread(&state).is_some(),
         })
+    }
+
+    /// Whether the server may have a snapshot nobody here heard of, which would hold what was made
+    /// here. Once anything left from here, it is too late to ask: the saves of a player who has one
+    /// device would wait each time.
+    pub(super) fn may_have_a_moment(&self) -> bool {
+        let state = lock(&self.state);
+        let is_unknown = match &state.moments.silent {
+            Some(failed) => !failed.is_late(),
+            None => lock(&self.now).is_unlisted,
+        };
+        is_unknown && state.sent.is_empty() && state.moments.sent.is_empty()
+    }
+
+    /// The saves the server has, as far as they are known here: a snapshot that went with none of
+    /// them is judged again once they are others.
+    fn saves_there(&self) -> String {
+        let entries = self.entries();
+        let state = lock(&self.state);
+        let mut saves: Vec<_> = there_now(&state, &entries).into_iter().collect();
+        saves.sort_unstable();
+        hexadecimal(&Sha256::digest(saves.concat()))
     }
 
     fn refused<'a>(&self, state: &State, answers: &'a Answers) -> Refused<'a> {
@@ -168,7 +216,7 @@ impl Sync {
         let refused = self.refused(&state, answers);
         let fits = |(key, there): &(&SaveKey, &Snapshot)| match &there.known {
             Known::Here { entry, save } => {
-                *save == wanted.save
+                (wanted.save.is_none() || *save == wanted.save)
                     && here.contains(entry)
                     && !refused.entries.contains(entry)
                     && wanted.is_in_time(key, there, &refused)
@@ -184,10 +232,12 @@ impl Sync {
     /// The newest that this run may still fetch, when it is newer than the one there is.
     fn coming(&self, wanted: &Wanted, answers: &Answers, than: Option<u64>) -> Option<SaveKey> {
         let coming = lock(&self.now).coming.clone();
+        let saves = self.saves_there();
         let state = lock(&self.state);
         let refused = self.refused(&state, answers);
         let fits = |(key, there): &(&SaveKey, &Snapshot)| {
             coming.contains(key)
+                && there.may_go_with(wanted.save.as_ref(), &saves)
                 && than.is_none_or(|than| there.made > than)
                 && wanted.is_in_time(key, there, &refused)
         };
@@ -211,7 +261,7 @@ impl Sync {
         let answers = Answers::read(&self.answers);
         // As for the saves: see `is_held`.
         let after = match answers.first {
-            None if self.newer()?.is_some() => return Ok(None),
+            None if self.is_held()? || self.newer()?.is_some() => return Ok(None),
             None | Some(First::Stayed) => 0,
             Some(First::Took(after)) => after,
         };
@@ -278,18 +328,48 @@ impl Wanted {
     }
 }
 
+impl Snapshot {
+    /// Whether it is worth fetching, for the game to go on from this save.
+    fn may_go_with(&self, wanted: Option<&String>, saves: &str) -> bool {
+        match (&self.known, wanted) {
+            // Nothing else would prove that it is of this game.
+            (_, None) => self.says_its_game,
+            (Known::Unfit { save: Some(save) }, Some(wanted)) => save == wanted,
+            (Known::Unfit { save: None }, _) => self.saves != saves,
+            _ => true,
+        }
+    }
+}
+
 impl Run<'_> {
-    /// Asks what the server has, before the saves come: they are not offered alone when a snapshot
-    /// may come with them.
+    /// Asks what the server has, once.
     pub(super) fn list_moments(&mut self) -> Result<(), Error> {
+        if !lock(&self.sync.now).is_unlisted {
+            return Ok(());
+        }
+        let done = match self.source.moments(self.game) {
+            Ok(moments) => self.know(moments),
+            Err(error) => self.is_silent(error),
+        };
+        lock(&self.sync.now).is_unlisted = false;
+        done
+    }
+
+    fn is_silent(&mut self, error: SourceError) -> Result<(), Error> {
+        let may_pass = may_pass(&error);
+        let why = error.to_string();
+        signed_out(error)?;
+        self.change(|state| {
+            let silent = &mut state.moments.silent;
+            *silent = Some(Failed::after(silent.as_ref(), !may_pass, why));
+        })
+    }
+
+    fn know(&mut self, moments: Vec<Save>) -> Result<(), Error> {
         let Some(plays) = &self.sync.plays else {
             return Ok(());
         };
         let emulator = named(&plays.emulator);
-        let moments = match self.source.moments(self.game) {
-            Ok(moments) => moments,
-            Err(error) => return signed_out(error),
-        };
         let after = newest_order(&self.sync.timeline);
         let entries: Vec<Entry> = self.sync.all_entries().collect();
         let ours = |id: &SaveId| {
@@ -298,21 +378,21 @@ impl Run<'_> {
         };
         let has = |id: &SaveId| entries.iter().any(|entry| save_id(&entry.id) == *id);
         self.change(|state| {
+            state.moments.silent = None;
             for there in state.moments.there.values_mut() {
                 there.listed = false;
             }
             for moment in &moments {
-                let seen = |known| Snapshot {
-                    from: origin(moment),
-                    made: seconds(moment.made),
-                    listed: true,
-                    after,
-                    known,
-                };
+                let seen = |known| seen_moment(moment, after, known);
                 let there = state.moments.there.entry(moment.key);
                 let there = there.or_insert_with(|| seen(Known::Nothing));
-                if there.made != seconds(moment.made) {
-                    *there = seen(there.known.clone());
+                if (there.made, there.size) != (seconds(moment.made), moment.size) {
+                    let (known, saves) = (there.known.clone(), there.saves.clone());
+                    *there = seen(known);
+                    there.saves = saves;
+                    if matches!(there.known, Known::Failed(_)) {
+                        there.known = Known::Nothing;
+                    }
                 }
                 there.listed = true;
                 if let Some(id) = moment.id.filter(ours) {
@@ -321,7 +401,7 @@ impl Run<'_> {
                     state.moments.sent.insert(id);
                 }
                 let is_done = match &there.known {
-                    Known::Nothing => true,
+                    Known::Nothing | Known::Failed(_) | Known::Unfit { .. } => true,
                     Known::Useless { emulator: then, .. } => *then == emulator,
                     Known::Here { entry, .. } => has(entry),
                     Known::Ours => true,
@@ -333,16 +413,32 @@ impl Run<'_> {
         })?;
         let coming = {
             let state = lock(&self.sync.state);
-            let is_new = |moment: &&Save| {
+            let may_come = |moment: &&Save| {
                 let there = state.moments.there.get(&moment.key);
-                there.is_some_and(|there| there.known == Known::Nothing)
+                let is_open = there.is_some_and(|there| match &there.known {
+                    Known::Nothing | Known::Unfit { .. } => true,
+                    Known::Failed(failed) => !failed.is_late(),
+                    _ => false,
+                });
+                is_open && self.may_load(moment)
             };
-            let new = moments.iter().filter(is_new);
-            new.map(|moment| moment.key).collect()
+            let coming = moments.iter().filter(may_come);
+            coming.map(|moment| moment.key).collect()
         };
         lock(&self.sync.now).coming = coming;
         self.moments = Some(moments);
         Ok(())
+    }
+
+    /// What the list says is enough to leave most of those of other emulators where they are. The
+    /// next list may say better: nothing is noted.
+    fn may_load(&self, moment: &Save) -> bool {
+        let Some(plays) = &self.sync.plays else {
+            return false;
+        };
+        let (system, core) = (self.sync.timeline.system(), moment.core.as_deref());
+        // What this app sends is compressed, and says what made it once it is here.
+        moment.id.is_some() || may_be_of_format(&plays.emulator, system, moment.size, core)
     }
 
     /// Fetches the newest one that may be offered. The others stay where they are: each is as large as
@@ -351,28 +447,78 @@ impl Run<'_> {
         let Some(moments) = self.moments.take() else {
             return Ok(());
         };
-        while let Some(moment) = self.next_moment(&moments)? {
+        self.join_saves()?;
+        loop {
+            // The game may be saving meanwhile, and each of these takes its time.
+            self.send(done)?;
+            let Some(moment) = self.next_moment(&moments)? else {
+                break;
+            };
             self.now(Doing::Receiving(1));
+            let mut is_over = false;
             let known = match self.source.moment(self.game, &moment.key) {
-                Ok(bytes) => Some(self.keep_moment(moment, bytes, done)?),
-                Err(error @ SourceError::TooLarge) => Some(self.useless(error.to_string())),
-                Err(SourceError::Offline | SourceError::Cut | SourceError::Unavailable) => break,
+                Ok(bytes) => self.keep_moment(moment, bytes, done)?,
+                Err(error @ SourceError::TooLarge) => self.useless(error.to_string()),
                 Err(error) => {
+                    is_over = may_pass(&error);
+                    let is_wrong = matches!(error, SourceError::WrongFile | SourceError::NotFound);
+                    let why = error.to_string();
                     signed_out(error)?;
-                    None
+                    let state = lock(&self.sync.state);
+                    let there = state.moments.there.get(&moment.key);
+                    let before = there.and_then(|there| match &there.known {
+                        Known::Failed(failed) => Some(failed),
+                        _ => None,
+                    });
+                    Known::Failed(Failed::after(before, is_wrong, why))
                 }
             };
-            if let Some(known) = known {
-                self.change(|state| {
-                    if let Some(there) = state.moments.there.get_mut(&moment.key) {
-                        there.known = known;
-                    }
-                })?;
-            }
+            let saves = self.sync.saves_there();
+            self.change(|state| {
+                if let Some(there) = state.moments.there.get_mut(&moment.key) {
+                    (there.known, there.saves) = (known, saves);
+                }
+            })?;
             lock(&self.sync.now).coming.remove(&moment.key);
+            if is_over {
+                break;
+            }
         }
         lock(&self.sync.now).coming.clear();
         self.moments = Some(moments);
+        Ok(())
+    }
+
+    /// A snapshot that came before any save may hold one that is here since.
+    fn join_saves(&mut self) -> Result<(), Error> {
+        let saves = self.sync.saves_there();
+        let alone: Vec<_> = {
+            let state = lock(&self.sync.state);
+            let there = state
+                .moments
+                .there
+                .iter()
+                .filter(|(_, it)| it.saves != saves);
+            let alone = there.filter_map(|(key, there)| match &there.known {
+                Known::Here { entry, save: None } => Some((*key, *entry)),
+                _ => None,
+            });
+            alone.collect()
+        };
+        let entries = self.sync.entries();
+        for (key, entry) in alone {
+            let held = entry_id(&entry).and_then(|id| self.sync.timeline.save_with(&id));
+            let held = entries
+                .iter()
+                .find(|entry| Some(&entry.id) == held.as_ref());
+            let save = held.map(|held| held.sha256.clone());
+            self.change(|state| {
+                if let Some(there) = state.moments.there.get_mut(&key) {
+                    there.known = Known::Here { entry, save };
+                    there.saves = saves.clone();
+                }
+            })?;
+        }
         Ok(())
     }
 
@@ -382,14 +528,6 @@ impl Run<'_> {
         let Some(wanted) = self.sync.wanted(save.as_ref(), &answers)? else {
             return Ok(None);
         };
-        if wanted.save.is_none() {
-            // Only a save in it proves the game of one another app made.
-            let mut now = lock(&self.sync.now);
-            let others = moments.iter().filter(|moment| moment.id.is_none());
-            for moment in others {
-                now.coming.remove(&moment.key);
-            }
-        }
         let here = self.sync.best(&wanted, &answers).map(|(_, made)| made);
         let next = self.sync.coming(&wanted, &answers, here);
         Ok(next.and_then(|next| moments.iter().find(|moment| moment.key == next)))
@@ -417,14 +555,13 @@ impl Run<'_> {
         let answers = Answers::read(&self.sync.answers);
         let newer = self.sync.newer_save(&answers)?;
         let wanted = self.sync.wanted(newer.as_ref(), &answers)?;
-        if wanted.is_none_or(|wanted| wanted.save != save) {
-            return Ok(self.useless("it does not go with the newest save".into()));
+        if wanted.is_none_or(|wanted| wanted.save.is_some() && wanted.save != save) {
+            return Ok(Known::Unfit { save });
         }
         let id = match moment.id() {
             Some(id) => id.clone(),
-            None if save.is_none() => {
-                return Ok(self.useless("nothing says it is of this game".into()));
-            }
+            // Nothing says that it is of this game.
+            None if save.is_none() => return Ok(Known::Unfit { save }),
             None => id_of(&moment.sha256(), there.made),
         };
         timeline.receive_moment(&moment, id.clone(), origin(there), there.made)?;
@@ -448,7 +585,11 @@ impl Run<'_> {
         if self.moments.is_none() {
             return Ok(());
         }
-        while let Some((entry, left)) = self.sync.moment_to_send()? {
+        loop {
+            self.send(done)?;
+            let Some((entry, left)) = self.sync.moment_to_send()? else {
+                break;
+            };
             self.now(Doing::Sending(left));
             let id = save_id(&entry.id);
             let bytes = match self.sync.timeline.file_of(&entry.id) {
@@ -472,20 +613,17 @@ impl Run<'_> {
                     self.change(|state| {
                         state.moments.sent.insert(id);
                         state.moments.unsent.remove(&id);
-                        let ours = Snapshot {
-                            from: origin(&moment),
-                            made: seconds(moment.made),
-                            listed: true,
-                            after,
-                            known: Known::Ours,
-                        };
+                        let ours = seen_moment(&moment, after, Known::Ours);
                         state.moments.there.insert(moment.key, ours);
                     })?;
                 }
                 Err(
                     error @ (SourceError::Refused | SourceError::Conflict | SourceError::TooLarge),
                 ) => self.unsent_moment(id, true, error.to_string())?,
-                Err(error @ (SourceError::Unavailable | SourceError::Nonsense(_))) => {
+                Err(
+                    error
+                    @ (SourceError::Cut | SourceError::Unavailable | SourceError::Nonsense(_)),
+                ) => {
                     // It may be this one that breaks something.
                     self.unsent_moment(id, false, error.to_string())?;
                     break;
@@ -506,6 +644,27 @@ impl Run<'_> {
             unsent.insert(id, next);
         })
     }
+}
+
+fn seen_moment(moment: &Save, after: u64, known: Known) -> Snapshot {
+    Snapshot {
+        from: origin(moment),
+        made: seconds(moment.made),
+        size: moment.size,
+        listed: true,
+        after,
+        says_its_game: moment.id.is_some(),
+        known,
+        saves: String::new(),
+    }
+}
+
+/// Whether the same request may well do better another time.
+fn may_pass(error: &SourceError) -> bool {
+    matches!(
+        error,
+        SourceError::Offline | SourceError::Cut | SourceError::Unavailable
+    )
 }
 
 fn named(emulator: &cartouche_emu::Emulator) -> String {

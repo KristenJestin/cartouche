@@ -17,18 +17,23 @@
 //! **The snapshots** load in one version of one emulator only, but there they go on from the exact
 //! moment. Those that leave are where the player last left the game, and those they asked for: after
 //! every save, never while the game runs in front of them, and none before the save it goes with. A
-//! snapshot the server refuses changes nothing for the saves.
+//! snapshot the server refuses changes nothing for the saves. Nor does a slow one: a save that may
+//! leave goes before the server is even asked which snapshots it has, and before each of them.
 //!
 //! Of those that are there, one is offered in place of a save only when its bytes say that it loads
 //! here, and *hold that save*: a snapshot brings the game's memory of that time, so that any other one
 //! would take the player back behind their save. When there is no newer save, it has to hold the one
 //! the game is at, and be later than all that was made here. No other is kept, and most are never
-//! fetched. Should it not open all the same ([`Sync::does_not_open`]), its save is offered.
+//! fetched: what the list says is enough to tell many of those of other emulators. One whose bytes
+//! cannot load is never fetched again, one that only goes with no save known here is, once that
+//! changes. Should it not open all the same ([`Sync::does_not_open`]), its save is offered.
 //!
 //! **Before the first answer** nothing leaves while the server has a save that can be offered: a
 //! game opened here from nothing may have saved by itself, and would pass for the newest on the
 //! other devices. It leaves once the player stays with it; once they went to the save of the server
-//! instead, it leaves with the next save the game makes.
+//! instead, it leaves with the next save the game makes. When the server has no save, a snapshot
+//! that loads here is offered and holds in the same way. So a device from which nothing ever left
+//! waits to know which there are, or for the third time the server cannot say.
 //!
 //! **What waits** is not a list of its own, which could be lost: it is every such entry of the
 //! timeline that was not sent yet. The file kept beside only remembers what was done. Without it

@@ -81,6 +81,28 @@ pub fn pinned(system: System) -> Emulator {
     }
 }
 
+/// Whether what another app calls a state may be of the very format this emulator writes, from what is
+/// said of it before it is fetched: its size, and the core that wrote it, if anything says which.
+/// Only a sure no is a no.
+pub fn may_be_of_format(
+    emulator: &Emulator,
+    system: System,
+    size: u64,
+    core: Option<&str>,
+) -> bool {
+    // Nothing is known of the sizes of another.
+    if *emulator != pinned(system) {
+        return true;
+    }
+    let (least, ours) = match system {
+        System::Gba => (MGBA_CONSOLE as u64, "mgba"),
+        // Format 14.0 has all the memory a DSi would have, used or not.
+        System::Ds => (16 << 20, "melonds"),
+    };
+    let core = core.unwrap_or_default().to_lowercase();
+    size > least && (core.trim().is_empty() || core.contains(ours))
+}
+
 /// Whether bytes that another app calls a state are of the very format the pinned emulator writes.
 /// They say nothing of the game: melonDS loads the state of another one halfway, without a word.
 pub fn is_of_pinned_format(system: System, data: &[u8]) -> bool {
@@ -126,6 +148,28 @@ mod tests {
         for other in [gba(0x0100_000a, 0x61010), gba(0x0100_000b, 64)] {
             assert!(!is_of_pinned_format(System::Gba, &other));
         }
+    }
+
+    #[test]
+    fn only_what_surely_cannot_load_is_told_from_what_is_said_of_it() {
+        let (gba, ds) = (pinned(System::Gba), pinned(System::Ds));
+        let mb = 1_000_000;
+        for (system, size, core, may_be) in [
+            (System::Ds, 19_744_142, None, true),
+            (System::Ds, 19_744_142, Some(" "), true),
+            (System::Ds, 19_744_142, Some("melonDS"), true),
+            (System::Ds, 19_744_142, Some("DeSmuME"), false),
+            (System::Ds, 7 * mb, None, false),
+            (System::Gba, 528_448, Some("mGBA"), true),
+            (System::Gba, 528_448, Some("gpSP"), false),
+            (System::Gba, 300_000, None, false),
+        ] {
+            let ours = if system == System::Ds { &ds } else { &gba };
+            let is = may_be_of_format(ours, system, size, core);
+            assert_eq!(is, may_be, "{size} {core:?}");
+        }
+        // The pinned one of the other console is another emulator.
+        assert!(may_be_of_format(&gba, System::Ds, 1, Some("anything")));
     }
 
     #[test]

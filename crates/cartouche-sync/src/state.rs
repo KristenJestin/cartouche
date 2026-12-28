@@ -34,6 +34,8 @@ pub struct Moments {
     pub sent: BTreeSet<SaveId>,
     /// Those the server refused.
     pub unsent: BTreeMap<SaveId, Failed>,
+    /// Why the server did not say which it has, since it last did.
+    pub silent: Option<Failed>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,11 +43,17 @@ pub struct Snapshot {
     pub from: String,
     /// In seconds since 1970.
     pub made: u64,
+    pub size: u64,
     /// Whether the last list still had it.
     pub listed: bool,
     /// The place of the newest entry here when it was first seen with that time.
     pub after: u64,
+    /// Whether this app made it: it says itself of which game it is. Only a save in it proves that of
+    /// another app's.
+    pub says_its_game: bool,
     pub known: Known,
+    /// A digest of the saves the server had when that was found out.
+    pub saves: String,
 }
 
 /// What is known of a snapshot of the server.
@@ -53,8 +61,17 @@ pub struct Snapshot {
 pub enum Known {
     /// It was not fetched: only one that may be offered is.
     Nothing,
-    /// It is of no use to this version of this emulator, and why.
+    /// It could not be fetched. Three times, or when it is not what was listed, it is left alone
+    /// until it changes.
+    Failed(Failed),
+    /// Its bytes are of no use to this version of this emulator, and why.
     Useless { why: String, emulator: String },
+    /// It went with none of the saves that were known then, or with another than the newest: that may
+    /// change.
+    Unfit {
+        /// The sha256 of the save it holds, among those that were known.
+        save: Option<String>,
+    },
     Here {
         entry: SaveId,
         /// The sha256 of the save it goes with. `None`: the game had none.

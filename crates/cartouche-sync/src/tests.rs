@@ -123,6 +123,7 @@ impl Server {
                 size: bytes.len() as u64,
                 origin: Some("A handheld".into()),
                 emulator: Some("melonDS".into()),
+                core: None,
                 file_name: name.into(),
             },
             bytes: bytes.to_vec(),
@@ -191,6 +192,7 @@ impl Source for Server {
             size: new.bytes.len() as u64,
             origin: Some("Another Cartouche".into()),
             emulator: None,
+            core: None,
             file_name: "sent.sav".into(),
         };
         inner.saves.push(There {

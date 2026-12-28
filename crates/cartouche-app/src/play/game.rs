@@ -451,7 +451,7 @@ fn open(what: Start, folders: &Folders) -> Result<Opened, Error> {
 /// How long the server is waited for where the game has no save of its own.
 const LOOKING: Duration = Duration::from_secs(5);
 /// The same, once it is known that the server has a save, which is on its way.
-const COMING: Duration = Duration::from_secs(20);
+const COMING: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 20 });
 /// A quick answer makes no screen flash by.
 const AT_ONCE: Duration = Duration::from_millis(250);
 /// How often it is looked at whether the server answered.
@@ -487,12 +487,13 @@ impl Opened {
         let start = Instant::now();
         let (mut is_paused, mut is_said) = (false, false);
         let mut waits = is_shared && may_wait;
-        loop {
+        let is_too_long = loop {
             // In this order: an offer comes before the end of the run that found it.
             let limit = if share.is_coming() { COMING } else { LOOKING };
-            waits &= share.ended() == before && start.elapsed() < limit;
+            let is_too_long = waits && start.elapsed() >= limit;
+            waits &= share.ended() == before && !is_too_long;
             if share.offer().is_some() || !waits {
-                break;
+                break is_too_long;
             }
             if !is_said && start.elapsed() >= AT_ONCE {
                 is_said = true;
@@ -504,9 +505,11 @@ impl Opened {
                 Ok(Order::Without) => waits = false,
                 Ok(order) => is_paused = waits_after(&order, is_paused),
             }
-        }
+        };
+        // The save may be here, and only wait for the moment that goes with it.
+        let here = || is_too_long.then(|| share.here(&self.lent)).flatten();
         // It may have come with the player's own answer: they would not wait, and it is said later.
-        let Some(newer) = share.offer() else {
+        let Some(newer) = share.offer().or_else(here) else {
             say(Step::Starting);
             return Some((None, is_paused));
         };
@@ -577,20 +580,39 @@ fn start(
             Err(error) => error,
         };
         // Anywhere else would not be what the player asked for. But a moment of the server that was
-        // offered took the place of its save, which opens in any version of any emulator.
-        let was_offered = opened.from.is_none();
-        let save = timeline.save_with(&chosen).filter(|_| was_offered);
-        let save = save.ok_or(error)?;
-        let session = start(Some(&save))?;
+        // offered took the place of its save, which opens in any version of any emulator, or of
+        // nothing when it has none.
+        let is_chosen = |listed: &Listed| match listed {
+            Listed::Entry(entry) => entry.id == chosen && entry.kind == Kind::Snapshot,
+            Listed::Unreadable { .. } => false,
+        };
+        if opened.from.is_some() || !timeline.list().iter().any(is_chosen) {
+            return Err(error);
+        }
+        let started = match timeline.save_with(&chosen) {
+            Some(save) => Started {
+                session: start(Some(&save))?,
+                chosen: Some(save),
+                elsewhere: true,
+            },
+            None => Started {
+                elsewhere: true,
+                ..start_where_left(timeline, start)?
+            },
+        };
+        // Not before: when nothing opens, it is not the moment's fault.
         if let Some(share) = &opened.share {
             share.does_not_open(&opened.lent, &chosen);
         }
-        return Ok(Started {
-            session,
-            chosen: Some(save),
-            elsewhere: true,
-        });
+        return Ok(started);
     }
+    start_where_left(timeline, start)
+}
+
+fn start_where_left(
+    timeline: &Timeline,
+    start: impl Fn(Option<&EntryId>) -> Result<Session, Error>,
+) -> Result<Started, Error> {
     // Another version of the emulator may refuse where the game was left: its save remains.
     let left = left(timeline);
     if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {

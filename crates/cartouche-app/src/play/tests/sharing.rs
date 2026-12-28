@@ -1360,6 +1360,91 @@ fn a_moment_that_does_not_open_over_the_game_changes_nothing_and_its_save_is_off
     phone.until("the save is there", |phone| phone.save() == Some(there(1)));
 }
 
+/// The file of a moment of ours, whose state is not one the emulator opens.
+fn that_does_not_open(file: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    use std::io::{Cursor, Read, Write};
+    let mut from = zip::ZipArchive::new(Cursor::new(file)).unwrap();
+    let mut header = String::new();
+    let mut entry = from.by_name("entry.txt").unwrap();
+    entry.read_to_string(&mut header).unwrap();
+    let state = b"not a state";
+    let sha256 = sha2::Sha256::digest(state);
+    let sha256: String = sha256.iter().map(|byte| format!("{byte:02x}")).collect();
+    let lines = header.lines().map(|line| match line.split_once('=') {
+        Some(("sha256", _)) => format!("sha256={sha256}\n"),
+        Some(("size", _)) => format!("size={}\n", state.len()),
+        _ => format!("{line}\n"),
+    });
+    let header: String = lines.collect();
+    let mut to = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in [
+        ("entry.txt", header.as_bytes()),
+        ("snapshot.state", &state[..]),
+    ] {
+        to.start_file(name, options).unwrap();
+        to.write_all(bytes).unwrap();
+    }
+    to.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_moment_without_a_save_that_does_not_open_gives_way_to_a_start_and_is_not_offered_again() {
+    let server = server_with(DS);
+    // Left without ever saving.
+    let mut phone = Device::of(&server, "other-device").opens(DS);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.leaves();
+    drop(phone);
+    {
+        let mut state = server.state();
+        let (listed, bytes) = &mut state.states[0];
+        *bytes = that_does_not_open(bytes);
+        listed["file_size_bytes"] = json!(bytes.len());
+    }
+    let mut phone = Device::of(&server, "phone").opens(DS);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows(ON_THE_MOMENT));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE));
+    phone.leaves();
+    phone.screen.click("resume");
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "it would fail each time");
+}
+
+#[test]
+fn a_save_that_is_here_is_offered_when_its_moment_takes_too_long() {
+    let server = server_with(DS);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    server.has_state(4, 7, "Comet Drift.state", &state_of_another_app(&there(1)));
+    let is_over = Arc::new(AtomicBool::new(false));
+    let seen = is_over.clone();
+    server.instead(move |request| {
+        let is_it = request.path.contains("/states/");
+        while is_it && !seen.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    });
+    let mut phone = Device::of(&server, "phone").opens(DS);
+    phone.opens_the_game();
+    phone.until("it says that it looks", |phone| phone.shows(WITHOUT));
+    phone.is_offered();
+    assert!(!phone.play().unwrap().has_started());
+    assert!(phone.shows(ON_ITS_TITLE));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert_eq!(phone.save(), Some(there(1)));
+    is_over.store(true, Ordering::SeqCst);
+}
+
 #[test]
 fn a_moment_of_another_emulator_is_never_offered() {
     let server = server_with(DS);

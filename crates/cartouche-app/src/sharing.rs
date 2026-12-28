@@ -126,6 +126,13 @@ impl Share {
         self.games.state().shared.get(&self.key)?.offer.clone()
     }
 
+    /// What could be offered now, without waiting for what is still on its way.
+    pub fn here(&self, lent: &Lent) -> Option<Newer> {
+        let (sync, ..) = self.games.sync(&self.key, lent)?;
+        let newer = sync.newer().ok().flatten();
+        newer.filter(|newer| newer.entry.is_some())
+    }
+
     /// Whether a save to offer is known to be on its way.
     pub fn is_coming(&self) -> bool {
         let state = self.games.state();

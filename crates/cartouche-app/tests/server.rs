@@ -408,6 +408,33 @@ fn a_game_tapped_while_signed_out_says_to_sign_in_first() {
 }
 
 #[test]
+fn the_server_is_no_longer_away_once_it_gave_its_games_however_long_the_covers_take() {
+    let server = FakeRomm::start();
+    let device = Device::new();
+    device.has("Tide Runner.nds", &game_bytes(2, 500));
+    let vault = server.signed_in();
+    server.has(7, "Comet Drift.gba", &game_bytes(1, 500));
+    server.instead(|_| Some(Answer::detail(503, "Busy")));
+    let mut player = device.open(vault, PORTRAIT);
+    player.until_said("Server away");
+
+    let (gives_covers, waits) = std::sync::mpsc::channel::<()>();
+    server.instead(move |request| {
+        if request.path.starts_with("/assets") {
+            // Until the test is over.
+            let _ = waits.recv();
+        }
+        None
+    });
+    player.0.set_live_visible(false);
+    player.wait_a_little();
+    player.0.set_live_visible(true);
+    player.until_said("Comet Drift");
+    player.until("the server", |player| !player.shows("server-line"));
+    drop(gives_covers);
+}
+
+#[test]
 fn a_refresh_of_a_large_library_keeps_the_place_in_the_grid() {
     let server = FakeRomm::start();
     for i in 0..300_u32 {

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cartouche_core::{Cause, Entry, EntryId, Kind, Listed, Received, Timeline};
+use cartouche_core::{Cause, Entry, EntryId, Kind, Listed, Plays, Received, Timeline};
 use cartouche_emu::{Disk, RealDisk};
 use cartouche_library::{Error as SourceError, Key, NewSave, Save, SaveId, SaveKey, Source};
 use sha2::{Digest, Sha256};
@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use crate::Error;
 use crate::state::{Answers, Failed, Fate, First, READER, State, There, turn};
 use crate::unpack::unpack;
+
+mod moments;
 
 const FILE: &str = "sync.json";
 const ANSWERS: &str = "answers.json";
@@ -25,6 +27,8 @@ pub struct Sync {
     answers: PathBuf,
     /// Whether an entry made here may be sent to this server.
     may_leave: MayLeave,
+    /// `None`: the snapshots are not shared.
+    plays: Option<Plays>,
     /// What the file holds.
     state: Mutex<State>,
     now: Mutex<Now>,
@@ -38,6 +42,10 @@ type MayLeave = Box<dyn Fn(&Entry) -> bool + Send + std::marker::Sync>;
 struct Now {
     doing: Doing,
     trouble: Option<Error>,
+    /// Which snapshots the server has is still to be asked.
+    is_unlisted: bool,
+    /// The snapshots this run may still fetch.
+    coming: HashSet<SaveKey>,
 }
 
 /// Enough for a small line under a game.
@@ -111,6 +119,8 @@ pub struct Newer {
     pub is_first: bool,
     /// A more recent one cannot be read: see [`Status::unread`].
     pub has_unread: bool,
+    /// It is a snapshot, which goes on from that very moment, with the newest save in it.
+    pub is_moment: bool,
 }
 
 impl Sync {
@@ -129,6 +139,7 @@ impl Sync {
             file,
             answers: folder.join(ANSWERS),
             may_leave: Box::new(|_| true),
+            plays: None,
             now: Mutex::default(),
             disk: Mutex::new(disk),
         }
@@ -142,6 +153,14 @@ impl Sync {
     ) -> Sync {
         Sync {
             may_leave: Box::new(may_leave),
+            ..self
+        }
+    }
+
+    /// Shares the snapshots too: those that load in what `plays` the game here.
+    pub fn with_moments(self, plays: Plays) -> Sync {
+        Sync {
+            plays: Some(plays),
             ..self
         }
     }
@@ -164,11 +183,15 @@ impl Sync {
             source,
             game,
             on_change,
+            moments: None,
+            tried: HashSet::new(),
+            lists_early: false,
         };
         let done = run.whole();
         *lock(&self.now) = Now {
             doing: Doing::Nothing,
             trouble: done.clone().err(),
+            ..Now::default()
         };
         on_change();
         done
@@ -226,11 +249,19 @@ impl Sync {
     ///
     /// Until the first answer it is the newest save of the server, whatever is here: a game that
     /// was opened from nothing, and saved by itself, says nothing of weeks of play elsewhere.
+    ///
+    /// When a snapshot of the server goes with that save, or with the one that is here, and is later
+    /// than all this device made, it is offered instead.
     pub fn newer(&self) -> Result<Option<Newer>, Error> {
         let answers = Answers::read(&self.answers);
+        let save = self.newer_save(&answers)?;
+        self.or_moment(save, &answers)
+    }
+
+    fn newer_save(&self, answers: &Answers) -> Result<Option<Newer>, Error> {
         let news = match answers.first {
             None => self.first_news()?,
-            Some(_) => self.news(&answers)?,
+            Some(_) => self.news(answers)?,
         };
         let newest = news.found.into_iter().max_by_key(|(there, _)| there.made);
         let Some((there, entry)) = newest else {
@@ -245,6 +276,7 @@ impl Sync {
             from: there.from,
             is_first: answers.first.is_none(),
             has_unread: unread(&lock(&self.state)).is_some(),
+            is_moment: false,
         }))
     }
 
@@ -254,11 +286,11 @@ impl Sync {
         Answers::read(&self.answers).first.is_some()
     }
 
-    /// The game was started from this entry, or went back to it. A save that came from the server
-    /// is an answer.
+    /// The game was started from this entry, or went back to it. What came from the server is an
+    /// answer.
     pub fn played_from(&self, id: &EntryId) -> Result<(), Error> {
         let is_it = |entry: &Entry| entry.id == *id && entry.from.is_some();
-        if !self.entries().iter().any(is_it) {
+        if !self.all_entries().any(|entry| is_it(&entry)) {
             return Ok(());
         }
         // The game may have saved since.
@@ -279,8 +311,11 @@ impl Sync {
         let refused: Vec<_> = {
             let state = lock(&self.state);
             let there = state.there.iter();
-            let refused = there.filter(|(_, there)| there.made <= seconds(offered.made));
-            refused.map(|(key, there)| (*key, there.made)).collect()
+            let saves = there.map(|(key, there)| (*key, there.made));
+            let moments = state.moments.there.iter();
+            let all = saves.chain(moments.map(|(key, there)| (*key, there.made)));
+            all.filter(|(_, made)| *made <= seconds(offered.made))
+                .collect()
         };
         self.answer(|answers| {
             answers.stayed.extend(refused);
@@ -311,13 +346,7 @@ impl Sync {
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
         let current = current.as_ref().and_then(find);
         let state = lock(&self.state);
-        let can_be_read = |there: &&There| match &there.fate {
-            Fate::Passed { .. } => false,
-            Fate::Failed(failed) => !failed.is_late(),
-            _ => true,
-        };
-        let listed = state.there.values().filter(|there| there.listed);
-        let newest = listed.filter(can_be_read).max_by_key(|there| there.made);
+        let newest = can_be_read(&state).max_by_key(|there| there.made);
         let found = newest.and_then(|there| {
             let entry = holder(there).as_ref().and_then(find).cloned();
             let is_from_here = entry.as_ref().is_some_and(|entry| entry.from.is_none());
@@ -333,8 +362,13 @@ impl Sync {
     /// the other devices: it waits for the first answer, and when the player went away from it, for
     /// the game to save again.
     fn is_held(&self) -> Result<bool, Error> {
-        Ok(match Answers::read(&self.answers).first {
-            None => self.newer()?.is_some(),
+        let answers = Answers::read(&self.answers);
+        Ok(match answers.first {
+            None => {
+                self.newer_save(&answers)?.is_some()
+                    || self.may_have_a_moment()
+                    || self.first_moment(&answers).is_some()
+            }
             Some(First::Stayed) => false,
             Some(First::Took(after)) => {
                 let mut entries = self.entries().into_iter();
@@ -385,12 +419,17 @@ impl Sync {
 
     /// Every save that can be read, the oldest first.
     fn entries(&self) -> Vec<Entry> {
+        let is_save = |entry: &Entry| entry.kind == Kind::Save;
+        self.all_entries().filter(is_save).collect()
+    }
+
+    /// The snapshots too.
+    fn all_entries(&self) -> impl Iterator<Item = Entry> {
         let list = self.timeline.list().into_iter().rev();
         list.filter_map(|listed| match listed {
-            Listed::Entry(entry) if entry.kind == Kind::Save => Some(entry),
-            _ => None,
+            Listed::Entry(entry) => Some(entry),
+            Listed::Unreadable { .. } => None,
         })
-        .collect()
     }
 
     /// What this device made, in order.
@@ -420,17 +459,34 @@ struct Run<'a> {
     source: &'a dyn Source,
     game: &'a Key,
     on_change: &'a dyn Fn(),
+    /// The snapshots of the server, once it said which.
+    moments: Option<Vec<Save>>,
+    /// The entries it tried to send: once each.
+    tried: HashSet<SaveId>,
+    /// Whether the snapshots are asked for as soon as the newest save is here.
+    lists_early: bool,
 }
 
 impl Run<'_> {
     fn whole(&mut self) -> Result<Done, Error> {
         self.now(Doing::Looking);
+        lock(&self.sync.now).is_unlisted = self.sync.plays.is_some();
         let saves = self.source.saves(self.game)?;
         self.take(&saves)?;
+        // The server may take its time to say which snapshots it has: a save that may leave does not
+        // wait for that. One that is held until the first answer does, since they may hold it.
+        self.lists_early = self.next()?.is_none();
         let mut done = Done::default();
         let failed = self.receive(saves, &mut done)?;
+        if self.lists_early {
+            self.list_moments()?;
+        }
         // Saves that cannot be fetched must not keep those of this device from leaving.
         self.send(&mut done)?;
+        self.list_moments()?;
+        // Last: whatever becomes of them, the saves are done.
+        self.receive_moments(&mut done)?;
+        self.send_moments(&mut done)?;
         failed.map_or(Ok(done), |error| Err(error.into()))
     }
 
@@ -553,6 +609,9 @@ impl Run<'_> {
                     let fate = self.keep(save, bytes, done)?;
                     has_newest |= matches!(fate, Fate::Here(_));
                     self.set_fate(save, fate)?;
+                    if has_newest && self.lists_early {
+                        self.list_moments()?;
+                    }
                     continue;
                 }
                 Err(error) => error,
@@ -642,12 +701,11 @@ impl Run<'_> {
     }
 
     fn send(&mut self, done: &mut Done) -> Result<(), Error> {
-        let mut tried = HashSet::new();
         let mut in_a_row = 0;
         // Looked for again each time: the game may be saving meanwhile.
-        while let Some((entry, left)) = self.next(&tried)? {
+        while let Some((entry, left)) = self.next()? {
             let id = save_id(&entry.id);
-            tried.insert(id);
+            self.tried.insert(id);
             self.now(Doing::Sending(left));
             let bytes = match self.sync.timeline.export(&entry.id) {
                 Ok(bytes) => bytes,
@@ -700,7 +758,7 @@ impl Run<'_> {
     }
 
     /// The next entry to send, and how many there are with it.
-    fn next(&self, tried: &HashSet<SaveId>) -> Result<Option<(Entry, usize)>, Error> {
+    fn next(&self) -> Result<Option<(Entry, usize)>, Error> {
         if self.sync.is_held()? {
             return Ok(None);
         }
@@ -709,7 +767,7 @@ impl Run<'_> {
         let state = lock(&self.sync.state);
         ours.retain(|entry| {
             let id = save_id(&entry.id);
-            !state.sent.contains(&id) && !tried.contains(&id)
+            !state.sent.contains(&id) && !self.tried.contains(&id)
         });
         let left = ours.len();
         let turn = |entry: &Entry| turn(state.unsent.get(&save_id(&entry.id)));
@@ -751,6 +809,17 @@ fn seen(save: &Save, after: u64, fate: Fate) -> There {
         after,
         fate,
     }
+}
+
+/// The saves of the server that this app reads, as far as it knows.
+fn can_be_read(state: &State) -> impl Iterator<Item = &There> {
+    let can_be = |there: &&There| match &there.fate {
+        Fate::Passed { .. } => false,
+        Fate::Failed(failed) => !failed.is_late(),
+        _ => true,
+    };
+    let listed = state.there.values().filter(|there| there.listed);
+    listed.filter(can_be)
 }
 
 /// The entry that holds a save of the server.

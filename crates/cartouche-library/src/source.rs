@@ -30,6 +30,26 @@ pub trait Source: Send + Sync {
     /// a new save: the player went back to it. [`Error::Conflict`] when the server holds something
     /// newer.
     fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, Error>;
+
+    /// The snapshots it has of this game, in any order, whatever emulator made them. None from a
+    /// source that keeps none.
+    ///
+    /// This and the two below come after the saves, which wait meanwhile: they give up with
+    /// [`Error::Cut`] rather than take their time, however little by little the answer comes.
+    fn moments(&self, _game: &Key) -> Result<Vec<Save>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// The bytes of one of them, whole.
+    fn moment(&self, _game: &Key, _moment: &SaveKey) -> Result<Vec<u8>, Error> {
+        Err(Error::NotFound)
+    }
+
+    /// Adds a snapshot, and never takes the place of another. Nothing is added, and the one there is
+    /// returned, when it was sent before.
+    fn send_moment(&self, _game: &Key, _moment: &NewMoment) -> Result<Save, Error> {
+        Err(Error::Unsupported)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -76,7 +96,7 @@ impl fmt::Debug for Body {
     }
 }
 
-/// A save a source has: the game's own memory, not a state of an emulator.
+/// A save a source has: the game's own memory, or for [`Source::moments`] a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Save {
     pub key: SaveKey,
@@ -89,6 +109,8 @@ pub struct Save {
     pub origin: Option<String>,
     /// The emulator that wrote it, when the source says so.
     pub emulator: Option<String>,
+    /// The libretro core that wrote it, when it is a snapshot and the source says so.
+    pub core: Option<String>,
     /// The name of its file: its end tells how it is made. Never a path.
     pub file_name: String,
 }
@@ -99,6 +121,17 @@ pub struct NewSave<'a> {
     pub id: SaveId,
     pub bytes: &'a [u8],
     pub made: SystemTime,
+}
+
+/// A snapshot to add to a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewMoment<'a> {
+    pub id: SaveId,
+    /// The file of its entry, which says by itself what it is.
+    pub bytes: &'a [u8],
+    pub made: SystemTime,
+    /// The emulator that made it, and its version.
+    pub emulator: (&'a str, &'a str),
 }
 
 /// A text that comes from outside, fit to be shown on one line.

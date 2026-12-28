@@ -123,6 +123,7 @@ impl Server {
                 size: bytes.len() as u64,
                 origin: Some("A handheld".into()),
                 emulator: Some("melonDS".into()),
+                core: None,
                 file_name: name.into(),
             },
             bytes: bytes.to_vec(),
@@ -191,6 +192,7 @@ impl Source for Server {
             size: new.bytes.len() as u64,
             origin: Some("Another Cartouche".into()),
             emulator: None,
+            core: None,
             file_name: "sent.sav".into(),
         };
         inner.saves.push(There {
@@ -1007,6 +1009,7 @@ impl Output for Silent {
 
 /// Plays a game that never saves, and keeps this many snapshots of it.
 fn plays_without_saving(device: &Device, snapshots: usize) {
+    let _one = crate::moments_tests::one_at_a_time();
     let folder = device.0.path().join("program");
     std::fs::create_dir_all(&folder).unwrap();
     let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);

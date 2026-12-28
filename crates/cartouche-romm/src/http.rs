@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use ureq::http::header::{AUTHORIZATION, CONTENT_TYPE, RANGE};
 use ureq::http::{HeaderValue, Method, Request, Response};
 use ureq::tls::TlsConfig;
-use ureq::{Agent, Body, RequestExt};
+use ureq::{Agent, AsSendBody, Body, RequestExt, Timeout};
 
 use crate::address::Address;
 
@@ -23,6 +23,8 @@ pub struct Http {
     agent: Agent,
     address: Address,
     token: Option<Secret>,
+    /// For each request, from its start to the end of its answer.
+    limit: Option<Duration>,
 }
 
 pub enum Send<'a> {
@@ -63,6 +65,16 @@ impl Http {
             agent,
             address,
             token,
+            limit: None,
+        }
+    }
+
+    /// The same server, but whatever is not over after this long stops with [`Error::Cut`], even if
+    /// it still moves.
+    pub fn within(&self, limit: Duration) -> Self {
+        Self {
+            limit: Some(limit),
+            ..self.clone()
         }
     }
 
@@ -106,18 +118,18 @@ impl Http {
         }
         let wrong = |_| Error::Nonsense("a request that cannot be written");
         let answer = match bytes {
-            Some(bytes) => request
-                .body(bytes)
-                .map_err(wrong)?
-                .with_agent(&self.agent)
-                .run(),
-            None => request
-                .body(())
-                .map_err(wrong)?
-                .with_agent(&self.agent)
-                .run(),
+            Some(bytes) => self.run(request.body(bytes).map_err(wrong)?),
+            None => self.run(request.body(()).map_err(wrong)?),
         };
-        answer.map_err(failure)
+        answer.map_err(|error| match error {
+            ureq::Error::Timeout(Timeout::Global) => Error::Cut,
+            error => failure(error),
+        })
+    }
+
+    fn run(&self, request: Request<impl AsSendBody>) -> Result<Response<Body>, ureq::Error> {
+        let request = request.with_agent(&self.agent).configure();
+        request.timeout_global(self.limit).build().run()
     }
 
     pub fn get(&self, path: &str) -> Result<Response<Body>, Error> {
@@ -176,5 +188,48 @@ fn failure(error: ureq::Error) -> Error {
         | ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed => Error::Offline,
         _ => Error::Nonsense("this is not how a web server answers"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Instant;
+
+    use super::*;
+
+    /// Says that it has a thousand bytes, and gives one at a time. With `is_mute`, not even that.
+    fn trickles(is_mute: bool) -> Http {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                thread::spawn(move || {
+                    let mut request = [0; 1024];
+                    let _ = stream.read(&mut request);
+                    if is_mute {
+                        thread::sleep(Duration::from_secs(10));
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
+                    while stream.write_all(b"a").is_ok() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+        });
+        Http::new(Address::parse(&address).unwrap(), None)
+    }
+
+    #[test]
+    fn an_answer_that_comes_little_by_little_stops_at_the_limit() {
+        for is_mute in [false, true] {
+            let http = trickles(is_mute).within(Duration::from_millis(500));
+            let start = Instant::now();
+            let read = http.get("/a").and_then(|answer| read(answer, 1000));
+            assert_eq!(read, Err(Error::Cut));
+            assert!(start.elapsed() < Duration::from_secs(3), "{is_mute}");
+        }
     }
 }

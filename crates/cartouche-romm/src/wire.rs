@@ -106,7 +106,7 @@ pub struct Member {
     pub sha1_hash: Option<String>,
 }
 
-/// One of `GET /api/saves`.
+/// One of `GET /api/saves`, or of `GET /api/states`, which names no device.
 #[derive(Deserialize)]
 pub struct Save {
     pub id: u64,
@@ -118,6 +118,9 @@ pub struct Save {
     /// The md5 of its bytes, or something else when it is a zip.
     pub content_hash: Option<String>,
     pub emulator: Option<String>,
+    /// Of a state: the libretro core that wrote it.
+    #[serde(default)]
+    pub core: Option<String>,
     pub origin_device_id: Option<String>,
     #[serde(default)]
     pub device_syncs: Vec<DeviceSync>,
@@ -127,4 +130,11 @@ pub struct Save {
 pub struct DeviceSync {
     pub device_id: String,
     pub device_name: Option<String>,
+}
+
+/// One of `GET /api/devices`.
+#[derive(Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub name: Option<String>,
 }

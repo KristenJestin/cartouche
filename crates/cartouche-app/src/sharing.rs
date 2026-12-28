@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cartouche_core::{Entry, EntryId};
+use cartouche_core::layout::Console;
+use cartouche_core::{Entry, EntryId, Plays};
+use cartouche_emu::{Emulator, System};
 use cartouche_library::{self as kept, Error, Key, Source};
 use cartouche_sync::{Doing, Error as SyncError, Newer, Status, Sync};
 
@@ -124,6 +126,13 @@ impl Share {
         self.games.state().shared.get(&self.key)?.offer.clone()
     }
 
+    /// What could be offered now, without waiting for what is still on its way.
+    pub fn here(&self, lent: &Lent) -> Option<Newer> {
+        let (sync, ..) = self.games.sync(&self.key, lent)?;
+        let newer = sync.newer().ok().flatten();
+        newer.filter(|newer| newer.entry.is_some())
+    }
+
     /// Whether a save to offer is known to be on its way.
     pub fn is_coming(&self) -> bool {
         let state = self.games.state();
@@ -147,6 +156,15 @@ impl Share {
             if sync.is_answered() {
                 self.go(lent);
             }
+        }
+    }
+
+    /// The game cannot go on from this moment of the server: the save it goes with is offered
+    /// instead.
+    pub fn does_not_open(&self, lent: &Lent, id: &EntryId) {
+        if let Some((sync, ..)) = self.games.sync(&self.key, lent) {
+            // Should the disk refuse it, it is offered once more, and fails again.
+            let _ = sync.does_not_open(id);
         }
     }
 
@@ -229,7 +247,13 @@ impl Games {
         // Asked at each save: the player may sign in to another account during a run.
         let is_theirs =
             move |entry: &Entry| games.state().accounts.is_of(&account, &game, entry.order);
-        let sync = Sync::open(&lent.timeline, &folder).sending(is_theirs);
+        let plays = Plays {
+            emulator: emulator(lent.console),
+            game: lent.game().to_string_lossy().into_owned(),
+        };
+        let sync = Sync::open(&lent.timeline, &folder)
+            .sending(is_theirs)
+            .with_moments(plays);
         Some((sync, source, listed))
     }
 
@@ -418,6 +442,21 @@ impl Games {
         }
         true
     }
+}
+
+/// What plays the games of this console here.
+fn emulator(console: Console) -> Emulator {
+    if cfg!(test) {
+        // The tests play with a core of their own.
+        return Emulator {
+            name: "Fake core".into(),
+            version: "2.0".into(),
+        };
+    }
+    cartouche_emu::pinned(match console {
+        Console::Gba => System::Gba,
+        Console::Ds => System::Ds,
+    })
 }
 
 /// Moves each folder of `from` that `to` does not have. Done again at each launch, so that one that

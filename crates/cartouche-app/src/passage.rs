@@ -138,6 +138,8 @@ pub(crate) struct Passage {
     step: usize,
     /// When the next step is, in seconds.
     next: f64,
+    /// How long images may still come late without steps being passed over.
+    patience: f64,
     /// The game, and when the player left it: that is kept to the second.
     game: Option<Key>,
     left_at: u64,
@@ -177,6 +179,7 @@ impl Passage {
             stage,
             step,
             next: now,
+            patience: motion::LATE,
             game,
             left_at: 0,
             left_place: [0.0; 4],
@@ -267,6 +270,13 @@ impl Passage {
     fn steps_due(&mut self, now: f64) -> usize {
         if now < self.next {
             return 0;
+        }
+        // The first images are the ones the graphics card prepares for: they would all be skipped.
+        let late = now - self.next;
+        if late >= motion::STEP {
+            let late = late.min(self.patience);
+            self.patience -= late;
+            self.next += late;
         }
         let due = 1 + ((now - self.next) / motion::STEP) as usize;
         self.next += due as f64 * motion::STEP;
@@ -832,6 +842,29 @@ mod tests {
                 assert!(step == GAME || wide >= road.at(step + 1)[2] / road.game[2]);
             }
         });
+    }
+
+    #[test]
+    fn images_that_come_late_do_not_take_the_steps_with_them_but_only_for_a_time() {
+        let window = Window {
+            layout: Layout::new(WINDOWS[0].0, 0.0, 1.0),
+            safe: [0.0; 4],
+            bottom: 0.0,
+        };
+        let steps = |images: &[f64]| {
+            let mut passage = Passage::new(Stage::Becoming, 1, None, window, 0.0);
+            passage.next = motion::STEP;
+            let steps = images.iter().map(|now| passage.steps_due(*now));
+            steps.collect::<Vec<_>>()
+        };
+        // At sixty images a second a step comes with the fourth or the fifth, and none is lost.
+        let images: Vec<_> = (0..60).map(|image| f64::from(image) / 59.0).collect();
+        assert_eq!(steps(&images).iter().sum::<usize>(), 15);
+        // The graphics card prepares what it never drew, twice.
+        assert_eq!(steps(&[0.3, 0.6]), [1, 1]);
+        // On a slow phone the game is not waited for.
+        assert!(steps(&[0.3, 0.6, 2.0])[2] > GAME);
+        assert!(steps(&[2.0])[0] > GAME);
     }
 
     #[test]

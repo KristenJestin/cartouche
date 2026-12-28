@@ -11,6 +11,7 @@ use crate::home::{MEASURED, Measure, Screen, State};
 use crate::layout::Layout;
 use crate::measure::Pass;
 use crate::pages::{self, Window};
+use crate::passage::HomeSeen;
 use crate::theme::{colour, motion, size, type_};
 use crate::{controls, invented, play, saves, strings};
 
@@ -22,6 +23,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let inside = (width - left - right, height - top - bottom);
     let layout = Layout::new((width, height), left + right, cx.env().scale);
     s.layout.set(Some(layout));
+    s.is_still.set(cx.is_reduced_motion());
     let window = Window {
         layout,
         safe,
@@ -48,14 +50,34 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pr(right)
         .pl(left)
         .motion(motion::MOVE);
-    let home_shows = matches!(s.screen, Screen::Home) && !s.is_covered();
-    root = root.child(pages::home(s, &window, cx.wall_time()).hidden(!home_shows));
+    let passage = s.passage.as_ref();
+    let home_shows = match passage {
+        Some(passage) => passage.home_seen() != HomeSeen::Nothing,
+        None => matches!(s.screen, Screen::Home),
+    } && !s.is_covered();
+    let is_played = matches!(s.screen, Screen::Play(_));
+    let mut home = pages::home(s, &window, cx.wall_time());
+    if let Some(passage) = passage {
+        home = passage.over_home(home, play::square((width, height), layout.scale));
+    }
+    if home_shows && is_played {
+        // The game has the keys and the fingers.
+        home = home.inert().a11y_hidden();
+    }
+    root = root
+        .children(s.passage_ground())
+        .child(home.hidden(!home_shows));
     match &s.screen {
-        Screen::Home => {}
+        Screen::Home => {
+            let left = passage.and_then(|passage| passage.left());
+            root = root.children(left.map(|left| play::view::play(left, cx, passage).inert()));
+        }
         Screen::Search => root = root.child(pages::all(s, &window).hidden(s.is_covered())),
         Screen::Add(add) => root = root.child(add::view::add(s, add, window.bottom)),
         Screen::Measure(measure) => root = root.child(measured(s, measure, &window, inside.0)),
-        Screen::Play(play) => root = root.child(play::view::play(play, cx).hidden(s.is_covered())),
+        Screen::Play(play) => {
+            root = root.child(play::view::play(play, cx, passage).hidden(s.is_covered()))
+        }
     }
     if let Some(screen) = &s.controls.screen {
         root = root.child(controls::view::keys(s, screen, inside.0, window.bottom));

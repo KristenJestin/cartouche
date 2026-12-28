@@ -82,7 +82,7 @@ impl Phone {
         }
         self.press("leave-game");
         self.until("the home resumes it", |phone| {
-            phone.play().is_none() && phone.shows("resume")
+            phone.play().is_none() && phone.is_home_back()
         });
         self.settle();
     }

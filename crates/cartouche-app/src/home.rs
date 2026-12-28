@@ -25,6 +25,7 @@ use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
 use crate::pages;
 use crate::palette::Palette;
+use crate::passage::Passage;
 use crate::play::{self, Machine, Mode, Play, Start, Then};
 use crate::saves::Saves;
 use crate::sharing::Share;
@@ -105,6 +106,10 @@ pub struct State {
     pub(crate) games: Option<Games>,
     pub(crate) looks: Option<Rc<Looks>>,
     pub(crate) screen: Screen,
+    /// From the home to a game, or back: only what is drawn of it.
+    pub(crate) passage: Option<Passage>,
+    /// The system asks for less motion. As the view last heard it.
+    pub(crate) is_still: Cell<bool>,
 
     /// The layout the view last used. The view only has `&State`.
     pub(crate) layout: Cell<Option<Layout>>,
@@ -201,6 +206,8 @@ impl State {
             arriving: Arriving::default(),
             looks: None,
             screen: Screen::Home,
+            passage: None,
+            is_still: Cell::new(false),
             layout: Cell::new(None),
             page: 0,
             pages: 0.0,
@@ -254,6 +261,7 @@ impl State {
             return false;
         }
         // One game at a time: the one before ends first.
+        self.passage = None;
         self.screen = Screen::Home;
         // Before the game looks for its emulator, which an update may just have moved.
         if !self.tell_updates(true) {
@@ -342,6 +350,7 @@ impl State {
 
     /// The game stopped or went on.
     pub(crate) fn played(&mut self, tx: &mut Tx) {
+        self.start_leaving(tx);
         let runs = self.plays();
         tx.set_keep_awake(runs);
         if self.is_covered() {
@@ -380,6 +389,11 @@ impl State {
             let failed = play.save_failed();
             self.was_played();
             self.saves = None;
+            if failed {
+                // There is no picture of a moment that was not kept.
+                self.passage = None;
+            }
+            self.keep_left(tx);
             self.end_game(tx);
             // The game just left is the last one played.
             self.page = 0;
@@ -527,6 +541,9 @@ impl State {
             changed |= self.poll_games(tx);
             changed |= self.poll_add(tx);
             changed |= self.poll_looks(now, tx);
+        } else if self.passage.is_some() {
+            // The home is still seen.
+            changed |= self.poll_looks(now, tx);
         }
         if self.notice.is_some() && now >= self.notice_until {
             self.notice = None;
@@ -540,6 +557,7 @@ impl State {
         }
         changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
+        changed |= self.poll_passage(now, tx);
         changed |= self.poll_saves(tx);
         changed | self.poll_measure(now, tx)
     }
@@ -583,11 +601,18 @@ impl State {
             (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
                 let palette = self.palette_of(game);
                 let share = self.share_of(key);
+                let is_from_home = matches!(self.screen, Screen::Home) && !self.is_covered();
+                let is_shown = self
+                    .shown()
+                    .is_some_and(|shown| (shown.key, &shown.title) == (key, &game.title));
                 self.open_game(file.clone(), share, tx);
                 self.played_key = key;
                 if let Screen::Play(play) = &mut self.screen {
                     play.set_title(&game.title);
                     play.set_palette(palette);
+                }
+                if is_from_home {
+                    self.wait_for_game(game, is_shown, tx);
                 }
             }
             // An invented game.
@@ -711,6 +736,11 @@ impl State {
     /// The rank of the game that is shown large.
     pub(crate) fn page(&self) -> usize {
         if self.has_grid() { 0 } else { self.page }
+    }
+
+    /// Nothing of the game shown large is scrolled away.
+    pub(crate) fn is_home_at_top(&self) -> bool {
+        !self.has_grid() || matches!(self.placed.place, Place::Head(y) if y <= 0.0)
     }
 
     fn shown(&self) -> Option<&Game> {

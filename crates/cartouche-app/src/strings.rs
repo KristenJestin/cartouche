@@ -16,6 +16,8 @@ pub const PLAY: &str = "Play";
 pub const GET_GAME: &str = "Get this game";
 pub const GET_REST: &str = "Get the rest";
 pub const STOP: &str = "Stop";
+/// Of a game that takes its time to start.
+pub const STARTING: &str = "Starting";
 pub const NEVER_PLAYED: &str = "Never played";
 pub const ON_YOUR_SERVER: &str = "On your server";
 pub const ALL_GAMES: &str = "All games";

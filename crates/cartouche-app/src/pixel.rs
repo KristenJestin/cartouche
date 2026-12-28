@@ -201,6 +201,19 @@ pub enum Fade {
     Tile,
 }
 
+impl Fade {
+    /// Where the middle of a game's screen is wanted, both from 0 to 1.
+    pub fn middle(self) -> (f32, f32) {
+        match self {
+            Fade::Tall => (0.5, 0.4),
+            Fade::TallHead => (0.5, 0.36),
+            Fade::Side => (0.68, 0.38),
+            Fade::Wide => (0.55, 0.45),
+            Fade::Tile => (0.5, 0.4),
+        }
+    }
+}
+
 /// The size of what is made, in base units: a whole number of the screen's pixels each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Frame {
@@ -240,19 +253,111 @@ pub(crate) fn edge() -> Vec<u8> {
     (0..64).flat_map(dot).collect()
 }
 
+/// How far the ground drew back from an image that goes to the place it has in the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Back {
+    /// From 0, on the home, to 1.
+    pub gone: f32,
+    /// Where the bottom of the image ends, from 0 at the top of the frame to 1 at its bottom.
+    pub bottom: f32,
+    /// How tall what the ground covers is, next to the frame: it goes on under a head.
+    pub tall: f32,
+}
+
+impl Back {
+    /// On the home.
+    pub const NOT: Back = Back {
+        gone: 0.0,
+        bottom: 0.0,
+        tall: 1.0,
+    };
+}
+
 /// How much of the ground there is at (x, y), both from 0 to 1.
-fn ground_at(fade: Fade, x: f32, y: f32) -> f32 {
+fn ground_at(fade: Fade, x: f32, y: f32, back: Back) -> f32 {
     let ramp = |from: f32, to: f32| (y - from) / (to - from);
+    // Under the image, the ground stays at its bottom.
+    let under =
+        |from: f32, to: f32| ramp(from, to) + (from - back.bottom) * back.gone / (to - from);
     // The system's bar at the top of a phone.
-    let top = |height: f32| 1.75 - y / height * 1.9;
+    let top = |height: f32| 1.75 - y / height * 1.9 - 2.0 * back.gone;
+    // Beside it, the ground goes slowly at first, under the words, and all of it, which is the most
+    // at the corner, is gone at the end.
+    let beside = |x: f32, y: f32, lean: f32, from: f32, soft: f32| {
+        let at = |x: f32, y: f32| (y - lean * x - from) / soft;
+        let most = at(0.0, back.tall).max(3.0);
+        (at(x, y), 3.0 * back.gone + (most - 3.0) * back.gone.powi(3))
+    };
     match fade {
-        Fade::Tall => ramp(0.475, 0.59).max(top(16.0 / 185.0)),
-        Fade::TallHead => ramp(0.46, 0.6).max(top(16.0 / 90.0)),
-        Fade::Side => ((y - 1.25 * x + 0.3) / 0.2).max(ramp(0.93, 1.0)),
-        Fade::Wide => ((y - 0.95 * x - 0.1) / 0.13).max(ramp(0.8, 0.88)),
+        Fade::Tall => under(0.475, 0.59).max(top(16.0 / 185.0)),
+        Fade::TallHead => under(0.46, 0.6).max(top(16.0 / 90.0)),
+        Fade::Side => {
+            let (here, back) = beside(x, y, 1.25, -0.3, 0.2);
+            here.max(ramp(0.93, 1.0).min(1.0)) - back
+        }
+        Fade::Wide => {
+            let (here, back) = beside(x, y, 0.95, 0.1, 0.13);
+            here.max(ramp(0.8, 0.88).min(2.5)) - back
+        }
         // The lowest 54 of 130.
         Fade::Tile => (y - 76.0 / 130.0) / (54.0 / 130.0) * 2.3 - 0.15,
     }
+}
+
+/// How many dots there are from the top of a frame to the bottom of what is `tall` times it.
+pub fn lines(frame: Frame, tall: f32) -> usize {
+    let all = f32::from(frame.height) / f32::from(frame.dot) * tall;
+    // A frame that is not a whole number of dots is cut in the last one.
+    (all - 0.001).ceil() as usize
+}
+
+/// The ground over an image, alone: a dot to a pixel, with holes. Its width, its height, its colours.
+pub fn ground(frame: Frame, colour: Rgb, back: Back) -> (u32, u32, Vec<u8>) {
+    let dots = |units: u16| usize::from(units).div_ceil(usize::from(frame.dot));
+    let (columns, lines) = (dots(frame.width), lines(frame, back.tall));
+    // As `compose` counts them.
+    let part =
+        |at: usize, units: u16| (at as f32 + 0.5) / (f32::from(units) / f32::from(frame.dot));
+    let dots = holed(columns, lines, colour, |x, y| {
+        ground_at(
+            frame.fade,
+            part(x, frame.width),
+            part(y, frame.height),
+            back,
+        )
+    });
+    (columns as u32, lines as u32, dots)
+}
+
+/// An image of one colour with holes: `amount` says how much of it there is at each dot.
+pub(crate) fn holed(
+    columns: usize,
+    lines: usize,
+    [red, green, blue]: Rgb,
+    amount: impl Fn(usize, usize) -> f32,
+) -> Vec<u8> {
+    let mut rgba = vec![0; columns * lines * 4];
+    for (at, dot) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (at % columns, at / columns);
+        if amount(x, y) > bayer(x % 8, y % 8) {
+            *dot = [red, green, blue, 255];
+        }
+    }
+    rgba
+}
+
+/// Where a game's screen of this size is in its frame, in units: its left, its top, its width and
+/// its height. It may reach outside.
+pub fn picture_in(frame: Frame, (width, height): (usize, usize)) -> [f32; 4] {
+    let cells = |units: u16| usize::from(units).div_ceil(usize::from(frame.pixel));
+    let at = place(
+        frame.fade,
+        (width, height),
+        cells(frame.width),
+        cells(frame.height),
+    );
+    let [left, top] = at.map(|at| at as f32);
+    [left, top, width as f32, height as f32].map(|side| side * f32::from(frame.pixel))
 }
 
 /// Draws a game, and at its right what the next one looks like.
@@ -267,7 +372,7 @@ pub fn compose(
     draw(&mut canvas, frame, (0, width), image, palette);
     let (columns, lines) = (width as f32 / dot as f32, height as f32 / dot as f32);
     dither(&mut canvas, dot, (0, width), palette.ground, |x, y| {
-        ground_at(frame.fade, x / columns, y / lines)
+        ground_at(frame.fade, x / columns, y / lines, Back::NOT)
     });
     let peek = usize::from(frame.peek);
     if let Some((image, colours)) = next.filter(|_| peek > dot && peek < width) {
@@ -323,7 +428,11 @@ fn draw(
         Image::Picture(art) => {
             let pixel = frame.pixel;
             let (width, height) = (cells(pixel, to - from), cells(pixel, canvas.height));
-            (pixel, art.clone(), place(frame.fade, art, width, height))
+            (
+                pixel,
+                art.clone(),
+                place(frame.fade, (art.width, art.height), width, height),
+            )
         }
         Image::Cover(art) => {
             let pixel = frame.pixel;
@@ -357,17 +466,10 @@ fn draw(
 
 /// Where the top left of a game's screen goes, in its pixels, in what shows `width` by `height` of
 /// them: its middle, where the player is, stays where nothing covers it.
-fn place(fade: Fade, art: &Art, width: usize, height: usize) -> [i32; 2] {
+fn place(fade: Fade, art: (usize, usize), width: usize, height: usize) -> [i32; 2] {
     let (width, height) = (width as f32, height as f32);
-    let (w, h) = (art.width as f32, art.height as f32);
-    // Where the middle of the screen is wanted.
-    let (x, y) = match fade {
-        Fade::Tall => (0.5, 0.4),
-        Fade::TallHead => (0.5, 0.36),
-        Fade::Side => (0.68, 0.38),
-        Fade::Wide => (0.55, 0.45),
-        Fade::Tile => (0.5, 0.4),
-    };
+    let (w, h) = (art.0 as f32, art.1 as f32);
+    let (x, y) = fade.middle();
     // And up to where the image has to go, whatever its size.
     let bottom = match fade {
         Fade::Tall => 0.6,

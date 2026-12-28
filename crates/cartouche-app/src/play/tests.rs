@@ -3,6 +3,7 @@
 
 mod gamepad;
 mod moved;
+mod passage;
 mod placing;
 mod saves;
 mod sharing;
@@ -204,6 +205,12 @@ impl Phone {
             assert!(Instant::now() < limit, "never: {what}\n{}", self.log());
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    /// Its buttons are there again. After a game they come with its new picture, which is made on a
+    /// thread, in real time.
+    fn is_home_back(&self) -> bool {
+        self.screen.state.passage.is_none() && self.shows("resume")
     }
 
     /// Long enough for every animation to end.

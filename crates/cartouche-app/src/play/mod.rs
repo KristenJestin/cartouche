@@ -39,7 +39,7 @@ use pointer::Pointer;
 use sound::{Keeper, Speakers};
 
 use crate::measure::Recorder;
-use crate::palette::Palette;
+use crate::palette::{Palette, Rgb};
 use crate::platform;
 use crate::saves::list::moment;
 use crate::sharing::Share;
@@ -53,6 +53,11 @@ pub struct Machine {
     /// Whether the player holds the screen in their hands: touch buttons are drawn. A gamepad
     /// turns them off.
     pub touch_buttons: bool,
+}
+
+/// The points to a square of what is drawn around a game.
+pub(crate) fn square(window: (f32, f32), scale: f32) -> f32 {
+    buttons::Grid::new(window, scale).unit
 }
 
 /// The mouse, among the fingers.
@@ -160,6 +165,7 @@ pub(crate) struct Play {
     /// When the snapshot was taken, while the menu it was asked from is open.
     kept: Option<String>,
     title_presses: (u32, f64),
+    is_retired: bool,
 }
 
 /// What the screen the game is on must do after an event.
@@ -226,6 +232,7 @@ impl Play {
             pointer: Pointer::default(),
             lights: Lights::new(),
             title_presses: (0, 0.0),
+            is_retired: false,
         };
         if let Some(sound) = &play.sound {
             sound.play(true);
@@ -511,6 +518,52 @@ impl Play {
         self.fingers.get_mut().clear();
         self.send();
         Then::Redraw
+    }
+
+    /// Whether the game goes on from the moment its last picture shows.
+    pub(crate) fn is_from_picture(&self) -> bool {
+        self.game.is_from_picture()
+    }
+
+    /// Whether the game showed something since it started.
+    pub(crate) fn has_come(&self) -> bool {
+        self.screens.has_come()
+    }
+
+    /// Where the console's top screen is, once the view put it there, on whole pixels.
+    pub(crate) fn top_screen(&self, scale: f32) -> Option<[f32; 4]> {
+        let placed = self.placed.borrow();
+        placed.window?;
+        let parts = [Part::Main, Part::Second].into_iter();
+        let mut places = parts.filter(|part| self.shown_at(*part) == 0);
+        let place = places.find_map(|part| placed.fitted.place(part))?;
+        let place = view::on_pixels(place, scale);
+        Some([place.x, place.y, place.width, place.height])
+    }
+
+    /// The size of the picture of its top screen.
+    pub(crate) fn picture_size(&self) -> Option<(usize, usize)> {
+        Some(match self.console? {
+            Console::Gba => (240, 160),
+            Console::Ds => (256, 192),
+        })
+    }
+
+    pub(crate) fn surface(&self) -> &rune::NativeSurface {
+        &self.screens.0[0]
+    }
+
+    pub(crate) fn ground(&self) -> Rgb {
+        self.palette.ground
+    }
+
+    /// The game is over and only drawn, for the time it goes away: all the rest ends as if this
+    /// were dropped.
+    pub(crate) fn retire(&mut self) {
+        platform::playing(false);
+        self.is_retired = true;
+        self.game.end();
+        self.sound = None;
     }
 
     /// Called at each image. `fingers` and keys do not come here: they reach the game at once.
@@ -806,7 +859,10 @@ impl Play {
 
 impl Drop for Play {
     fn drop(&mut self) {
-        platform::playing(false);
+        // Another game may play by then.
+        if !self.is_retired {
+            platform::playing(false);
+        }
     }
 }
 

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use cartouche_core::layout::Button;
 use cartouche_input::{Action, Of};
-use cartouche_library::Error;
+use cartouche_library::{Error, Key};
 use rune::{
     Align, Color, El, FocusGroupAxis, Icon, ImageFilter, OverscrollBehavior, PixelsWrap, ScrollPos,
     ScrollSnapAlign, ScrollSnapStop, ScrollSnapType, ScrollSpec, TextDecoration, Tx, col, el, icon,
@@ -20,6 +20,7 @@ use crate::layout::{Layout, Shape};
 use crate::library::{Game, Library, Place};
 use crate::looks::{Look, Looks, Subject, Wanted};
 use crate::palette::Palette;
+use crate::passage::{HomeSeen, Passage};
 use crate::pixel::Frame;
 use crate::saves;
 use crate::strings;
@@ -93,7 +94,20 @@ pub(crate) fn home(s: &State, window: &Window, now: SystemTime) -> El {
     let shown = s.page();
     let games = library.games();
     let subject = Subject::of(&games[shown]);
-    let (frame, _) = head_or_page(s, window, games.len());
+    let (frame, _) = head_or_page(s, &window.layout, games.len());
+    // Its image and its ground are under all this while the game comes or goes.
+    let screen = if is_bare(s, shown) {
+        // Under the last game, the others keep theirs.
+        let under = s.has_grid().then(|| {
+            el().key("others-ground")
+                .absolute(0.0, window.layout.head)
+                .size(width, height - window.layout.head)
+                .fill(colour::rgb(Palette::house().ground))
+        });
+        screen.fill(Color::TRANSPARENT).children(under)
+    } else {
+        screen
+    };
     let look = look(s, subject.clone(), next(games, shown, s), frame);
     let palette = look.map_or_else(|| subject.first_palette(), |look| look.palette);
     let (list, over) = if s.has_grid() {
@@ -116,13 +130,29 @@ fn next(games: &[Game], rank: usize, s: &State) -> Option<Subject> {
     games.get(rank + 1).map(Subject::of)
 }
 
-fn head_or_page(s: &State, window: &Window, count: usize) -> (Frame, f32) {
+fn head_or_page(s: &State, layout: &Layout, count: usize) -> (Frame, f32) {
     if s.has_grid() {
-        window.layout.head()
+        layout.head()
     } else {
-        let frame = window.layout.page(s.page() + 1 < count);
-        (frame, window.layout.cell())
+        (layout.page(s.page() + 1 < count), layout.cell())
     }
+}
+
+/// How the game that is shown large is asked for.
+pub(crate) fn shown_look(s: &State, layout: &Layout) -> Option<Wanted> {
+    let games = s.library.as_ref()?.games();
+    let game = games.get(s.page())?;
+    Some(Wanted {
+        game: Subject::of(game),
+        next: next(games, s.page(), s),
+        frame: head_or_page(s, layout, games.len()).0,
+    })
+}
+
+/// Whether this is the game that comes or goes, without its image nor its ground.
+fn is_bare(s: &State, rank: usize) -> bool {
+    let seen = s.passage.as_ref().map(Passage::home_seen);
+    rank == s.page() && seen == Some(HomeSeen::Words)
 }
 
 fn look(s: &State, game: Subject, next: Option<Subject>, frame: Frame) -> Option<Look> {
@@ -191,19 +221,34 @@ fn page(
     let palette = look
         .as_ref()
         .map_or_else(|| Subject::of(game).first_palette(), |look| look.palette);
-    let mut page = el()
-        .key(page_key(rank))
-        .size(width, height)
-        .fill(colour::rgb(palette.ground))
-        .children(
-            look.as_ref()
-                .map(|look| image(look, frame, window.layout.cell())),
-        );
     let peek = if next.is_some() {
         window.layout.peek()
     } else {
         0.0
     };
+    let is_bare = is_bare(s, rank);
+    let cell = window.layout.cell();
+    let mut page = el().key(page_key(rank)).size(width, height).children(
+        look.as_ref()
+            .map(|look| image(look, frame, cell).hidden(is_bare)),
+    );
+    if !is_bare {
+        page = page.fill(colour::rgb(palette.ground));
+    } else if let (Some(look), true) = (&look, peek > 0.0) {
+        // What shows of the next game goes with the words.
+        let whole = [f32::from(frame.width), f32::from(frame.height)].map(|units| units * cell);
+        page = page.child(
+            el().key("next-look")
+                .absolute(width - peek, 0.0)
+                .size(peek, height)
+                .pixels_wrap(
+                    look.image.pixels(),
+                    [peek - width, 0.0, whole[0], whole[1]],
+                    PixelsWrap::Extend,
+                )
+                .image_filter(ImageFilter::Nearest),
+        );
+    }
     if let Some(next) = next {
         // A finger needs more than what shows of it.
         let zone = peek.max(44.0);
@@ -330,13 +375,18 @@ fn words(
         .key(key("title"))
         // Pressed five times in a row, it opens the hidden measure.
         .on_press(|s: &mut State, tx: &mut Tx| s.name_pressed(tx));
-    let state = state_of(game, now);
+    let mut state = state_of(game, now);
+    let passage = s.passage.as_ref();
+    let is_starting = is_shown && passage.is_some_and(|p| matches!(p.starting(), Some((true, _))));
+    if is_starting {
+        state.line = strings::STARTING.into();
+    }
     // On a phone the line of a game above a grid says how many are under it, unless there is
     // something to say of this one.
     let others = s.library.as_ref().map_or(0, |all| all.games().len()) - 1;
     let says_others = is_head && window.layout.shape == Shape::Portrait;
     let mut block = col().key(key("words")).items_start().child(title);
-    if !says_others || !matches!(game.place, Place::OnDevice(_)) {
+    if !says_others || is_starting || !matches!(game.place, Place::OnDevice(_)) {
         block = block.child(
             text(&state.line)
                 .key(key("line"))
@@ -444,8 +494,16 @@ fn buttons(
     };
     let ink = colour::rgb(palette.ground);
     let pressed = game.clone();
-    let mut main = edged(window, colour::rgb(palette.ink), colour::words())
+    let is_pressed = is_shown && s.passage.as_ref().is_some_and(Passage::is_pressed);
+    let (fill, down) = if is_pressed {
+        (colour::words(), window.whole(2.0))
+    } else {
+        (colour::rgb(palette.ink), 0.0)
+    };
+    let mut main = edged(window, fill, colour::words())
         .key(key("resume"))
+        .mt(down)
+        .mb(-down)
         .role("button")
         .label(format!("{}, {}", state.action, game.title))
         .focusable(is_shown)
@@ -794,6 +852,7 @@ fn grid_home(s: &State, library: &Rc<Library>, window: &Window, now: SystemTime)
     let palette = look
         .as_ref()
         .map_or_else(|| subject.first_palette(), |look| look.palette);
+    let is_bare = is_bare(s, 0);
     let head = el()
         .key("head")
         .size(width, window.layout.head)
@@ -803,8 +862,15 @@ fn grid_home(s: &State, library: &Rc<Library>, window: &Window, now: SystemTime)
                 tx.scroll_to_y(HOME, 0.0);
             }
         })
-        .fill(colour::rgb(palette.ground))
-        .children(look.as_ref().map(|look| image(look, frame, unit)))
+        .fill(if is_bare {
+            Color::TRANSPARENT
+        } else {
+            colour::rgb(palette.ground)
+        })
+        .children(
+            look.as_ref()
+                .map(|look| image(look, frame, unit).hidden(is_bare)),
+        )
         .child(words(s, None, game, &palette, 0.0, window, now));
     let others = Rc::new((1..library.games().len()).collect());
     let content = col()
@@ -832,6 +898,10 @@ pub(crate) fn grid(s: &State, library: &Rc<Library>, shown: Rc<Vec<usize>>, wind
         library: library.clone(),
         looks: s.looks.clone(),
         layout: window.layout,
+        starting: match s.passage.as_ref().and_then(Passage::starting) {
+            Some((false, key)) => key,
+            _ => None,
+        },
     };
     let (named, games) = (library.clone(), shown.clone());
     col()
@@ -859,6 +929,22 @@ struct Tiles {
     library: Rc<Library>,
     looks: Option<Rc<Looks>>,
     layout: Layout,
+    /// The one that takes its time to start.
+    starting: Option<Key>,
+}
+
+/// In a corner of a tile.
+fn said(palette: &Palette, drawing: Option<&'static Icon>, words: String) -> El {
+    row()
+        .key("badge")
+        .pin(None, Some(0.0), Some(0.0), None)
+        .h(24.0)
+        .px(7.0)
+        .gap(5.0)
+        .items_center()
+        .fill(colour::rgb(palette.ground))
+        .children(drawing.map(|drawing| icon(drawing, 14.0).color(colour::rgb(palette.ink))))
+        .child(text(words).font(type_::SAID).color(colour::words()))
 }
 
 impl Tiles {
@@ -900,18 +986,11 @@ impl Tiles {
             } else {
                 &icons::GET
             };
-            badge = Some(
-                row()
-                    .key("badge")
-                    .pin(None, Some(0.0), Some(0.0), None)
-                    .h(24.0)
-                    .px(7.0)
-                    .gap(5.0)
-                    .items_center()
-                    .fill(colour::rgb(palette.ground))
-                    .child(icon(drawing, 14.0).color(colour::rgb(palette.ink)))
-                    .child(text(state).font(type_::SAID).color(colour::words())),
-            );
+            badge = Some(said(&palette, Some(drawing), state));
+        }
+        if self.starting.is_some_and(|key| Some(key) == game.key) {
+            label = format!("{}, {}", game.title, strings::STARTING);
+            badge = Some(said(&palette, None, strings::STARTING.into()));
         }
         let library = self.library.clone();
         el().size(width, height)

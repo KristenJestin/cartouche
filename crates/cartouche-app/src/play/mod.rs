@@ -3,11 +3,15 @@
 //! While it runs nothing builds the view again: a picture goes straight to its texture, and a
 //! button that lights up is a [`Live`] value.
 
+mod buttons;
 mod game;
 mod measure;
+pub(crate) mod menu;
 mod output;
+mod placements;
 mod pointer;
 pub mod sound;
+mod sprites;
 pub(crate) mod view;
 
 use std::cell::{Cell, RefCell};
@@ -15,25 +19,29 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cartouche_core::layout::{
-    Button, Console, Fingers, Fitted, Held, Hold, Layout, Part, Rect, Tap,
+    Button, Console, Fingers, Fitted, Held, Hold, Layout, Part, Placement, Rect, Tap,
 };
 use cartouche_core::{EntryId, Timeline};
 use cartouche_emu::Buttons;
 use cartouche_input::{Action, PadId};
 use cartouche_sync::Newer;
-use rune::{BackGestureEvent, Live, TouchEvent, TouchPhase, Waker};
+use rune::{BackGestureEvent, TouchEvent, TouchPhase, Waker};
 
+use buttons::{Lights, Sheet};
 use game::Game;
 pub use game::Lent;
 pub use game::{Answer, Asked, Folders, Start, Step};
 pub(crate) use game::{left, lend, open_folder, open_saves};
 use measure::{Do, Figures, Measure};
 use output::{Computed, Screens};
+use placements::Placements;
 use pointer::Pointer;
 use sound::{Keeper, Speakers};
 
 use crate::measure::Recorder;
+use crate::palette::Palette;
 use crate::platform;
+use crate::saves::list::moment;
 use crate::sharing::Share;
 
 /// What a game needs of the program and of the system.
@@ -69,6 +77,8 @@ pub(crate) enum Mode {
     Paused,
     /// The game starts again from its beginning if the player says yes.
     AskingReset,
+    /// The player chooses where the buttons are.
+    Placing,
     Measuring(Measure),
     Measured(Vec<Figures>),
     /// The game has no save of its own here: the one of the server is looked for.
@@ -94,10 +104,13 @@ impl Offer {
     const DEAF: f64 = 0.5;
 }
 
+/// All that the places depend on. The last one: whether the screens are swapped.
+type Holding = ((f32, f32), [f32; 4], Hold, Console, Placement, bool);
+
 /// Where the screens and the buttons are now. The view, which knows the window, puts them there.
 #[derive(Default)]
 struct Placed {
-    window: Option<(Rect, Hold, Console, bool)>,
+    window: Option<Holding>,
     fitted: Rc<Fitted>,
 }
 
@@ -136,32 +149,17 @@ pub(crate) struct Play {
     keys: Vec<Key>,
     pointer: Pointer,
     lights: Lights,
+    sheet: Sheet,
+    /// The game's own colours.
+    palette: Palette,
+    placements: RefCell<Placements>,
+    /// The row of the menu the keyboard or the gamepad is on.
+    focused: Option<&'static str>,
+    /// The row the keyboard goes to when the menu opens: the one that opened what is closed.
+    pub(crate) back_on: &'static str,
+    /// When the snapshot was taken, while the menu it was asked from is open.
+    kept: Option<String>,
     title_presses: (u32, f64),
-}
-
-/// The buttons that light up under a finger, from 0 to 1.
-pub(crate) struct Lights(Vec<(Button, Live<f32>)>);
-
-const BUTTONS: [Button; 12] = {
-    use Button::*;
-    [A, B, X, Y, L, R, Start, Select, Up, Down, Left, Right]
-};
-
-impl Lights {
-    fn new() -> Lights {
-        Lights(BUTTONS.map(|button| (button, Live::new(0.0))).into())
-    }
-
-    fn get(&self, button: Button) -> &Live<f32> {
-        let light = self.0.iter().find(|(b, _)| *b == button);
-        &light.expect("every button has its light").1
-    }
-
-    fn show(&self, held: &[Button]) {
-        for (button, light) in &self.0 {
-            light.set(if held.contains(button) { 1.0 } else { 0.0 });
-        }
-    }
 }
 
 /// What the screen the game is on must do after an event.
@@ -188,7 +186,14 @@ impl Play {
         let pipe = sound.as_ref().map(|s| s.pipe().clone()).unwrap_or_default();
         let title = start.file.file_stem().unwrap_or_default().to_string_lossy();
         let share = start.share.clone();
+        let placements = Placements::open(machine.folders.data.join("placements.json"));
         let play = Play {
+            palette: Palette::named(&title),
+            placements: RefCell::new(placements),
+            sheet: Sheet::default(),
+            focused: None,
+            back_on: menu::RESUME,
+            kept: None,
             title: title.into_owned(),
             game: Game::start(
                 start,
@@ -234,6 +239,11 @@ impl Play {
         self.title = title.to_owned();
     }
 
+    /// The colours its cover gives it.
+    pub(crate) fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
+    }
+
     /// Whether time passes in the game.
     pub(crate) fn runs(&self) -> bool {
         !self.away && matches!(self.mode, Mode::Playing | Mode::Measuring(_))
@@ -267,6 +277,14 @@ impl Play {
             self.recorder.borrow_mut().stop();
             self.computed.stop();
         }
+        if matches!(mode, Mode::Playing) {
+            self.kept = None;
+        }
+        self.back_on = match self.mode {
+            Mode::Placing => menu::PLACEMENT,
+            Mode::AskingReset => menu::RESET,
+            _ => menu::RESUME,
+        };
         self.mode = mode;
         self.follow();
         Then::Redraw
@@ -395,6 +413,9 @@ impl Play {
             _ if matches!(self.mode, Mode::Leaving) => {}
             (Asked::Reset | Asked::GoBack, Ok(())) => drop(self.turn_to(Mode::Playing)),
             (Asked::Reset, Err(_)) => drop(self.turn_to(Mode::Paused)),
+            (Asked::Snapshot, Ok(())) => {
+                self.kept = Some(moment(std::time::SystemTime::now()).1);
+            }
             _ => {}
         }
         Some(answer)
@@ -445,7 +466,7 @@ impl Play {
             Mode::Looking | Mode::Offered(_) => Then::Nothing,
             Mode::Paused | Mode::Measured(_) => self.resume(),
             Mode::AskingReset if self.is_moving() => Then::Nothing,
-            Mode::AskingReset => self.turn_to(Mode::Paused),
+            Mode::AskingReset | Mode::Placing => self.turn_to(Mode::Paused),
             Mode::Leaving => Then::Nothing,
         }
     }
@@ -479,6 +500,10 @@ impl Play {
     /// A gamepad came, or the last one left. The view is built again.
     pub(crate) fn set_gamepad(&mut self, gamepad: bool) {
         self.gamepad = gamepad;
+        // There are no buttons to place any more.
+        if gamepad && matches!(self.mode, Mode::Placing) {
+            self.mode = Mode::Paused;
+        }
     }
 
     pub(crate) fn swap(&mut self) -> Then {
@@ -608,35 +633,40 @@ impl Play {
 
     /// Where everything is in a window of this size. When that changes, what was held is let go:
     /// the fingers are no longer on what they pressed.
-    fn place(&self, console: Console, window: (f32, f32), safe: [f32; 4]) -> Rc<Fitted> {
+    fn place(&self, console: Console, window: (f32, f32), safe: [f32; 4]) -> (Rc<Fitted>, Hold) {
         let [top, right, bottom, left] = safe;
-        let area = Rect::new(
-            left,
-            top,
+        let area = (
             (window.0 - left - right).max(1.0),
             (window.1 - top - bottom).max(1.0),
         );
         let hold = match self.touch_buttons && !self.gamepad {
             false => Hold::HandsOff,
-            true if area.width > area.height => Hold::Landscape,
+            true if area.0 > area.1 => Hold::Landscape,
             true => Hold::Portrait,
         };
-        let now = Some((area, hold, console, self.swapped.get()));
+        let placement = self.placements.borrow().get(console, hold);
+        let now = Some((window, safe, hold, console, placement, self.swapped.get()));
         let mut placed = self.placed.borrow_mut();
         if placed.window != now {
-            let layout = Layout::standard(console, hold, (area.width, area.height));
+            let layout = Layout::ready(console, hold, placement, area);
             *placed = Placed {
                 window: now,
-                fitted: Rc::new(layout.fit(area)),
+                fitted: Rc::new(layout.fit(layout.area(window, safe))),
             };
+            self.sheet.clear();
             drop(placed);
             self.fingers.borrow_mut().clear();
             let on = self.touch_screen(&self.placed.borrow().fitted);
             self.pointer.place(on);
             self.send();
-            return self.placed.borrow().fitted.clone();
+            return (self.placed.borrow().fitted.clone(), hold);
         }
-        placed.fitted.clone()
+        (placed.fitted.clone(), hold)
+    }
+
+    /// How the player holds the game, once it was shown.
+    fn hold(&self) -> Option<Hold> {
+        self.placed.borrow().window.map(|(_, _, hold, ..)| hold)
     }
 
     /// Which of the console's screens, from the top, is shown at a place.

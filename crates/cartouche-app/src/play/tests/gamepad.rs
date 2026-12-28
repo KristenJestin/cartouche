@@ -74,6 +74,19 @@ impl Phone {
         focused.next().and_then(|each| each.key).unwrap_or_default()
     }
 
+    /// The directions go from row to row, up to this one: they are below the first, or above it.
+    pub(super) fn go_to(&mut self, key: &str) {
+        for way in [Way::Down, Way::Up] {
+            for _ in 0..8 {
+                if self.focus() == key {
+                    return;
+                }
+                self.hit(Control::Dpad(way));
+            }
+        }
+        panic!("no direction goes to {key}: {}", self.focus());
+    }
+
     fn keys_of_pad(&self) -> cartouche_input::Keys {
         let of = cartouche_input::Of::pad(&device(""));
         self.screen.state.controls.store.keys(&of).clone()
@@ -82,8 +95,7 @@ impl Phone {
     /// With the gamepad: the pause, then the screen of the keys.
     fn open_the_keys(&mut self) {
         self.hit(Control::Middle);
-        self.hit(Control::Dpad(Way::Down));
-        self.hit(Control::Dpad(Way::Right));
+        self.go_to("change-keys-in-game");
         self.hit(Control::East);
         assert!(self.shows("keys-screen"), "from {}", self.focus());
     }
@@ -144,10 +156,11 @@ fn a_gamepad_that_leaves_in_game_pauses_it_and_the_touch_buttons_come_back() {
     phone.axis(Axis::HatX, 1.0);
     phone.holds(&[A, RIGHT]);
     phone.unplug();
-    assert!(phone.shows("sheet") && phone.shows("a") && phone.shows("dpad"));
+    assert!(phone.shows("sheet"));
     assert_eq!(phone.place("top-screen"), before);
     assert!(phone.is_still());
     phone.tap("resume-game");
+    assert!(phone.shows("a") && phone.shows("dpad"));
     phone.holds(&[]);
 }
 
@@ -388,10 +401,7 @@ fn the_gamepad_goes_around_the_home_and_starts_a_game() {
     assert!(phone.play().is_some(), "from {on}");
     phone.until("the game is there", |phone| phone.shows("top-screen"));
     phone.hit(Control::Middle);
-    phone.hit(Control::Dpad(Way::Down));
-    phone.hit(Control::Dpad(Way::Down));
-    phone.hit(Control::Dpad(Way::Down));
-    assert_eq!(phone.focus(), "leave-game");
+    phone.go_to("leave-game");
     phone.hit(Control::East);
     phone.until("the home is back", |phone| phone.play().is_none());
     // One press goes on with it.
@@ -608,10 +618,7 @@ fn the_button_that_does_a_chooses_in_the_menus_and_b_goes_back() {
         phone.hit(b);
         assert!(!phone.shows("sheet"), "B goes back on {}", pad.name);
         phone.hit(Control::Middle);
-        for _ in 0..3 {
-            phone.hit(Control::Dpad(Way::Down));
-        }
-        assert_eq!(phone.focus(), "leave-game");
+        phone.go_to("leave-game");
         phone.hit(a);
         phone.until("A chose", |phone| phone.play().is_none());
     }

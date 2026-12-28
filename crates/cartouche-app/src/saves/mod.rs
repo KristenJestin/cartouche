@@ -261,8 +261,16 @@ impl State {
             );
             self.played_key = key;
             let title = self.saves.as_ref().map(|saves| saves.title.clone());
+            let palette = self.library.as_ref().and_then(|library| {
+                let mut games = library.games().iter();
+                let is_it = |game: &&Game| key.is_some() && game.key == key;
+                games.find(is_it).map(|game| self.palette_of(game))
+            });
             if let (Screen::Play(play), Some(title)) = (&mut self.screen, title) {
                 play.set_title(&title);
+                if let Some(palette) = palette {
+                    play.set_palette(palette);
+                }
             }
         } else if let (Screen::Play(play), Some(id)) = (&mut self.screen, to)
             && play.go_back(id.clone())

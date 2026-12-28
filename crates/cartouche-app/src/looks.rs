@@ -244,6 +244,16 @@ impl Looks {
             .map(|(_, look)| look.clone())
     }
 
+    /// The colours of a game, if one of its images was made.
+    pub fn palette(&self, game: &Subject) -> Option<Palette> {
+        let shelf = self.shelf.borrow();
+        let mut looks = shelf.looks.iter();
+        looks.find_map(|(wanted, kept)| {
+            let (look, _) = kept.look.as_ref()?;
+            wanted.game.is_same_game(game).then_some(look.palette)
+        })
+    }
+
     pub(crate) fn edge(&self) -> &Pixels {
         &self.edge
     }

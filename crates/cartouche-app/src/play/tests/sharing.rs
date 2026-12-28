@@ -16,7 +16,8 @@ use rune::{NetworkKind, NetworkStatus};
 use serde_json::json;
 
 use super::*;
-use crate::play::view::{RESUME, STAY, TAKE, WITHOUT};
+use crate::play::menu::RESUME;
+use crate::play::view::{STAY, TAKE, WITHOUT};
 use crate::saves::SAVES;
 
 /// It never saves by itself.

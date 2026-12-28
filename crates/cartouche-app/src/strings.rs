@@ -1,6 +1,6 @@
 //! Every text the player reads.
 
-use cartouche_core::layout::Button;
+use cartouche_core::layout::{Button, Placement};
 use cartouche_core::{Cause, Entry, Kind, MadeBy};
 use cartouche_input::{Action, Control, Letters, Way};
 use cartouche_library::{Error, plain_text};
@@ -87,19 +87,34 @@ pub const SIGN_IN_FIRST: &str = "Sign in to your server to get this game.";
 pub const UNREADABLE_TITLE: &str = "Your games cannot be read";
 
 pub const PAUSED: &str = "Paused";
-pub const RESUME_GAME: &str = "Resume the game";
 pub const LEAVE_GAME: &str = "Leave";
-pub const LEAVE_KEEPS: &str = "keeps where you are";
 pub const SNAPSHOT: &str = "Snapshot";
+/// Of a snapshot just taken, beside the time.
+pub const KEPT: &str = "Kept";
 pub const SNAPSHOT_KEPT: &str = "Snapshot kept in the saves.";
 pub const RESET: &str = "Restart";
-pub const RESET_ASKS: &str = "asks first";
 pub const RESET_TITLE: &str = "Restart the game?";
 pub const RESET_TEXT: &str = "Where you are is kept first: you can come back to it from the saves.";
+pub const KEEP_PLAYING: &str = "Keep playing";
 pub const RESETTING: &str = "Restarting…";
 pub const CANCEL: &str = "Cancel";
 /// The keys, where there is only room for a word.
 pub const KEYS_CELL: &str = "Keys";
+/// Where the touch buttons are: one of a few, chosen from the menu of a game.
+pub const PLACEMENT: &str = "Layout";
+pub const PLACEMENTS: &str = "Where the buttons are";
+pub const CHOSEN: &str = "chosen";
+pub const PLACEMENT_NOT_KEPT: &str = "Your layout could not be kept for the next time.";
+pub fn placement(placement: Placement) -> &'static str {
+    match placement {
+        Placement::Standard => "Standard",
+        Placement::Balanced => "Balanced",
+        Placement::SideBySide => "Side by side",
+        Placement::FullHeight => "Full height",
+        Placement::Stylus => "Stylus",
+        Placement::Higher => "Higher",
+    }
+}
 pub const GAME_STOPPED: &str = "The game had to stop";
 
 pub const LOOKING_FOR_SAVE: &str = "Looking for your save";

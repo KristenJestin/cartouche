@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use cartouche_core::{Cause, Entry, Kind, Listed, Received};
-use cartouche_input::{Control, Way};
+use cartouche_input::Control;
 use rune::{FileDialogKind, FileHandle, Key as Typed, KeyEvent};
 
 use super::*;
@@ -298,16 +298,17 @@ fn a_reset_asks_first_and_keeps_where_the_player_was() {
     phone.back();
     phone.press("reset-game");
     phone.settle();
-    assert!(phone.shows("ask-reset") && !phone.log().contains("reset"));
+    assert!(phone.shows("do-reset") && !phone.log().contains("reset"));
     // Android's back, then the button, change nothing.
     phone.back();
-    assert!(phone.shows("sheet") && !phone.shows("ask-reset"));
+    assert!(phone.shows("leave-game") && !phone.shows("do-reset"));
     phone.press("reset-game");
     phone.settle();
     phone.press("cancel-reset");
     phone.settle();
-    assert!(phone.shows("sheet") && !phone.log().contains("reset"));
+    assert!(!phone.shows("sheet") && !phone.log().contains("reset"));
 
+    phone.back();
     phone.press("reset-game");
     phone.settle();
     phone.update(|state, tx| {
@@ -731,15 +732,12 @@ fn the_whole_way_with_the_gamepad_alone() {
     phone.plug();
     phone.hit(Control::Middle);
     assert_eq!(phone.focus(), "resume-game");
-    phone.hit(Control::Dpad(Way::Down));
-    phone.hit(Control::Dpad(Way::Left));
-    assert_eq!(phone.focus(), "snapshot");
+    phone.go_to("snapshot");
     phone.hit(Control::East);
     phone.until("it is kept", |phone| {
         phone.screen.state.notice == Some(strings::SNAPSHOT_KEPT.into())
     });
-    phone.hit(Control::Dpad(Way::Right));
-    assert_eq!(phone.focus(), SAVES_IN_GAME);
+    phone.go_to(SAVES_IN_GAME);
     // Turned with the menu open, the focus stays.
     phone.turn(LANDSCAPE);
     assert_eq!(phone.focus(), SAVES_IN_GAME);
@@ -756,13 +754,11 @@ fn the_whole_way_with_the_gamepad_alone() {
     assert_eq!(phone.back_to().1, 1);
 
     phone.hit(Control::Middle);
-    phone.hit(Control::Dpad(Way::Down));
-    phone.hit(Control::Dpad(Way::Down));
-    assert_eq!(phone.focus(), "reset-game");
+    phone.go_to("reset-game");
     phone.hit(Control::East);
     assert_eq!(phone.focus(), "cancel-reset");
     phone.hit(Control::East);
-    assert!(phone.shows("sheet") && !phone.log().contains("reset"));
+    assert!(!phone.shows("sheet") && !phone.log().contains("reset"));
 }
 
 #[test]
@@ -777,12 +773,12 @@ fn the_whole_way_with_the_keyboard_alone() {
     key(&mut phone, Typed::Escape);
     assert!(phone.shows("sheet"));
     key(&mut phone, Typed::Down);
-    key(&mut phone, Typed::Left);
+    assert_eq!(phone.focus(), "snapshot");
     key(&mut phone, Typed::Enter);
     phone.until("it is kept", |phone| {
         phone.screen.state.notice == Some(strings::SNAPSHOT_KEPT.into())
     });
-    key(&mut phone, Typed::Right);
+    key(&mut phone, Typed::Down);
     key(&mut phone, Typed::Enter);
     phone.until("the list", |phone| phone.focus().starts_with("go-"));
     key(&mut phone, Typed::Escape);

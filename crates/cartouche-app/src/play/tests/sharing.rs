@@ -242,12 +242,14 @@ impl Phone {
         times.iter().map(days).collect()
     }
 
+    fn saved_here(&self) -> usize {
+        let list = self.list();
+        let is_here = |e: &&Entry| e.cause == Cause::Saved && e.from.is_none();
+        list.iter().filter(is_here).count()
+    }
+
     fn until_saved_here(&mut self) {
-        self.until("the game saved", |phone| {
-            let list = phone.list();
-            list.iter()
-                .any(|e| e.cause == Cause::Saved && e.from.is_none())
-        });
+        self.until("the game saved", |phone| phone.saved_here() > 0);
     }
 
     fn has_network(&mut self, has: bool) {
@@ -1701,9 +1703,12 @@ fn a_whole_evening_of_play_only_adds_to_the_server() {
     assert_eq!(server.state().uploads, 0, "it waits for the answer");
     phone.opens_the_game();
     phone.is_offered();
+    // The one of the first start is there already: a save made here after another device's is no
+    // reason to offer that one.
+    let before_it = phone.saved_here();
     phone.answers(TAKE);
     phone.until_it_plays();
-    phone.until_saved_here();
+    phone.until("it saved again", |phone| phone.saved_here() > before_it);
     phone.back();
     phone.screen.click("snapshot");
     phone.settle();

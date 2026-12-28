@@ -1,12 +1,2 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="18 18 72 72">
-  <defs><clipPath id="c"><rect x="18" y="18" width="72" height="72" rx="16"/></clipPath></defs><g clip-path="url(#c)"><g id="background">
-    <path fill="#f3b63f" fill-rule="evenodd" d="M0 0H108V108H0Z"/>
-  </g>
-  <g id="foreground">
-    <path fill="#2b2721" fill-rule="evenodd" d="M36 31H48A6 6 0 0 0 60 31H72A6 6 0 0 1 78 37V74A3 3 0 0 1 75 77H33A3 3 0 0 1 30 74V37A6 6 0 0 1 36 31Z"/>
-    <path fill="#ece5d8" fill-rule="evenodd" d="M38 41H70A3 3 0 0 1 73 44V61A3 3 0 0 1 70 64H38A3 3 0 0 1 35 61V44A3 3 0 0 1 38 41Z"/>
-    <path fill="#e8603c" fill-rule="evenodd" d="M59.5 48A4 4 0 1 1 67.5 48A4 4 0 1 1 59.5 48Z"/>
-    <path fill="#3f7350" fill-rule="evenodd" d="M35 57C41 49.5 47 49.5 53 55C58 59.500 66 58.500 73 53V61A3 3 0 0 1 70 64H38A3 3 0 0 1 35 61Z"/>
-    <path fill="#ece5d8" fill-rule="evenodd" d="M36.5 68.5H41.5V77H36.5ZM46.5 68.5H51.5V77H46.5ZM56.5 68.5H61.5V77H56.5ZM66.5 68.5H71.5V77H66.5Z"/>
-  </g>
-</g></svg>
+<!-- Made by tools/icons.py from assets/icon/cartouche.svg: change it there. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-8 -3 144 144"><rect x="-8" y="-3" width="144" height="144" rx="33" fill="#4a35c9"/><path fill="#eef3fb" d="M22 28H106Q116 28 116 38V90Q116 96 110 96H104V104Q104 110 98 110H30Q24 110 24 104V96H18Q12 96 12 90V38Q12 28 22 28Z"/><path fill="#2a1f66" d="M32 42H96Q102 42 102 48V72Q102 78 96 78H32Q26 78 26 72V48Q26 42 32 42Z"/><path fill="#8f7bff" d="M41.5 50Q41.5 48 43.5 48H48.5Q50.5 48 50.5 50V55.5H56Q58 55.5 58 57.5V62.5Q58 64.5 56 64.5H50.5V70Q50.5 72 48.5 72H43.5Q41.5 72 41.5 70V64.5H36Q34 64.5 34 62.5V57.5Q34 55.5 36 55.5H41.5Z"/><path fill="#ff6b47" d="M71.5 60A10.5 10.5 0 1 1 92.5 60A10.5 10.5 0 1 1 71.5 60Z"/><path fill="#4a35c9" d="M39 87H44Q46 87 46 89V100Q46 102 44 102H39Q37 102 37 100V89Q37 87 39 87ZM54 87H59Q61 87 61 89V100Q61 102 59 102H54Q52 102 52 100V89Q52 87 54 87ZM69 87H74Q76 87 76 89V100Q76 102 74 102H69Q67 102 67 100V89Q67 87 69 87ZM84 87H89Q91 87 91 89V100Q91 102 89 102H84Q82 102 82 100V89Q82 87 84 87Z"/></svg>

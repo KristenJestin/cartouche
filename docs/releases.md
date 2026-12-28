@@ -85,7 +85,9 @@ folder must stay beside the program. No build updates by itself: a new version i
 On Linux, `install.sh` does it (README). It takes the Linux archive of a release, checks it against
 the SHA-256 GitHub gives for that file, and replaces `~/.local/lib/cartouche` as a whole. The Linux
 archive carries the menu entry and the icon (`share/`, from `assets/linux`); for a release made
-before it did, the script takes them from `dev`. `tools/test-install.sh` tries it against a fake
+before it did, the script takes them from `dev`. The macOS archive carries `cartouche.icns`, and the
+Windows program holds its icon. All icons are made from `assets/icon/cartouche.svg` by
+`tools/icons.py`, and committed. `tools/test-install.sh` tries it against a fake
 server.
 
 | System | Needs | At first launch |

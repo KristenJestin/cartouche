@@ -97,6 +97,7 @@ fn started(
 
 pub fn run() {
     rune::set_app_id(APP_ID);
+    platform::window_icon();
     let dirs = AppDirs::new(APP_ID);
     let folder = |of: fn(&AppDirs) -> &Path| {
         dirs.as_ref()

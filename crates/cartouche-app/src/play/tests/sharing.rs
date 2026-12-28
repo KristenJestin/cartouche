@@ -1173,9 +1173,14 @@ fn a_no_is_remembered_and_the_save_can_still_be_found_in_the_list() {
     let list = phone.list();
     let brought = list.iter().find(|entry| entry.from.is_some()).unwrap();
     phone.screen.click(SAVES);
-    let go = crate::saves::view::go_key(&brought.id);
-    phone.until("the list", |phone| phone.shows(&go));
+    let row = crate::saves::list::key_of(&brought.id);
+    phone.until("the list", |phone| phone.shows(&row));
     phone.settle();
+    let go = crate::saves::view::go_key(&brought.id);
+    if !phone.shows(&go) {
+        phone.screen.click(&row);
+        phone.settle();
+    }
     phone.screen.click(&go);
     phone.until_it_plays();
     assert_eq!(phone.save(), Some(there(1)));
@@ -1786,4 +1791,21 @@ fn a_whole_evening_of_play_only_adds_to_the_server() {
         before.len() as u64 + 1 + state.uploads,
         "each is one more"
     );
+}
+
+#[test]
+fn the_offer_is_answered_from_every_window() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    for window in super::reach::SHAPES {
+        phone.turn(window);
+        phone.settle();
+        phone.focus_on(TAKE);
+        phone.all_is_reached("the offer", window);
+        assert!(phone.shows("opens-on-title"));
+    }
 }

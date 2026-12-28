@@ -95,8 +95,8 @@ fn add_older(data: &Path) {
     let mut games = std::fs::read_dir(data.join("saves")).unwrap().flatten();
     let game = games.next().unwrap().path();
     let timeline = Timeline::open(&game, System::Ds).unwrap();
-    for each in 0..60_u8 {
-        let hours = 20 + 9 * u64::from(60 - each);
+    for each in 0..26_u8 {
+        let hours = 20 + 9 * u64::from(26 - each);
         let received = Received {
             id: EntryId::parse(&format!("{each:032x}")).unwrap(),
             from: "Living room".into(),
@@ -105,7 +105,7 @@ fn add_older(data: &Path) {
         };
         timeline.receive(received).unwrap();
     }
-    let hurt = format!("{:032x}", 58);
+    let hurt = format!("{:032x}", 24);
     for entry in std::fs::read_dir(game.join("entries")).unwrap().flatten() {
         if entry.file_name().to_string_lossy().contains(&hurt) {
             std::fs::write(entry.path(), "not an entry").unwrap();
@@ -185,10 +185,22 @@ fn main() {
     screen.draw("import-refused");
     screen.back();
     add_older(&data);
+    // Then they play here again.
+    screen.click("resume");
+    screen.until("the game", |screen| screen.shows("top-screen"));
+    screen.rest(1200);
+    screen.back();
+    screen.click("snapshot");
+    screen.leave();
     screen.click("saves");
     screen.draw("list-long");
+    screen.click("to-day-3");
+    screen.draw("list-day");
     let runtime = screen.stepper.runtime_mut();
-    runtime.update(|_: &mut State, tx| tx.scroll_to_y("saves-list", 640.0));
+    runtime.update(|_: &mut State, tx| tx.scroll_to_y("saves-list", 0.0));
+    screen.rest(300);
+    let runtime = screen.stepper.runtime_mut();
+    runtime.update(|_: &mut State, tx| tx.scroll_to_y("saves-list", 460.0));
     screen.rest(600);
     screen.draw("list-unreadable");
 }

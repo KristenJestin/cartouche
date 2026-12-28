@@ -16,6 +16,7 @@ use rune::{
 };
 
 use crate::add::Add;
+use crate::brush::{Brush, Grid, Sheet};
 use crate::controls::Controls;
 use crate::games::Games;
 use crate::invented;
@@ -23,7 +24,7 @@ use crate::layout::{GRID_FROM, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
-use crate::pages;
+use crate::pages::{self, Window};
 use crate::palette::Palette;
 use crate::passage::Passage;
 use crate::play::{self, Machine, Mode, Play, Start, Then};
@@ -108,9 +109,15 @@ pub struct State {
     pub(crate) screen: Screen,
     /// From the home to a game, or back: only what is drawn of it.
     pub(crate) passage: Option<Passage>,
+    /// The button in pixels the keyboard or the gamepad is on, by its key.
+    pub(crate) focused: Option<String>,
+    /// What is drawn on every screen but a game.
+    pub(crate) sheet: Sheet,
     /// The system asks for less motion. As the view last heard it.
     pub(crate) is_still: Cell<bool>,
 
+    /// The window the view last used, for what is built after it.
+    pub(crate) window: Cell<Option<Window>>,
     /// The layout the view last used. The view only has `&State`.
     pub(crate) layout: Cell<Option<Layout>>,
     /// The game shown, by its rank, while there are few of them.
@@ -207,7 +214,10 @@ impl State {
             looks: None,
             screen: Screen::Home,
             passage: None,
+            focused: None,
+            sheet: Sheet::default(),
             is_still: Cell::new(false),
+            window: Cell::new(None),
             layout: Cell::new(None),
             page: 0,
             pages: 0.0,
@@ -535,14 +545,19 @@ impl State {
             changed = true;
         }
         self.keep_page(tx);
+        if self.focused.is_some() && self.focused.as_deref() != tx.focused() {
+            // It left the screen with the focus.
+            self.focused = None;
+            changed = true;
+        }
         // What the games become waits for the end of the one being played: nothing builds the view
         // meanwhile.
         if !matches!(self.screen, Screen::Play(_)) {
             changed |= self.poll_games(tx);
             changed |= self.poll_add(tx);
             changed |= self.poll_looks(now, tx);
-        } else if self.passage.is_some() {
-            // The home is still seen.
+        } else if self.passage.is_some() || self.saves.is_some() || self.shows_a_page() {
+            // The home is still seen, or the game is over which a page is.
             changed |= self.poll_looks(now, tx);
         }
         if self.notice.is_some() && now >= self.notice_until {
@@ -557,6 +572,9 @@ impl State {
         }
         changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
+        if let (Screen::Play(play), Some(waker)) = (&mut self.screen, &self.waker) {
+            changed |= play.look_at_offer(waker);
+        }
         changed |= self.poll_passage(now, tx);
         changed |= self.poll_saves(tx);
         changed | self.poll_measure(now, tx)
@@ -618,6 +636,35 @@ impl State {
             // An invented game.
             _ => self.say(strings::NO_PLAY_YET, tx),
         }
+    }
+
+    pub(crate) fn window(&self) -> Option<Window> {
+        self.window.get()
+    }
+
+    /// What every screen but a game draws with.
+    pub(crate) fn brush(&self, palette: Palette) -> Brush<'_> {
+        let layout = self.window.get().map(|window| window.layout);
+        let (window, scale) = layout.map_or(((1.0, 1.0), 1.0), |all| (all.window, all.scale));
+        Brush {
+            grid: Grid::new(window, scale),
+            palette,
+            sheet: &self.sheet,
+            focused: self.focused.as_deref(),
+        }
+    }
+
+    fn shows_a_page(&self) -> bool {
+        matches!(&self.screen, Screen::Play(play) if play.shows_a_page())
+    }
+
+    /// How the game that is played looks.
+    pub(crate) fn played_subject(&self, play: &Play) -> Subject {
+        let games = self.library.as_ref().map(|library| library.games());
+        let mut games = games.unwrap_or_default().iter();
+        let is_it = |game: &&Game| self.played_key.is_some() && game.key == self.played_key;
+        let known = games.find(is_it).map(Subject::of);
+        known.unwrap_or_else(|| Subject::named(play.title()))
     }
 
     /// The colours a game is shown with.

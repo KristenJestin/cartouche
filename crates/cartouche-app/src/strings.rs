@@ -239,6 +239,14 @@ pub fn key_line(action: &str, keys: &str) -> String {
     format!("{action}, {keys}")
 }
 
+/// The keys of the button whose next one is awaited.
+pub fn key_now(keys: &str) -> String {
+    match keys {
+        "" => "It has none now.".into(),
+        keys => format!("Now: {keys}"),
+    }
+}
+
 /// A button of a gamepad: the four under the right thumb by what is printed on them.
 pub fn control(control: Option<Control>, letters: Letters) -> String {
     let way = |way| match way {
@@ -458,6 +466,27 @@ pub fn go_back_to(time: &str, kind: &str) -> String {
 
 pub fn time(at: LocalTime) -> String {
     format!("{:02}:{:02}", at.hour, at.minute)
+}
+
+/// A day of the list, where there is little room.
+pub fn short_day(day: &str) -> String {
+    let mut words = day.split(' ');
+    match (words.next(), words.next()) {
+        (Some(number), Some(month)) => format!("{number} {}", month.get(..3).unwrap_or(month)),
+        _ => day.to_owned(),
+    }
+}
+
+pub fn day_of(day: &str, count: usize) -> String {
+    match count {
+        1 => format!("{day}, 1 save"),
+        count => format!("{day}, {count} saves"),
+    }
+}
+
+/// What a screen reader says of an entry of the saves.
+pub fn entry_line(time: &str, kind: &str, cause: &str) -> String {
+    format!("{time}, {kind}, {cause}")
 }
 
 /// The day of an entry, above the entries of that day.

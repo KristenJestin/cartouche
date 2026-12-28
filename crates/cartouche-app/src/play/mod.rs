@@ -11,7 +11,6 @@ mod output;
 mod placements;
 mod pointer;
 pub mod sound;
-mod sprites;
 pub(crate) mod view;
 
 use std::cell::{Cell, RefCell};
@@ -27,7 +26,7 @@ use cartouche_input::{Action, PadId};
 use cartouche_sync::Newer;
 use rune::{BackGestureEvent, TouchEvent, TouchPhase, Waker};
 
-use buttons::{Lights, Sheet};
+use buttons::Lights;
 use game::Game;
 pub use game::Lent;
 pub use game::{Answer, Asked, Folders, Start, Step};
@@ -38,10 +37,12 @@ use placements::Placements;
 use pointer::Pointer;
 use sound::{Keeper, Speakers};
 
+use crate::brush::{Grid, Sheet};
 use crate::measure::Recorder;
 use crate::palette::{Palette, Rgb};
 use crate::platform;
 use crate::saves::list::moment;
+use crate::saves::pictures::Pictures;
 use crate::sharing::Share;
 
 /// What a game needs of the program and of the system.
@@ -57,7 +58,7 @@ pub struct Machine {
 
 /// The points to a square of what is drawn around a game.
 pub(crate) fn square(window: (f32, f32), scale: f32) -> f32 {
-    buttons::Grid::new(window, scale).unit
+    Grid::new(window, scale).unit
 }
 
 /// The mouse, among the fingers.
@@ -154,12 +155,12 @@ pub(crate) struct Play {
     keys: Vec<Key>,
     pointer: Pointer,
     lights: Lights,
-    sheet: Sheet,
+    /// Of what is offered, once it is.
+    pictures: Option<Pictures>,
+    pub(crate) sheet: Sheet,
     /// The game's own colours.
-    palette: Palette,
+    pub(crate) palette: Palette,
     placements: RefCell<Placements>,
-    /// The row of the menu the keyboard or the gamepad is on.
-    focused: Option<&'static str>,
     /// The row the keyboard goes to when the menu opens: the one that opened what is closed.
     pub(crate) back_on: &'static str,
     /// When the snapshot was taken, while the menu it was asked from is open.
@@ -196,8 +197,8 @@ impl Play {
         let play = Play {
             palette: Palette::named(&title),
             placements: RefCell::new(placements),
+            pictures: None,
             sheet: Sheet::default(),
-            focused: None,
             back_on: menu::RESUME,
             kept: None,
             title: title.into_owned(),
@@ -366,6 +367,36 @@ impl Play {
             is_first,
             since,
         }))
+    }
+
+    /// A page is over the game, with a picture of its own.
+    pub(crate) fn shows_a_page(&self) -> bool {
+        let asks = matches!(self.mode, Mode::Looking | Mode::Offered(_));
+        asks || self.failure.is_some() || self.stopped.is_some()
+    }
+
+    /// Reads the picture of the moment on offer. Returns whether it came.
+    pub(crate) fn look_at_offer(&mut self, waker: &Waker) -> bool {
+        if !matches!(self.mode, Mode::Offered(_)) {
+            self.pictures = None;
+            return false;
+        }
+        if self.pictures.is_none()
+            && let Some(timeline) = self.timeline()
+        {
+            self.pictures = Some(Pictures::new(timeline, waker.clone()));
+            return true;
+        }
+        self.pictures.as_ref().is_some_and(Pictures::advance)
+    }
+
+    /// What the moment on offer looks like, when it was sent with it.
+    fn offered_picture(&self) -> Option<rune::Pixels> {
+        let Mode::Offered(offer) = &self.mode else {
+            return None;
+        };
+        let entry = offer.newer.entry.as_ref()?;
+        self.pictures.as_ref()?.get(entry)
     }
 
     /// The offer, once it can be answered.

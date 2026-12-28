@@ -2,6 +2,7 @@
 
 mod accounts;
 mod add;
+mod brush;
 mod controls;
 mod games;
 mod home;
@@ -19,6 +20,8 @@ pub mod play;
 mod saves;
 mod server;
 mod sharing;
+mod sprites;
+mod stage;
 pub mod strings;
 mod theme;
 pub mod update;

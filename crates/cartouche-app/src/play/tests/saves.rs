@@ -8,6 +8,7 @@ use cartouche_input::Control;
 use rune::{FileDialogKind, FileHandle, Key as Typed, KeyEvent};
 
 use super::*;
+use crate::saves::list::key_of;
 use crate::saves::view::{export_key, go_key};
 use crate::saves::{LIST, SAVES, SAVES_IN_GAME};
 
@@ -26,6 +27,19 @@ impl Phone {
     fn press(&mut self, key: &str) {
         self.screen.click(key);
         self.frame();
+    }
+
+    /// Opens an entry, then goes back to it.
+    fn go_back_to(&mut self, entry: &Entry) {
+        self.choose(entry);
+        self.press(&go_key(&entry.id));
+    }
+
+    fn choose(&mut self, entry: &Entry) {
+        if !self.shows(&go_key(&entry.id)) {
+            self.press(&key_of(&entry.id));
+            self.settle();
+        }
     }
 
     fn update(&mut self, what: impl FnOnce(&mut State, &mut rune::Tx) + Send + 'static) {
@@ -375,7 +389,7 @@ fn going_back_in_game_then_undoing_it_gives_the_same_moment_byte_for_byte() {
         assert!(phone.entries().contains(each), "{each:?} was lost");
     }
     phone.seen(false);
-    phone.press(&go_key(&present.id));
+    phone.go_back_to(&present);
     phone.until("it went back", |phone| phone.back_to().1 == 2);
     phone.until("the list is closed", |phone| !phone.shows("saves-screen"));
     assert!(phone.back_to().0 > early + 100);
@@ -405,7 +419,7 @@ fn going_back_from_the_home_then_undoing_it_loses_nothing() {
     phone.open_saves(SAVES);
     let (old, left) = (phone.entry(Cause::Asked), phone.entry(Cause::Leaving));
     let before = phone.entries();
-    phone.press(&go_key(&old.id));
+    phone.go_back_to(&old);
     phone.runs();
     let (early, _) = phone.back_to();
     assert_eq!(phone.screen.state.notice, Some(strings::WAS_KEPT.into()));
@@ -415,7 +429,7 @@ fn going_back_from_the_home_then_undoing_it_loses_nothing() {
     for each in &before {
         assert!(phone.entries().contains(each), "{each:?} was lost");
     }
-    phone.press(&go_key(&left.id));
+    phone.go_back_to(&left);
     phone.runs();
     let (late, _) = phone.back_to();
     assert!(late > early + 100, "{late} then {early}");
@@ -437,7 +451,7 @@ fn the_home_says_where_the_player_is_and_resumes_there_from_the_list() {
     let left = phone.entry(Cause::Leaving);
     let rows = phone.screen.state.saves.as_ref().unwrap().rows.clone();
     assert_eq!(rows.unwrap().resumes, Some(left.id.clone()));
-    phone.press(&go_key(&left.id));
+    phone.go_back_to(&left);
     phone.runs();
     assert_eq!(phone.back_to().1, 1);
     assert_eq!(phone.screen.state.notice, None, "nothing was replaced");
@@ -454,7 +468,7 @@ fn going_back_to_what_is_damaged_since_is_said_and_changes_nothing() {
     phone.open_saves(SAVES_IN_GAME);
     let old = phone.entry(Cause::Asked);
     phone.damage(&old);
-    phone.press(&go_key(&old.id));
+    phone.go_back_to(&old);
     phone.until_said("Nothing changed: you are where you were.");
     assert_eq!(phone.back_to().1, 0);
     phone.back();
@@ -472,11 +486,11 @@ fn going_back_to_what_is_damaged_since_is_said_and_changes_nothing() {
     phone.open_saves(SAVES);
     let old = phone.entry(Cause::Asked);
     phone.damage(&old);
-    phone.press(&go_key(&old.id));
+    phone.go_back_to(&old);
     phone.until_said("Nothing changed: you are where you were.");
     assert!(phone.play().is_none() && phone.shows("saves-screen"));
     let left = phone.entry(Cause::Leaving);
-    phone.press(&go_key(&left.id));
+    phone.go_back_to(&left);
     phone.runs();
 }
 
@@ -496,7 +510,7 @@ fn a_game_that_cannot_go_on_ends_says_so_and_loses_nothing() {
     let file = phone.game_file();
     let away = file.with_extension("away");
     std::fs::rename(&file, &away).unwrap();
-    phone.press(&go_key(&save.id));
+    phone.go_back_to(&save);
     phone.until("it is said", |phone| phone.shows("failed"));
     phone.settle();
     assert!(!phone.shows("saves-screen") && !phone.sounds());
@@ -565,7 +579,7 @@ fn turning_the_phone_keeps_the_list_open_at_the_same_place() {
     let entries = phone.entries();
     let seen = |phone: &Phone, height: f32| -> Vec<usize> {
         let on_screen = |entry: &Entry| {
-            let place = phone.screen.presented(&go_key(&entry.id));
+            let place = phone.screen.presented(&key_of(&entry.id));
             place.is_some_and(|([_, y, _, h], ..)| y >= 70.0 && y + h <= height)
         };
         let all = entries.iter().enumerate();
@@ -580,12 +594,6 @@ fn turning_the_phone_keeps_the_list_open_at_the_same_place() {
         let turned = seen(&phone, LANDSCAPE.1);
         let first = turned.first().copied().unwrap_or_default();
         assert!(before.contains(&first), "{before:?} then {turned:?}");
-        // Side by side: it uses the width.
-        let places: Vec<_> = turned
-            .iter()
-            .map(|at| phone.place(&go_key(&entries[*at].id)))
-            .collect();
-        assert!(places.windows(2).any(|two| two[0][1] == two[1][1]));
         phone.turn(PORTRAIT);
         assert_eq!(seen(&phone, PORTRAIT.1), before);
     }
@@ -610,7 +618,7 @@ fn an_unreadable_entry_has_its_line_and_hurts_no_other() {
     };
     assert!(says(strings::UNREADABLE_ENTRY));
     let other = phone.entries()[0].clone();
-    phone.press(&go_key(&other.id));
+    phone.go_back_to(&other);
     phone.runs();
 }
 
@@ -669,7 +677,7 @@ fn an_imported_save_joins_the_list_and_the_game_does_not_change() {
     assert_eq!(phone.save(), before);
 
     let brought = phone.entry(Cause::Imported);
-    phone.press(&go_key(&brought.id));
+    phone.go_back_to(&brought);
     phone.runs();
     phone.leave();
     assert_eq!(phone.save(), Some(vec![2; 512]));
@@ -708,6 +716,7 @@ fn an_export_writes_the_save_as_the_game_has_it() {
     assert_eq!(save.kind, Kind::Save);
     let snapshot = phone.entry(Cause::Leaving);
     assert!(!phone.shows(&export_key(&snapshot.id)));
+    phone.choose(&save);
     phone.press(&export_key(&save.id));
     let (kind, options) = phone.screen.file_dialog().unwrap();
     assert_eq!(kind, FileDialogKind::Save);
@@ -718,6 +727,7 @@ fn an_export_writes_the_save_as_the_game_has_it() {
     assert_eq!(std::fs::read(&to).unwrap(), saved());
 
     // A folder that is not there: said, and nothing else.
+    phone.choose(&save);
     phone.press(&export_key(&save.id));
     let nowhere = phone.folder.path().join("nowhere/exported.sav");
     phone.pick(Some(FileHandle::from_path(nowhere)));
@@ -843,7 +853,7 @@ fn going_back_or_restarting_then_leaving_at_once_resumes_there() {
     let old = phone.entry(Cause::Asked);
     // Time does not go on while the app is not on the screen.
     phone.seen(false);
-    phone.press(&go_key(&old.id));
+    phone.go_back_to(&old);
     phone.until("the list is closed", |phone| !phone.shows("saves-screen"));
     phone.leave();
     phone.open_saves(SAVES);
@@ -883,7 +893,7 @@ fn where_the_player_was_that_cannot_be_opened_is_said_from_the_home_and_from_the
         let left = phone.resumes();
         phone.spoil(&left);
         if from_list {
-            phone.press(&go_key(&left.id));
+            phone.go_back_to(&left);
         } else {
             phone.back();
             phone.press("resume");
@@ -978,6 +988,7 @@ fn an_export_that_stops_halfway_says_that_the_file_may_be_incomplete() {
     let mut phone = with_many(0, PORTRAIT);
     phone.open_saves(SAVES);
     let save = phone.entry(Cause::Saved);
+    phone.choose(&save);
     phone.press(&export_key(&save.id));
     let half = Slow(Mutex::new(None));
     phone.pick(Some(FileHandle::from_provider("half.sav", half)));

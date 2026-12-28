@@ -1,29 +1,34 @@
-//! What the screens that add games draw: one question at a time, in a column in the middle.
+//! What the screens that add games draw: one question at a time.
 
-use rune::{El, Icon, ScrollSpec, Sequence, Tx, col, el, icon, row, text, text_input};
+use rune::{El, Sequence, Tx, col, el, row, text, text_input};
 
 use super::{ADDRESS_FIELD, Add, Page, SignIn};
+use crate::brush::{Brush, Button};
 use crate::games::{Adding, Look};
 use crate::home::State;
+use crate::looks::Subject;
+use crate::pages::{Window, edged, steps};
 use crate::server::Step;
+use crate::sprites::Mark;
+use crate::stage::{Scene, Stage, Subjects, line};
 use crate::strings;
-use crate::theme::{colour, icon as icons, motion, size, type_};
-use crate::view::{bar, icon_button};
+use crate::theme::{colour, motion, type_};
 
-pub(crate) fn add(s: &State, add: &Add, bottom: f32) -> El {
+pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
+    let stage = Stage { window, brush };
     let look = s.games.as_ref().map(|games| games.look());
     let look = look.unwrap_or_default();
     let (name, page) = match &add.page {
-        Page::Choice => ("choice", choice(&look)),
-        Page::Files => files(look.adding.unwrap_or_default()),
-        Page::Server(sign_in) => server(s, sign_in),
+        Page::Choice => ("choice", choice(&look, &stage)),
+        Page::Files => files(look.adding.unwrap_or_default(), &stage),
+        Page::Server(sign_in) => server(s, sign_in, &stage),
     };
     let wrong = add.wrong.map(|wrong| {
         el().key("wrong")
             .w_full()
-            .mt(size::CARD_PADDING)
+            .mt(14.0)
             .transition(motion::rise())
-            .child(line(wrong, colour::text()))
+            .child(line(wrong, colour::warning()))
     });
     // Under the address and its button, over the keyboard.
     let page = col()
@@ -34,162 +39,87 @@ pub(crate) fn add(s: &State, add: &Add, bottom: f32) -> El {
         .child(page)
         .children(wrong);
     let page = match &add.page {
-        Page::Server(sign_in) if sign_in.may_be_plain => page.child(
-            button("try-plain", strings::TRY_NOT_PRIVATE, Tone::Second)
-                .mt(size::CARD_PADDING)
-                .on_press(|s: &mut State, tx: &mut Tx| s.look_for_plain_server(tx)),
-        ),
+        Page::Server(sign_in) if sign_in.may_be_plain => {
+            let plain = Button {
+                mark: None,
+                ..Button::new(
+                    "try-plain",
+                    Mark::Server,
+                    strings::TRY_NOT_PRIVATE,
+                    State::look_for_plain_server,
+                )
+            };
+            page.child(stage.buttons(vec![plain], stage.words()).mt(14.0))
+        }
         _ => page,
     };
-    let back = icon_button("back", strings::BACK, &icons::BACK)
-        .on_press(|s: &mut State, tx: &mut Tx| s.back_from_add(tx));
-    let title = text(strings::ADD_GAME)
-        .font(type_::SHELF)
-        .color(colour::text());
-    col()
-        .key("add-screen")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .transition(motion::fade())
+    // A page with a question of its own has it as its title.
+    let is_choice = matches!(add.page, Page::Choice);
+    let title = if is_choice && stage.is_upright() {
+        Some(stage.title(strings::ADD_GAME))
+    } else if is_choice {
+        None
+    } else {
+        Some(
+            text(strings::ADD_GAME)
+                .font(type_::LINK)
+                .color(colour::words_dim()),
+        )
+    };
+    let head = stage.head(State::back_from_add, title, None, stage.words());
+    let app = Subjects::Game(Subject::default());
+    stage
+        .scene(
+            s,
+            Scene {
+                key: "add-screen",
+                head: Some(head),
+                upright: is_choice.then(|| app.clone()),
+                beside: app,
+                words: page,
+            },
+        )
         // Android's back is Escape too.
         .on_escape(|s: &mut State, tx: &mut Tx| s.back_from_add(tx))
-        .child(
-            bar().pl(size::MARGIN - size::BAR_TOP).child(
-                row()
-                    .items_center()
-                    .gap(size::PILL_EDGE)
-                    .child(back)
-                    .child(title),
-            ),
-        )
-        .child(
-            col()
-                .key("add-page")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col().w_full().items_center().child(
-                        col()
-                            .w_full()
-                            .max_w(size::PAGE)
-                            .px(size::MARGIN)
-                            .pt(size::BUTTON_GAP)
-                            .pb(bottom)
-                            .child(page),
-                    ),
-                ),
-        )
 }
 
-enum Tone {
-    Main,
-    Second,
-}
-
-fn button(key: &'static str, name: &'static str, tone: Tone) -> El {
-    let (fill, pressed, ink) = match tone {
-        Tone::Main => (
-            colour::accent(),
-            colour::accent_pressed(),
-            colour::on_accent(),
-        ),
-        Tone::Second => (colour::raised(), colour::raised_pressed(), colour::text()),
-    };
-    row()
-        .key(key)
-        .role("button")
-        .label(name)
-        .focusable(true)
-        .w_full()
-        .h(size::BUTTON)
-        .radius(size::BUTTON / 2.0)
-        .center()
-        .fill(fill)
-        .press_fill(pressed)
-        .press_scale(motion::PRESSED)
-        .child(text(name).font(type_::BUTTON).color(ink))
-}
-
-fn title(words: &str) -> El {
-    text(words)
-        .w_full()
-        .font(type_::TITLE)
-        .color(colour::text())
-        .wrap()
-}
-
-fn line(words: &str, ink: rune::Color) -> El {
-    text(words).w_full().font(type_::BODY).color(ink).wrap()
-}
-
-fn choice(look: &Look) -> El {
-    let one = |key: &'static str, drawing: &'static Icon, name: &'static str, words: &str| {
-        row()
-            .key(key)
-            .role("button")
-            .label(name)
-            .focusable(true)
-            .w_full()
-            .h(size::CHOICE)
-            .px(size::CARD_PADDING)
-            .gap(size::CARD_PADDING)
-            .radius(size::CARD_RADIUS)
-            .items_center()
-            .fill(colour::card())
-            .hover_fill(colour::raised())
-            .press_fill(colour::raised())
-            .press_scale(motion::PRESSED)
-            .child(
-                el().size(size::TOUCH, size::TOUCH)
-                    .radius(size::TOUCH / 2.0)
-                    .center()
-                    .fill(colour::raised())
-                    .child(icon(drawing, size::ICON).color(colour::accent())),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        text(name)
-                            .font(type_::SHELF)
-                            .color(colour::text())
-                            .truncate(),
-                    )
-                    .child(
-                        text(words)
-                            .font(type_::BODY)
-                            .color(colour::dim())
-                            .truncate(),
-                    ),
-            )
-    };
+fn choice(look: &Look, stage: &Stage) -> El {
     let server = match &look.address {
         Some(address) => strings::signed_in_to(address),
         None => strings::FROM_SERVER_TEXT.to_owned(),
     };
-    col()
-        .w_full()
-        .gap(size::COVER_GAP)
-        .child(
-            one(
-                "from-device",
-                &icons::DEVICE,
-                strings::FROM_DEVICE,
-                strings::FROM_DEVICE_TEXT,
-            )
-            .on_press(|s: &mut State, tx: &mut Tx| s.pick_files(tx)),
-        )
-        .child(
-            one("from-server", &icons::SERVER, strings::FROM_SERVER, &server)
-                .on_press(|s: &mut State, tx: &mut Tx| s.open_server(tx)),
-        )
+    let grid = stage.brush.grid;
+    let size = (grid.whole(stage.words()), grid.whole(66.0));
+    let one = |button: Button, under: String| {
+        let button = Button {
+            under: Some(under),
+            ..button
+        };
+        stage.brush.button(button, size, (0.0, 0.0))
+    };
+    let device = Button::new(
+        "from-device",
+        Mark::Device,
+        strings::FROM_DEVICE,
+        State::pick_files,
+    );
+    let from_server = Button::new(
+        "from-server",
+        Mark::Server,
+        strings::FROM_SERVER,
+        State::open_server,
+    );
+    let page = col().w_full().gap(10.0);
+    let page = if stage.is_upright() {
+        page
+    } else {
+        page.child(stage.title(strings::ADD_GAME).mb(4.0))
+    };
+    page.child(one(device.main(), strings::FROM_DEVICE_TEXT.into()))
+        .child(one(from_server, server))
 }
 
-fn files(adding: Adding) -> (&'static str, El) {
+fn files(adding: Adding, stage: &Stage) -> (&'static str, El) {
     if adding.ended && !adding.refused.is_empty() {
         let refused = adding.refused.iter().enumerate().map(|(i, (name, why))| {
             col()
@@ -198,125 +128,103 @@ fn files(adding: Adding) -> (&'static str, El) {
                 .child(
                     text(name)
                         .w_full()
-                        .font(type_::COUNT)
-                        .color(colour::text())
+                        .font(type_::LINK)
+                        .color(colour::words())
                         .truncate(),
                 )
-                .child(line(&strings::not_added(why), colour::dim()))
+                .child(line(strings::not_added(why), colour::words_dim()))
         });
+        let done = Button::new(
+            "files-done",
+            Mark::Done,
+            strings::DONE,
+            |s: &mut State, _| {
+                s.close_files();
+            },
+        );
         let page = col()
             .w_full()
-            .child(title(strings::REFUSED_FILES))
-            .child(line(&strings::added(adding.added), colour::dim()).mt(4.0))
-            .child(
-                col()
-                    .w_full()
-                    .mt(size::CARD_PADDING)
-                    .gap(size::COVER_GAP)
-                    .children(refused),
-            )
-            .child(
-                button("files-done", strings::DONE, Tone::Main)
-                    .mt(size::MARGIN)
-                    .on_press(|s: &mut State| s.close_files()),
-            );
+            .child(stage.title(strings::REFUSED_FILES))
+            .child(line(strings::added(adding.added), colour::words_dim()).mt(4.0))
+            .child(col().w_full().mt(16.0).gap(12.0).children(refused))
+            .child(stage.buttons(vec![done.main()], stage.words()).mt(20.0));
         return ("refused", page);
     }
+    let percent = u64::from(adding.percent.unwrap_or(0));
     let page = col()
         .w_full()
-        .child(title(&strings::adding(adding.at.max(1), adding.count)))
+        .child(stage.title(&strings::adding(adding.at.max(1), adding.count)))
         .child(
             text(&adding.name)
                 .key("adding-name")
                 .w_full()
                 .mt(4.0)
-                .font(type_::BODY)
-                .color(colour::dim())
+                .font(type_::LINE)
+                .color(colour::words_dim())
                 .truncate(),
         )
-        .child(
-            progress(
-                f32::from(adding.percent.unwrap_or(0)) / 100.0,
-                colour::raised(),
-            )
-            .mt(size::CARD_PADDING),
-        );
+        .child(steps(percent, stage.words(), &stage.brush.palette, stage.window).mt(16.0));
     ("adding", page)
 }
 
-/// A bar as wide as what holds it.
-pub(crate) fn progress(part: f32, track: rune::Color) -> El {
-    let part = part.clamp(0.0, 1.0);
-    row()
-        .key("progress")
-        .w_full()
-        .h(size::PROGRESS)
-        .radius(size::PROGRESS / 2.0)
-        .fill(track)
-        .child(
-            el().key("done")
-                .grow(part)
-                .h(size::PROGRESS)
-                .radius(size::PROGRESS / 2.0)
-                .fill(colour::accent())
-                .motion(motion::MOVE),
-        )
-        .child(el().grow(1.0 - part))
-}
-
-fn server(s: &State, sign_in: &SignIn) -> (&'static str, El) {
+fn server(s: &State, sign_in: &SignIn, stage: &Stage) -> (&'static str, El) {
     let step = sign_in.attempt.as_ref().map(|attempt| attempt.step());
     match step {
-        None | Some(Step::Failed(_)) => ("address", address(s, false)),
-        Some(Step::Looking) => ("address", address(s, true)),
-        Some(Step::NotPrivate) => ("not-private", not_private()),
-        Some(Step::Code { code, page, silent }) => {
-            ("code", confirm(&code, &page, silent, sign_in.no_browser))
-        }
-        Some(Step::Denied) => ("denied", over(strings::DENIED)),
-        Some(Step::Expired) => ("expired", over(strings::EXPIRED)),
+        None | Some(Step::Failed(_)) => ("address", address(s, false, stage)),
+        Some(Step::Looking) => ("address", address(s, true, stage)),
+        Some(Step::NotPrivate) => ("not-private", not_private(stage)),
+        Some(Step::Code { code, page, silent }) => (
+            "code",
+            confirm(&code, &page, silent, sign_in.no_browser, stage),
+        ),
+        Some(Step::Denied) => ("denied", over(strings::DENIED, stage)),
+        Some(Step::Expired) => ("expired", over(strings::EXPIRED, stage)),
         // The home takes its place at the next image.
         Some(Step::Accepted) => ("accepted", col()),
     }
 }
 
-fn address(s: &State, is_looking: bool) -> El {
-    let field = row()
+fn address(s: &State, is_looking: bool, stage: &Stage) -> El {
+    let mid = colour::rgb(stage.brush.palette.mid);
+    let field = edged(stage.window, mid, mid)
+        .press_offset(0.0, 0.0)
         .w_full()
-        .h(size::BUTTON)
-        .mt(size::CARD_PADDING)
-        .px(size::MARGIN)
-        .radius(size::BUTTON / 2.0)
+        .h(52.0)
+        .mt(14.0)
+        .px(14.0)
         .items_center()
-        .fill(colour::raised())
         .child(
-            text_input(&s.address, type_::INPUT)
+            text_input(&s.address, type_::LINE)
                 .key(ADDRESS_FIELD)
                 .label(strings::ADDRESS_TITLE)
                 .grow(1.0)
-                .color(colour::text())
+                .color(colour::words())
                 .spellcheck(false)
-                .placeholder(strings::ADDRESS_HINT, colour::dim())
+                .placeholder(strings::ADDRESS_HINT, colour::words_dim())
                 .on_edit(|s: &mut State| &mut s.address)
                 .on_submit(|s: &mut State, tx: &mut Tx| s.look_for_server(tx)),
         );
     let go = if is_looking {
         el().key("looking")
             .w_full()
-            .h(size::BUTTON)
-            .mt(size::COVER_GAP)
+            .h(52.0)
+            .mt(12.0)
             .center()
             .transition(motion::fade())
             .child(awaited(strings::LOOKING))
     } else {
-        button("find-server", strings::CONTINUE, Tone::Main)
-            .mt(size::COVER_GAP)
-            .on_press(|s: &mut State, tx: &mut Tx| s.look_for_server(tx))
+        let find = Button::new(
+            "find-server",
+            Mark::Server,
+            strings::CONTINUE,
+            State::look_for_server,
+        );
+        stage.buttons(vec![find.main()], stage.words()).mt(12.0)
     };
     col()
         .w_full()
-        .child(title(strings::ADDRESS_TITLE))
-        .child(line(strings::ADDRESS_TEXT, colour::dim()).mt(4.0))
+        .child(stage.title(strings::ADDRESS_TITLE))
+        .child(line(strings::ADDRESS_TEXT, colour::words_dim()).mt(4.0))
         .child(field)
         .child(go)
 }
@@ -325,75 +233,93 @@ fn address(s: &State, is_looking: bool) -> El {
 fn awaited(words: &'static str) -> El {
     text(words)
         .key("awaited")
-        .font(type_::BODY)
-        .color(colour::dim())
+        .font(type_::LINE)
+        .color(colour::words_dim())
         .sequence(Sequence::new(motion::BREATHES).repeating())
 }
 
-fn not_private() -> El {
+fn not_private(stage: &Stage) -> El {
+    let on = Button::new("go-on", Mark::Play, strings::GO_ON, |s: &mut State, _| {
+        s.accept_not_private();
+    });
+    let change = Button::new(
+        "change-address",
+        Mark::Back,
+        strings::CHANGE_ADDRESS,
+        State::back_from_add,
+    );
     col()
         .w_full()
-        .child(title(strings::NOT_PRIVATE_TITLE))
-        .child(line(strings::NOT_PRIVATE_TEXT, colour::dim()).mt(4.0))
+        .child(stage.title(strings::NOT_PRIVATE_TITLE))
+        .child(line(strings::NOT_PRIVATE_TEXT, colour::words_dim()).mt(4.0))
         .child(
-            button("go-on", strings::GO_ON, Tone::Main)
-                .mt(size::MARGIN)
-                .on_press(|s: &mut State| s.accept_not_private()),
-        )
-        .child(
-            button("change-address", strings::CHANGE_ADDRESS, Tone::Second)
-                .mt(size::COVER_GAP)
-                .on_press(|s: &mut State, tx: &mut Tx| s.back_from_add(tx)),
+            stage
+                .buttons(vec![on.main(), change], stage.words())
+                .mt(20.0),
         )
 }
 
-fn confirm(code: &str, page: &str, silent: bool, no_browser: bool) -> El {
+fn confirm(code: &str, page: &str, silent: bool, no_browser: bool, stage: &Stage) -> El {
     let to_open = page.to_owned();
     let waiting = if silent {
         strings::STILL_TRYING
     } else {
         strings::WAITING
     };
+    let open = Button::new(
+        "open-page",
+        Mark::Export,
+        strings::OPEN_PAGE,
+        move |s, tx| {
+            s.open_code_page(&to_open, tx);
+        },
+    );
+    let scale = stage.window.layout.scale;
+    // As large as it goes on one line: it is compared with the one of another screen.
+    let fits = |size: &f32| {
+        rune::text::measure(code, &[], type_::name(*size, scale), None).0 <= stage.words()
+    };
+    let size = [93.0, 75.0, 62.0, 50.0].into_iter().find(fits);
     let mut content = col()
         .w_full()
-        .child(title(strings::CODE_TITLE))
+        .child(
+            text(strings::CODE_TITLE)
+                .font(type_::HEAD)
+                .color(colour::words()),
+        )
         .child(
             text(code)
                 .key("user-code")
                 .w_full()
-                .mt(size::BUTTON_GAP)
-                .font(type_::CODE)
-                .color(colour::accent())
+                .my(10.0)
+                .font(type_::name(size.unwrap_or(37.0), scale))
+                .color(colour::rgb(stage.brush.palette.ink))
                 .selectable(true),
         )
-        .child(line(strings::CODE_TEXT, colour::dim()).mt(4.0))
-        .child(
-            button("open-page", strings::OPEN_PAGE, Tone::Main)
-                .mt(size::MARGIN)
-                .on_press(move |s: &mut State, tx: &mut Tx| s.open_code_page(&to_open, tx)),
-        );
+        .child(line(strings::CODE_TEXT, colour::words_dim()))
+        .child(stage.buttons(vec![open.main()], stage.words()).mt(20.0));
     if no_browser {
         content = content.child(
             el().key("no-browser")
                 .w_full()
-                .mt(size::COVER_GAP)
+                .mt(12.0)
                 .transition(motion::rise())
-                .child(line(&strings::no_browser(page), colour::text())),
+                .child(line(strings::no_browser(page), colour::words())),
         );
     }
-    content.child(
-        el().w_full()
-            .mt(size::CARD_PADDING)
-            .center()
-            .child(awaited(waiting)),
-    )
+    content.child(row().w_full().mt(16.0).child(awaited(waiting)))
 }
 
 /// The code can no longer be confirmed.
-fn over(why: &'static str) -> El {
-    col().w_full().child(title(why)).child(
-        button("new-code", strings::NEW_CODE, Tone::Main)
-            .mt(size::MARGIN)
-            .on_press(|s: &mut State, tx: &mut Tx| s.look_for_server(tx)),
-    )
+fn over(why: &'static str, stage: &Stage) -> El {
+    let again = Button::new(
+        "new-code",
+        Mark::Restart,
+        strings::NEW_CODE,
+        State::look_for_server,
+    );
+    col()
+        .w_full()
+        .child(stage.title(why))
+        .child(stage.buttons(vec![again.main()], stage.words()).mt(20.0))
 }

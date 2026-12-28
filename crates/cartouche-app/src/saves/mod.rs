@@ -2,7 +2,7 @@
 //! the game does not run, and over the paused game when it does.
 
 pub(crate) mod list;
-mod pictures;
+pub(crate) mod pictures;
 pub(crate) mod view;
 
 use std::cell::Cell;
@@ -19,6 +19,8 @@ use rune::{
 
 use crate::home::{Screen, State};
 use crate::library::{Game, Place};
+use crate::looks::Subject;
+use crate::palette::Palette;
 use crate::play::{Answer, Asked, Start};
 use crate::strings;
 use list::{Clerk, Did, Job, Rows, key_of};
@@ -30,6 +32,7 @@ pub(crate) const SAVES_IN_GAME: &str = "saves-in-game";
 /// On the home, on the card of the last game.
 pub(crate) const SAVES: &str = "saves";
 const GRID: &str = "saves-grid";
+const DAYS: &str = "saves-days";
 const IMPORT: &str = "import-save";
 
 pub(crate) struct Saves {
@@ -44,6 +47,13 @@ pub(crate) struct Saves {
     /// `None` until they are read.
     pub(crate) rows: Option<Rc<Rows>>,
     pub(crate) pictures: Option<Pictures>,
+    /// How the game looks, and its colours.
+    subject: Subject,
+    pub(crate) palette: Palette,
+    /// The entry that is open, once the player chose one.
+    chosen: Option<EntryId>,
+    /// The day the list is at.
+    day: Cell<usize>,
     doing: Option<Doing>,
     /// What came of the last thing asked, until the next one.
     said: Option<String>,
@@ -105,9 +115,23 @@ impl Saves {
         (changed, told)
     }
 
+    /// The entry that is open: the newest one until the player chooses.
+    pub(crate) fn chosen(&self) -> Option<&EntryId> {
+        let rows = self.rows.as_ref()?;
+        let chosen = self.chosen.as_ref();
+        chosen
+            .filter(|id| rows.entry(id).is_some())
+            .or_else(|| rows.first())
+    }
+
     /// The game is on its way to another moment.
     fn is_moving(&self) -> bool {
         matches!(self.doing, Some(Doing::GoingBack(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn day(&self) -> usize {
+        self.day.get()
     }
 
     #[cfg(test)]
@@ -148,7 +172,9 @@ impl State {
         };
         let clerk = Clerk::new(None, waker);
         clerk.ask(Job::Open(file.clone(), machine.folders.clone()));
-        self.open_saves(game.title.clone(), Some((file.clone(), game.key)), clerk);
+        let looks = (Subject::of(game), self.palette_of(game));
+        let played = Some((file.clone(), game.key));
+        self.open_saves(game.title.clone(), looks, played, clerk);
     }
 
     /// The saves of the game that is paused.
@@ -162,14 +188,21 @@ impl State {
         let title = play.title().to_owned();
         let clerk = Clerk::new(Some(timeline.clone()), waker.clone());
         clerk.ask(Job::Read);
-        self.open_saves(title, None, clerk);
+        let looks = (self.played_subject(play), play.palette);
+        self.open_saves(title, looks, None, clerk);
         if let Some(saves) = &mut self.saves {
             saves.pictures = Some(Pictures::new(timeline, waker));
         }
         tx.blur();
     }
 
-    fn open_saves(&mut self, title: String, game: Option<(PathBuf, Option<Key>)>, clerk: Clerk) {
+    fn open_saves(
+        &mut self,
+        title: String,
+        (subject, palette): (Subject, Palette),
+        game: Option<(PathBuf, Option<Key>)>,
+        clerk: Clerk,
+    ) {
         self.notice = None;
         self.saves = Some(Saves {
             title,
@@ -179,11 +212,38 @@ impl State {
             this: Rc::new(()),
             rows: None,
             pictures: None,
+            subject,
+            palette,
+            chosen: None,
+            day: Cell::new(0),
             doing: None,
             said: None,
             window: Cell::default(),
             placed: Placed::default(),
         });
+    }
+
+    /// Opens an entry of the list. Nothing else happens until its button is pressed.
+    pub(crate) fn choose_save(&mut self, id: &EntryId, tx: &mut Tx) {
+        let Some(saves) = &mut self.saves else {
+            return;
+        };
+        saves.chosen = Some(id.clone());
+        if self.controls.by_pad || tx.by_keys() {
+            tx.focus_when_shown(view::go_key(id), true);
+        }
+        tx.scroll_into_view(key_of(id));
+        // For the picture the view is about to ask.
+        tx.wake_after(Duration::ZERO);
+    }
+
+    /// The list goes to one of its days.
+    pub(crate) fn show_day(&mut self, day: usize, tx: &mut Tx) {
+        let Some(saves) = &mut self.saves else {
+            return;
+        };
+        saves.day.set(day);
+        tx.scroll_key_to(view::day_key(day), 0.0);
     }
 
     /// Back to the home, or to the menu of the game.
@@ -201,10 +261,12 @@ impl State {
 
     /// The list moved, or its window changed.
     pub(crate) fn saves_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
-        tx.live_only();
         let Some(saves) = &mut self.saves else {
-            return;
+            return tx.live_only();
         };
+        if at.offset[1] > 0.0 || saves.day.replace(0) == 0 {
+            tx.live_only();
+        }
         let window = Some(saves.window.get());
         let placed = &mut saves.placed;
         let is_turned = placed.window.is_some() && placed.window != window;
@@ -219,11 +281,18 @@ impl State {
                 placed.place = None;
                 return;
             }
-            tx.read_anchor(GRID, |s: &mut State, anchor, tx| {
-                tx.live_only();
-                if let (Some(saves), Some((key, top))) = (&mut s.saves, anchor) {
-                    let place = ScrollAnchor::from_viewport_offset(key, top.into());
-                    saves.placed.place = Some(place);
+            // At its end the last days may never come to the top.
+            let is_end = at.offset[1] >= at.max[1] - 1.0;
+            tx.read_anchor(GRID, move |s: &mut State, anchor, tx| {
+                let Some((saves, (key, top))) = s.saves.as_mut().zip(anchor) else {
+                    return tx.live_only();
+                };
+                let day = saves.rows.as_ref().and_then(|rows| rows.day_of(&key));
+                let place = ScrollAnchor::from_viewport_offset(key, top.into());
+                saves.placed.place = Some(place);
+                match day {
+                    Some(day) if !is_end && saves.day.replace(day) != day => {}
+                    _ => tx.live_only(),
                 }
             });
         }
@@ -453,6 +522,7 @@ impl State {
             }
             Some(Told::Said(words)) => self.say_in_saves(words, tx),
             Some(Told::Imported { id, was_there }) => {
+                saves.chosen = Some(id.clone());
                 // The list first: the entry is on it by then.
                 tx.scroll_key_to(key_of(&id), 0.0);
                 tx.focus_when_shown(view::go_key(&id), self.controls.by_pad);

@@ -5,6 +5,7 @@ mod gamepad;
 mod moved;
 mod passage;
 mod placing;
+mod reach;
 mod saves;
 mod sharing;
 mod updated;

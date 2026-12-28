@@ -199,6 +199,8 @@ pub enum Fade {
     Wide,
     /// One of a grid, with its name at the bottom.
     Tile,
+    /// Nothing covers it here: what shows it has its own edges.
+    Bare,
 }
 
 impl Fade {
@@ -210,6 +212,7 @@ impl Fade {
             Fade::Side => (0.68, 0.38),
             Fade::Wide => (0.55, 0.45),
             Fade::Tile => (0.5, 0.4),
+            Fade::Bare => (0.5, 0.5),
         }
     }
 }
@@ -301,6 +304,7 @@ fn ground_at(fade: Fade, x: f32, y: f32, back: Back) -> f32 {
         }
         // The lowest 54 of 130.
         Fade::Tile => (y - 76.0 / 130.0) / (54.0 / 130.0) * 2.3 - 0.15,
+        Fade::Bare => -1.0,
     }
 }
 
@@ -475,7 +479,7 @@ fn place(fade: Fade, art: (usize, usize), width: usize, height: usize) -> [i32; 
         Fade::Tall => 0.6,
         Fade::TallHead => 0.62,
         Fade::Tile => 0.95,
-        Fade::Side | Fade::Wide => 1.0,
+        Fade::Side | Fade::Wide | Fade::Bare => 1.0,
     };
     let top = (y * height - h / 2.0).max(bottom * height - h).min(0.0);
     // The left of a lying screen is under the words.
@@ -499,6 +503,7 @@ fn letter_art(letter: char, fade: Fade, width: usize, height: usize, palette: &P
         Fade::Side => ((h * 0.85).min(w * 0.6), 0.7, 0.38),
         Fade::Wide => ((h * 0.8).min(w * 0.6), 0.62, 0.36),
         Fade::Tile => (h * 0.74, 0.5, 0.36),
+        Fade::Bare => ((h * 0.9).min(w * 0.9), 0.5, 0.48),
     };
     let on = letter_mask(letter, size, w * x, h * y, width, height);
     let is_on = |x: usize, y: usize| on.get(y * width + x).is_some_and(|on| *on);
@@ -551,6 +556,7 @@ fn cartridge(fade: Fade, width: usize, height: usize, palette: &Palette) -> Art 
     let (size, x, y) = match fade {
         Fade::Side => (h * 0.75, 0.76, 0.4),
         Fade::Wide => (h * 0.8, 0.66, 0.42),
+        Fade::Bare => (w.min(h) * 0.8, 0.5, 0.48),
         _ => (w.min(h * 0.5), 0.5, 0.31),
     };
     // Drawn larger: the middle of a dot is one colour, its edge a mix of two.
@@ -737,6 +743,7 @@ mod tests {
             Fade::Side,
             Fade::Wide,
             Fade::Tile,
+            Fade::Bare,
         ] {
             let art = letter_art('M', fade, 120, 110, &palette);
             let count = |colour| art.pixels.iter().filter(|p| **p == colour).count();

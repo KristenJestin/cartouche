@@ -169,8 +169,8 @@ fn draw(
     };
     let svg = cover_svg(&look, title, console.short_name());
     let options = SvgRasterOptions::new(COVER.1)
-        .font_bytes(theme::TITLE_FONT)
-        .fallback_family(theme::TITLE_FAMILY);
+        .font_bytes(theme::WORDS_FONT)
+        .fallback_family(theme::WORDS_FAMILY);
     let (width, height, rgba) =
         svg_rgba_with_options(svg.as_bytes(), &options).map_err(io::Error::other)?;
     let rgb: Vec<u8> = rgba
@@ -311,12 +311,12 @@ fn cover_svg(look: &Look, title: &str, console: &str) -> String {
         add!(
             r#"<text x="22" y="{}" font-family="{}" font-size="40" font-weight="800" fill="{ink}">{line}</text>"#,
             first + i * 40,
-            theme::TITLE_FAMILY
+            theme::WORDS_FAMILY
         );
     }
     add!(
         r#"<text x="22" y="36" font-family="{}" font-size="18" font-weight="700" fill="{ink}" opacity=".8">{console}</text></svg>"#,
-        theme::TITLE_FAMILY
+        theme::WORDS_FAMILY
     );
     out
 }

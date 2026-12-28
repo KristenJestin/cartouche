@@ -149,7 +149,7 @@ impl Phone {
         }
         self.screen.click("leave-game");
         self.until("the home", |phone| {
-            phone.play().is_none() && phone.home_is_up_to_date()
+            phone.play().is_none() && phone.is_home_back() && phone.home_is_up_to_date()
         });
         self.rests();
     }

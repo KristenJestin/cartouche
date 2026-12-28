@@ -207,6 +207,12 @@ impl Phone {
         }
     }
 
+    /// Its buttons are there again. After a game they come with its new picture, which is made on a
+    /// thread, in real time.
+    fn is_home_back(&self) -> bool {
+        self.screen.state.passage.is_none() && self.shows("resume")
+    }
+
     /// Long enough for every animation to end.
     fn settle(&mut self) {
         for _ in 0..40 {

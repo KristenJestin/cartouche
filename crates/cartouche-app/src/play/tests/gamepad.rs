@@ -405,7 +405,7 @@ fn the_gamepad_goes_around_the_home_and_starts_a_game() {
     phone.hit(Control::East);
     phone.until("the home is back", |phone| phone.play().is_none());
     // One press goes on with it.
-    phone.until("the home resumes it", |phone| phone.shows("resume"));
+    phone.until("the home resumes it", Phone::is_home_back);
     phone.settle();
     assert_eq!(phone.focus(), "resume");
 }

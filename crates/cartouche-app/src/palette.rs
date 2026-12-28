@@ -7,11 +7,15 @@ pub type Rgb = [u8; 3];
 /// The words over a ground, and the dimmer ones: the same for every game.
 pub const TEXT: Rgb = [0xee, 0xf4, 0xfc];
 pub const DIM: Rgb = [0xc3, 0xd3, 0xe8];
+/// Something is not as it should be.
+pub const WARNING: Rgb = [0xff, 0xd7, 0xa3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
-    /// Behind everything, and the words over `ink`.
+    /// Behind everything outside a game, and the words over `ink`: the slate, for every game.
     pub ground: Rgb,
+    /// Around the screens of a game that is played.
+    pub around: Rgb,
     /// A second button.
     pub mid: Rgb,
     /// The main button.
@@ -34,7 +38,46 @@ pub struct LetterColours {
     pub lip: Rgb,
 }
 
-/// A button drawn in pixels.
+/// A button that is a slab on a base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlabColours {
+    /// At its top edge, on its face, then on what it stands on.
+    pub light: Rgb,
+    pub face: Rgb,
+    pub base: Rgb,
+    pub ink: Rgb,
+}
+
+impl SlabColours {
+    /// Of the buttons that are not the main one, whatever the game.
+    pub fn neutral() -> SlabColours {
+        SlabColours {
+            light: oklch(0.66, 0.035, SLATE_HUE),
+            face: oklch(0.4, 0.035, SLATE_HUE),
+            base: oklch(0.27, 0.03, SLATE_HUE),
+            ink: [255; 3],
+        }
+    }
+}
+
+/// The ground outside a game, from its darkest: nearly black, neutral, the same for every game.
+pub fn slate() -> [Rgb; 4] {
+    [
+        (0.13, 0.012),
+        (0.158, 0.014),
+        (0.186, 0.016),
+        (0.214, 0.018),
+    ]
+    .map(|(lightness, chroma)| oklch(lightness, chroma, SLATE_HUE))
+}
+
+/// Of `b` in `a`, from 0 to 1.
+pub(crate) fn mix(a: Rgb, b: Rgb, part: f32) -> Rgb {
+    let one = |i: usize| f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * part;
+    [0, 1, 2].map(|i| one(i).round() as u8)
+}
+
+/// A button of the console, drawn in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct KeyColours {
     pub face: Rgb,
@@ -62,6 +105,7 @@ const WORDS: f32 = 4.5;
 const HUES: usize = 24;
 /// Of a cover without any colour, and of the app when it speaks for itself.
 const HOUSE_HUE: f32 = 262.0;
+const SLATE_HUE: f32 = 270.0;
 /// Of the games that have no image: far enough from one another to be told apart.
 const FALLBACKS: [f32; 8] = [180.0, 285.0, 25.0, 145.0, 330.0, 235.0, 60.0, 262.0];
 
@@ -119,16 +163,18 @@ impl Palette {
     }
 
     fn new(hue: f32, strength: f32) -> Palette {
-        let ground = until(0.21, -0.01, 0.03 + 0.045 * strength, hue, |ground| {
-            contrast(ground, DIM) >= 7.0
+        let around = until(0.21, -0.01, 0.03 + 0.045 * strength, hue, |around| {
+            contrast(around, DIM) >= 7.0
         });
+        let [_, ground, ..] = slate();
         Palette {
             ground,
+            around,
             mid: until(0.4, -0.01, 0.07 + 0.12 * strength, hue, |mid| {
                 contrast(mid, TEXT) >= WORDS
             }),
             ink: until(0.92, 0.01, 0.02 + 0.03 * strength, hue, |ink| {
-                contrast(ink, ground) >= 7.0
+                contrast(ink, ground).min(contrast(ink, around)) >= 7.0
             }),
             hue,
             strength,
@@ -167,6 +213,22 @@ impl Palette {
             low: key(read(0.44, 0.115), 0.61, 0.28),
             dim: key(read(0.31, 0.085), 0.51, 0.16),
             held: colour(0.83, 0.08),
+        }
+    }
+
+    /// The main button.
+    pub fn slab(&self) -> SlabColours {
+        let KeyColours {
+            face,
+            edge,
+            lip,
+            ink,
+        } = self.keys().light;
+        SlabColours {
+            light: edge,
+            face,
+            base: lip,
+            ink,
         }
     }
 
@@ -262,11 +324,17 @@ mod tests {
 
     fn check(palette: &Palette, of: &str) {
         let Palette {
-            ground, mid, ink, ..
+            ground,
+            around,
+            mid,
+            ink,
+            ..
         } = *palette;
         for (name, a, b, least) in [
             ("the title", ground, TEXT, 7.0),
             ("the line under it", ground, DIM, 7.0),
+            ("the title in a game", around, TEXT, 7.0),
+            ("the line under it in a game", around, DIM, 7.0),
             ("the main button", ink, ground, 7.0),
             ("a second button", mid, TEXT, WORDS),
             ("the main button on the ground", ink, mid, 3.0),
@@ -286,7 +354,7 @@ mod tests {
             // It stands out by its light, and by its side.
             assert!(contrast(key.edge, key.lip) >= 2.0, "{name} of {of}");
         }
-        let read = contrast(keys.held, ground);
+        let read = contrast(keys.held, around);
         assert!(read >= WORDS, "a held button of {of}: {read}");
         let letter = palette.letter();
         for part in [letter.light, letter.shade, letter.edge] {
@@ -306,6 +374,21 @@ mod tests {
         }
         check(&Palette::of(&[]), "nothing");
         check(&Palette::house(), "the app");
+    }
+
+    #[test]
+    fn the_slate_takes_no_colour_from_a_game_and_its_words_are_read() {
+        let games = ["Moss Harbour", "Paper Comet"].map(Palette::named);
+        for palette in games.iter().chain([&Palette::house()]) {
+            assert_eq!(palette.ground, slate()[1]);
+        }
+        for ground in slate() {
+            assert!(contrast(ground, DIM) >= 7.0, "{ground:?}");
+            // Nearly black, and neutral.
+            assert!(ground.iter().max() < Some(&40), "{ground:?}");
+            let range = ground.iter().max().unwrap() - ground.iter().min().unwrap();
+            assert!(range <= 12, "{ground:?}");
+        }
     }
 
     #[test]

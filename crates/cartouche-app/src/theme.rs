@@ -1,24 +1,22 @@
 //! Every size, text style and motion of the app, and the colours that no game gives: those of a
-//! game are in `palette.rs`. All of it is drawn in pixels, but for the words.
+//! game are in `palette.rs`. All of it is drawn in pixels.
 
 use rune::tok::TextStyle;
-use rune::{Color, Family, Icon, Spring, SpringPair, Transition};
+use rune::{Color, Family, FontSmoothing, Spring, SpringPair, Transition};
 
-/// The fonts the app brings, each with its licence beside it.
-pub(crate) const FONTS: &[&[u8]] = &[
-    WORDS_FONT,
-    include_bytes!("../fonts/jersey-10/Jersey10.ttf"),
-];
-pub(crate) const FAMILIES: (&str, &str) = (WORDS_FAMILY, "ui-monospace");
-/// The words, then the name of a game and the title of a screen.
-pub(crate) const WORDS_FONT: &[u8] = include_bytes!("../fonts/sofia-sans/SofiaSans.ttf");
-pub(crate) const WORDS_FAMILY: &str = "Sofia Sans";
-const NAME_FAMILY: &str = "Jersey 10";
+/// The one font the app brings, with its licence beside it. It is made of squares.
+pub(crate) const FONTS: &[&[u8]] = &[FONT];
+pub(crate) const FONT: &[u8] = include_bytes!("../fonts/jersey-10/Jersey10.ttf");
+pub(crate) const FAMILY: &str = "Jersey 10";
+pub(crate) const FAMILIES: (&str, &str) = (FAMILY, FAMILY);
+/// Rune's one way of drawing letters that puts each on a whole pixel of the screen. With the sizes
+/// of `type_`, each square then covers whole pixels: nothing is smoothed.
+pub(crate) const SMOOTHING: FontSmoothing = FontSmoothing::Hinted;
 
 pub(crate) mod colour {
     use super::Color;
 
-    use crate::palette::{DIM, Rgb, TEXT};
+    use crate::palette::{DIM, Rgb, TEXT, WARNING};
 
     /// Of a game, or over it: see `palette.rs`.
     pub(crate) fn rgb([red, green, blue]: Rgb) -> Color {
@@ -33,11 +31,7 @@ pub(crate) mod colour {
     }
     /// Something is not as it should be.
     pub(crate) fn warning() -> Color {
-        Color::srgb(0xffd7a3)
-    }
-    /// Behind the name of a key.
-    pub(crate) fn key() -> Color {
-        words().alpha(0.16)
+        rgb(WARNING)
     }
 
     /// Over a game that is left.
@@ -46,53 +40,57 @@ pub(crate) mod colour {
     }
 }
 
+/// The words. Each square of a letter is a whole number of the screen's pixels, of which there are
+/// `scale` to a point: at any other size they would be blurred, or uneven.
 pub(crate) mod type_ {
-    use super::{Family, NAME_FAMILY, TextStyle, WORDS_FAMILY};
+    use super::{FAMILY, Family, TextStyle};
 
-    const fn sofia(
-        size: f32,
-        weight: f32,
-        variations: &'static str,
-        line_height: f32,
-    ) -> TextStyle {
-        TextStyle {
-            family: Family::Named(WORDS_FAMILY),
-            variations,
-            line_height,
-            ..TextStyle::new(size, weight)
-        }
+    /// Of the size of the face, and of a capital, in squares.
+    pub(crate) const SQUARES: f32 = 1400.0 / 75.0;
+    pub(crate) const CAPITAL: f32 = 10.0;
+    /// The least a capital measures, in points.
+    const READ: f32 = 11.0;
+
+    /// The screen's pixels to a square of the words that are read, which is also one of the buttons.
+    pub(crate) fn dot(scale: f32) -> f32 {
+        (READ / CAPITAL * scale - 0.001).ceil().max(1.0)
     }
-    /// The name of a game, and titles, in a face made of squares. About this size: each square is
-    /// a whole number of the screen's pixels, of which there are `scale` to a point.
-    pub(crate) fn name(size: f32, scale: f32) -> TextStyle {
-        /// Squares to the size of the face, and from a line to the next.
-        const SQUARES: f32 = 1400.0 / 75.0;
-        const LINE: f32 = 15.0;
-        let square = (size * scale / SQUARES).round().max(1.0) / scale;
+
+    fn squares(pixels: f32, line: f32, scale: f32) -> TextStyle {
+        let square = pixels / scale;
         TextStyle {
-            family: Family::Named(NAME_FAMILY),
-            line_height: LINE * square,
+            family: Family::Named(FAMILY),
+            line_height: line * square,
             ..TextStyle::new(SQUARES * square, 400.0)
         }
     }
-    pub(crate) const LINE: TextStyle = sofia(17.0, 500.0, "'wght' 500", 22.0);
-    pub(crate) const LINE_SMALL: TextStyle = sofia(15.0, 500.0, "'wght' 500", 19.0);
-    pub(crate) const LINE_WIDE: TextStyle = sofia(25.0, 500.0, "'wght' 500", 32.0);
-    pub(crate) const MAIN: TextStyle = sofia(21.0, 750.0, "'wght' 750", 26.0);
-    pub(crate) const MAIN_SMALL: TextStyle = sofia(19.0, 750.0, "'wght' 750", 24.0);
-    pub(crate) const MAIN_WIDE: TextStyle = sofia(27.0, 750.0, "'wght' 750", 34.0);
-    pub(crate) const LINK: TextStyle = sofia(17.0, 650.0, "'wght' 650", 22.0);
-    pub(crate) const SAID: TextStyle = sofia(15.0, 650.0, "'wght' 650", 19.0);
-    pub(crate) const KEY: TextStyle = sofia(15.0, 700.0, "'wght' 700", 18.0);
 
-    /// On a button of the game, this large.
-    pub(crate) fn touch(size: f32) -> TextStyle {
-        sofia(size, 800.0, "'wght' 800", (size * 1.2).round())
+    /// The name of a game, and titles: about this size.
+    pub(crate) fn name(size: f32, scale: f32) -> TextStyle {
+        let pixels = (size * scale / SQUARES).round();
+        squares(pixels.max(dot(scale)), 15.0, scale)
     }
-    /// On a row of its menu, what is beside, and what says that the game waits.
-    pub(crate) const ROW: TextStyle = sofia(17.0, 650.0, "'wght' 650", 21.0);
-    pub(crate) const HINT: TextStyle = sofia(14.0, 500.0, "'wght' 500", 18.0);
-    pub(crate) const HEAD: TextStyle = sofia(20.0, 700.0, "'wght' 700", 25.0);
+
+    /// Everything that is read.
+    pub(crate) fn words(scale: f32) -> TextStyle {
+        squares(dot(scale), 16.0, scale)
+    }
+
+    /// The first line of a few others.
+    pub(crate) fn head(scale: f32) -> TextStyle {
+        squares((1.8 * scale).round().max(dot(scale) + 1.0), 16.0, scale)
+    }
+
+    /// The title of a screen: larger than what is under it on every screen.
+    pub(crate) fn title(scale: f32) -> TextStyle {
+        let pixels = (37.0 * scale / SQUARES).round();
+        squares(pixels.max(dot(scale) + 1.0), 15.0, scale)
+    }
+
+    /// On a button of the game: about this size, however small.
+    pub(crate) fn touch(size: f32, scale: f32) -> TextStyle {
+        squares((size * scale / SQUARES).round().max(1.0), 16.0, scale)
+    }
 }
 
 /// Points. What a finger touches is at least `TOUCH` on both sides.
@@ -124,6 +122,9 @@ pub(crate) mod motion {
 
     pub(crate) const MOVE: Spring = rune::tok::motion::GLIDE;
     const FADE: Spring = Spring::new(0.2, 0.0);
+    /// A button is seen pressed at least this long, then each step of its way back takes so long.
+    pub(crate) const PRESSED: f64 = 0.09;
+    pub(crate) const PRESS_STEP: f64 = 0.042;
     /// Something is awaited.
     pub(crate) const BREATHES: &[Beat] =
         &[Beat::new(0.0), Beat::new(0.8).opacity(0.45), Beat::new(1.6)];
@@ -158,70 +159,44 @@ pub(crate) mod motion {
     }
 }
 
-/// The icons of the mock-ups, 24 points wide, drawn with a line of 2.
-pub(crate) mod icon {
-    use super::Icon;
+#[cfg(test)]
+mod tests {
+    use super::type_::{CAPITAL, SQUARES, dot, head, name, words};
 
-    const fn line(name: &'static str, body: &'static str) -> Icon {
-        Icon {
-            name,
-            view: 24.0,
-            body,
+    #[test]
+    fn a_square_of_a_letter_is_whole_pixels_and_a_capital_is_high_enough_to_be_read() {
+        for scale in [1.0, 1.25, 1.5, 2.0, 2.625, 3.0, 3.5] {
+            let sizes = [15.0, 19.0, 37.0, 62.0].map(|size| name(size, scale));
+            for font in [words(scale), head(scale)].iter().chain(&sizes) {
+                let square = font.size / SQUARES;
+                let pixels = square * scale;
+                assert!((pixels - pixels.round()).abs() < 0.001, "{pixels}");
+                assert!(square * CAPITAL >= 10.99, "{square} at {scale}");
+                let line = font.line_height * scale;
+                assert!((line - line.round()).abs() < 0.001, "{line}");
+            }
+        }
+        assert_eq!(
+            [1.0, 1.5, 2.0, 2.625, 3.0].map(dot),
+            [2.0, 2.0, 3.0, 3.0, 4.0]
+        );
+    }
+
+    #[test]
+    fn the_font_has_the_letters_of_our_words_and_of_french_names() {
+        // The app brings its font when it opens: alone in its process, this test has no other.
+        let nothing = crate::Source::Library(crate::library::Library::new(Vec::new()));
+        let _app = crate::app(nothing).headless_runtime((360.0, 640.0), rune::Env::default());
+        let font = |words: &str| rune::text::measure(words, &[], words_of(), None).0;
+        // A letter it does not have comes from another font, whose widths are not whole squares.
+        for letter in "éèêàçœÉÈÊÀÇŒîôûëïü…’“”·–&?!%+/0123456789".chars()
+        {
+            let squares = font(&letter.to_string()) / 2.0;
+            assert!((squares - squares.round()).abs() < 0.01, "{letter}");
         }
     }
 
-    pub(crate) static SEARCH: Icon = line(
-        "search",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g>"#,
-    );
-    pub(crate) static ADD: Icon = line(
-        "add",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>"#,
-    );
-    pub(crate) static BACK: Icon = line(
-        "back",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H5M11 5.5L4.5 12l6.5 6.5"/></g>"#,
-    );
-    pub(crate) static GET: Icon = line(
-        "get",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M6.5 10l5.5 5.5 5.5-5.5M5 20h14"/></g>"#,
-    );
-    pub(crate) static STOP: Icon = line(
-        "stop",
-        r#"<rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/>"#,
-    );
-    pub(crate) static SERVER: Icon = line(
-        "server",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="6.5" rx="2"/><rect x="3.5" y="13" width="17" height="6.5" rx="2"/><path d="M7.5 7.8h.01M7.5 16.3h.01"/></g>"#,
-    );
-    pub(crate) static CLOCK: Icon = line(
-        "clock",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></g>"#,
-    );
-    pub(crate) static KEYS: Icon = line(
-        "keys",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 6.5h9a5 5 0 0 1 4.9 4.1l.9 4.7a2.4 2.4 0 0 1-4.2 1.9L16 14.5H8l-2.1 2.7a2.4 2.4 0 0 1-4.2-1.9l.9-4.7a5 5 0 0 1 4.9-4.1z"/><path d="M8.5 9v3M7 10.5h3M15.5 9.5h.01M17.5 11.5h.01"/></g>"#,
-    );
-    pub(crate) static RESET: Icon = line(
-        "reset",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 1 0 2.8-6.3"/><path d="M3.5 4v5h5"/></g>"#,
-    );
-    /// `GET` the other way: out of the app.
-    pub(crate) static EXPORT: Icon = line(
-        "export",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15.5V4M6.5 9.5L12 4l5.5 5.5M5 20h14"/></g>"#,
-    );
-    pub(crate) static GRID: Icon = line(
-        "grid",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></g>"#,
-    );
-    /// The server does not answer.
-    pub(crate) static AWAY: Icon = line(
-        "away",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 8.5a12 12 0 0 1 16 0M7 12.5a7 7 0 0 1 10 0M12 17.5h.01M4 4l16 16"/></g>"#,
-    );
-    pub(crate) static PLAY: Icon = line(
-        "play",
-        r#"<path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="none"/>"#,
-    );
+    fn words_of() -> rune::tok::TextStyle {
+        words(1.0)
+    }
 }

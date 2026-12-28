@@ -63,7 +63,7 @@ impl Phone {
         let mut phone = Phone::with(game, window, window != DESKTOP, true);
         phone.until("the home", |phone| phone.shows("resume"));
         phone.settle();
-        phone.screen.click("resume");
+        phone.click("resume");
         phone.until("the game shows", |phone| {
             phone.play().is_some_and(Play::has_come) && phone.is_through()
         });
@@ -84,7 +84,7 @@ impl Phone {
     fn goes_home(&mut self) {
         self.screen.back_gesture(BackGestureEvent::Committed);
         self.settle();
-        self.screen.click("leave-game");
+        self.click("leave-game");
         self.frame();
     }
 
@@ -107,14 +107,15 @@ impl Phone {
     }
 
     fn starts(&mut self) {
-        self.screen.click("resume");
+        self.click("resume");
         self.until("the picture moves", Phone::has_picture);
     }
 
     /// Android hides its bars, or shows them again: another safe area, and another window when it
     /// kept that one out of the camera's strip.
     fn has(&mut self, bars: &Bars) {
-        self.screen.set_viewport(bars.window, 1.0);
+        self.screen
+            .set_viewport(bars.window, super::scale_of(bars.window));
         self.screen.set_safe_area(bars.safe);
     }
 
@@ -199,7 +200,9 @@ fn the_screen_turned_in_the_middle_shows_the_end_at_once() {
         phone.frame();
     }
     assert!(!phone.is_through());
-    phone.screen.set_viewport(LANDSCAPE, 1.0);
+    phone
+        .screen
+        .set_viewport(LANDSCAPE, super::scale_of(LANDSCAPE));
     phone.frame();
     phone.frame();
     assert!(phone.is_through());
@@ -229,7 +232,7 @@ fn the_bars_and_the_cameras_strip_going_away_do_not_end_it_nor_move_the_home() {
                 }
                 assert!(!phone.is_through());
             } else {
-                phone.screen.click("resume");
+                phone.click("resume");
             }
             let before = phone.has_picture().then(|| phone.picture());
             phone.has(without);
@@ -340,7 +343,7 @@ fn a_start_from_a_save_makes_the_home_go_away_where_the_picture_is() {
     let file = std::fs::File::options().write(true).open(&save).unwrap();
     file.set_modified(later).unwrap();
     drop(file);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the home goes away", |phone| {
         phone.shows("holes") && phone.shows("top-screen")
     });
@@ -358,7 +361,7 @@ fn a_game_without_a_picture_yet_starts_the_same_way() {
     let mut phone = Phone::with(GAME, PORTRAIT, true, true);
     phone.until("the home", |phone| phone.shows("resume"));
     phone.settle();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the home goes away", |phone| phone.shows("holes"));
     assert!(!phone.has_picture());
     phone.until("it is over", Phone::is_through);
@@ -378,7 +381,7 @@ fn a_slow_start_leaves_the_home_and_says_starting() {
         line.and_then(|line| line.text)
     };
     let before = line(&phone);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.frame();
     assert_eq!(line(&phone), before);
     for _ in 0..30 {
@@ -397,11 +400,11 @@ fn a_slow_start_leaves_the_home_and_says_starting() {
 fn a_start_that_fails_says_so_over_the_home() {
     let mut phone = Phone::with(("Comet Drift.gba", "refuse"), PORTRAIT, true, true);
     phone.until("the home", |phone| phone.shows("resume"));
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("it says why", |phone| phone.shows("failed"));
     phone.settle();
     assert_eq!(phone.home_seen(), Some(HomeSeen::Whole));
-    phone.screen.click("back-to-games");
+    phone.click("back-to-games");
     phone.settle();
     assert!(phone.play().is_none() && phone.is_through() && phone.sees_home());
 }
@@ -453,7 +456,7 @@ fn without_animations_it_is_a_plain_cut() {
     let mut phone = Phone::having_left(GAME, PORTRAIT);
     phone.screen.set_system_reduced_motion(true);
     phone.settle();
-    phone.screen.click("resume");
+    phone.click("resume");
     let mut has_moved = false;
     let limit = Instant::now() + Duration::from_secs(20);
     while !phone.shows("top-screen") && Instant::now() < limit {

@@ -34,6 +34,8 @@ pub(crate) struct Scene {
     /// `None`: a phone held upright shows only the words, from the top.
     pub upright: Option<Subjects>,
     pub beside: Subjects,
+    /// How high the words are: a picture above them leaves them that much.
+    pub needs: f32,
     pub words: El,
 }
 
@@ -50,10 +52,6 @@ impl<'a> Stage<'a> {
         self.window.layout.shape == Shape::Portrait
     }
 
-    pub fn ground(&self) -> Color {
-        colour::rgb(self.brush.palette.ground)
-    }
-
     /// From the edge of the window to the buttons and the words.
     pub fn side(&self) -> f32 {
         match self.window.layout.shape {
@@ -68,14 +66,24 @@ impl<'a> Stage<'a> {
         el().key(key)
             .absolute(0.0, 0.0)
             .size(width, height)
-            .fill(self.ground())
+            .fill(colour::rgb(self.brush.palette.ground))
             .transition(motion::fade())
+            .child(self.brush.slate((width, height)))
+    }
+
+    /// Words of a page.
+    pub fn line(&self, words: impl Into<String>, ink: Color) -> El {
+        text(words.into())
+            .w_full()
+            .font(self.brush.words())
+            .color(ink)
+            .wrap()
     }
 
     /// The one title of a screen.
     pub fn title(&self, words: &str) -> El {
         text(words)
-            .font(type_::name(37.0, self.window.layout.scale))
+            .font(type_::title(self.window.layout.scale))
             .color(colour::words())
             .wrap()
     }
@@ -91,7 +99,7 @@ impl<'a> Stage<'a> {
         width: f32,
     ) -> El {
         let back = Button::new("back", Mark::Back, strings::BACK, back).alone();
-        let side = self.brush.grid.whole(size::TOUCH);
+        let side = self.brush.grid.dots(size::TOUCH);
         row()
             .key("head")
             .w(width)
@@ -105,20 +113,27 @@ impl<'a> Stage<'a> {
 
     /// Buttons, one under the other on a phone held upright, side by side elsewhere.
     pub fn buttons(&self, all: Vec<Button>, width: f32) -> El {
-        let high = self.brush.grid.whole(HIGH);
+        let high = self.brush.grid.dots(HIGH);
         if self.is_upright() {
-            let wide = self.brush.grid.whole(width);
-            return col().gap(10.0).children(
+            let wide = self.brush.grid.dots(width);
+            return col().gap(12.0).children(
                 all.into_iter()
                     .map(|one| self.brush.button(one, (wide, high), (0.0, 0.0))),
             );
         }
+        let wanted = |one: &Button| self.brush.wanted(&one.name).max(150.0);
+        let whole = all.iter().map(|one| wanted(one) + 12.0).sum::<f32>() - 12.0;
         row()
             .max_w(width)
             .flex_wrap()
-            .gap(10.0)
+            .gap(12.0)
             .children(all.into_iter().map(|one| {
-                let wide = self.brush.wanted(&one.name).max(150.0).min(width);
+                // Narrower, they may still be on one line.
+                let wide = if whole <= width {
+                    wanted(&one)
+                } else {
+                    self.brush.needs(&one).min(width)
+                };
                 self.brush.button(one, (wide, high), (0.0, 0.0))
             }))
     }
@@ -213,7 +228,7 @@ impl<'a> Stage<'a> {
         let (width, _) = self.window.layout.window;
         match self.window.layout.shape {
             Shape::Portrait => width - 2.0 * self.side(),
-            Shape::Landscape => width * 0.52 - self.side(),
+            Shape::Landscape => width * 0.58 - self.side(),
             Shape::Wide => (width * 0.45 - self.side()).min(520.0),
         }
     }
@@ -232,19 +247,20 @@ impl<'a> Stage<'a> {
         } else {
             side + inside + 12.0
         };
+        let under = self.window.under().max(self.window.bottom);
         let mut page = col()
             .w(wide)
             .min_h(height - above)
             .pl(side)
             .pt(8.0)
-            .pb(self.window.under().max(self.window.bottom));
+            .pb(under);
         if !self.is_upright() {
             let left = self.brush.grid.snap(wide);
             let place = Rect::new(left, 0.0, width - left, height);
             screen = screen.child(self.picture(s, &scene.beside, place, &[End::Left]));
             page = page.justify_end();
         } else if let Some(of) = &scene.upright {
-            let high = ((height - above) * 0.5).min(height - above - 330.0);
+            let high = ((height - above) * 0.5).min(height - above - under - 22.0 - scene.needs);
             let high = self.brush.grid.whole(high.max(120.0));
             // It goes with the words, when they do not all fit.
             let place = Rect::new(0.0, 0.0, width, high);
@@ -266,13 +282,4 @@ impl<'a> Stage<'a> {
                     .map(|head| head.absolute(side, above - Self::HEAD)),
             )
     }
-}
-
-/// Words of a page.
-pub(crate) fn line(words: impl Into<String>, ink: Color) -> El {
-    text(words.into())
-        .w_full()
-        .font(type_::LINE)
-        .color(ink)
-        .wrap()
 }

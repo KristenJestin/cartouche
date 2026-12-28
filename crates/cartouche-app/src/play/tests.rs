@@ -77,6 +77,11 @@ struct Phone {
     _one: MutexGuard<'static, ()>,
 }
 
+/// The pixels to a point of a phone, or of a computer.
+fn scale_of((width, height): (f32, f32)) -> f32 {
+    if width.max(height) > 1000.0 { 1.0 } else { 3.0 }
+}
+
 struct NoVault;
 
 impl cartouche_library::Vault for NoVault {
@@ -182,7 +187,7 @@ impl Phone {
         };
         Phone {
             app: app.handle(),
-            screen: app.headless_runtime(window, Env::default()),
+            screen: app.headless_runtime(window, Env::new(false, scale_of(window))),
             speakers: open,
             folder,
             now: 0.0,
@@ -217,6 +222,14 @@ impl Phone {
     /// Long enough for every animation to end.
     fn settle(&mut self) {
         for _ in 0..40 {
+            self.frame();
+        }
+    }
+
+    /// A click, until the button did what it does.
+    fn click(&mut self, key: &str) {
+        self.screen.click(key);
+        while self.screen.state.presses.has_to_act() {
             self.frame();
         }
     }
@@ -276,7 +289,7 @@ impl Phone {
     }
 
     fn turn(&mut self, window: (f32, f32)) {
-        self.screen.set_viewport(window, 1.0);
+        self.screen.set_viewport(window, scale_of(window));
         self.settle();
     }
 
@@ -383,7 +396,7 @@ fn leaving_from_the_pause_writes_the_save_and_goes_back_to_the_games() {
     let mut phone = Phone::playing(GBA, PORTRAIT);
     phone.until("the game saved", |phone| phone.frames() > 30);
     phone.back();
-    phone.screen.click("leave-game");
+    phone.click("leave-game");
     phone.until("the home is back", |phone| phone.play().is_none());
     assert_eq!(phone.save().as_deref(), Some(&SAVED[..]));
     assert!(!phone.sounds());
@@ -396,16 +409,16 @@ fn a_game_of_the_library_plays_and_is_then_the_one_the_home_resumes() {
     phone.until("the home", |phone| phone.shows("resume"));
     let named = |phone: &Phone, name| phone.screen.find_by_role("button", name).is_ok();
     assert!(named(&phone, "Play, Comet Drift"), "nothing was played yet");
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the game runs", |phone| phone.shows("top-screen"));
     assert_eq!(phone.play().unwrap().title, "Comet Drift");
     phone.back();
-    phone.screen.click("leave-game");
+    phone.click("leave-game");
     phone.until("the home resumes it", |phone| {
         phone.play().is_none() && named(phone, "Continue, Comet Drift")
     });
     phone.settle();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the game runs again", |phone| phone.shows("top-screen"));
 }
 
@@ -414,7 +427,7 @@ fn a_game_starts_where_it_was_left_and_from_its_save_when_it_saved_since() {
     // Always in the middle of a save, on however slow a machine.
     let mut phone = Phone::playing((GBA.0, "save=8\nwrite=0-1000000"), PORTRAIT);
     phone.back();
-    phone.screen.click("leave-game");
+    phone.click("leave-game");
     phone.until("the home is back", |phone| phone.play().is_none());
     // The game ran on to finish its save, and went back.
     let left = phone
@@ -570,7 +583,7 @@ fn the_menu_button_pauses() {
         let mut phone = Phone::playing(game, window);
         phone.tap("menu");
         assert!(phone.shows("sheet"), "in {window:?}");
-        phone.screen.click("resume-game");
+        phone.click("resume-game");
         phone.settle();
         assert!(!phone.shows("sheet"), "in {window:?}");
     }
@@ -593,7 +606,7 @@ fn the_keyboard_plays_on_a_computer() {
     phone.settle();
     assert!(phone.shows("sheet"));
     phone.key(PhysicalKeyCode::KeyX, true);
-    phone.screen.click("resume-game");
+    phone.click("resume-game");
     phone.settle();
     phone.holds(&[]);
 }
@@ -675,7 +688,7 @@ fn five_presses_on_the_title_of_the_pause_measure_the_three_cases() {
     let mut phone = Phone::playing(GBA, PORTRAIT);
     phone.back();
     for _ in 0..5 {
-        phone.screen.click("game-title");
+        phone.click("game-title");
         phone.frame();
     }
     phone.settle();
@@ -691,7 +704,7 @@ fn five_presses_on_the_title_of_the_pause_measure_the_three_cases() {
         phone.frame();
     }
     assert!(phone.shows("figures"));
-    phone.screen.click("close-figures");
+    phone.click("close-figures");
     phone.settle();
     assert!(!phone.shows("figures"));
     phone.play().unwrap().computed.start();

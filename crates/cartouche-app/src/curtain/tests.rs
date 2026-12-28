@@ -50,6 +50,10 @@ impl Shown {
     /// Presses it, up to the first image that follows.
     fn press(&mut self, key: &str) {
         self.0.click(key);
+        // A short touch is seen first.
+        while self.0.state.presses.has_to_act() {
+            self.images(1);
+        }
         self.images(1);
     }
 
@@ -176,14 +180,17 @@ fn going_back_during_it_turns_it_round_from_where_it_is() {
     shown.images(9);
     let gone = shown.curtain().gone;
     assert!(gone > 0.3 && gone < 0.7);
-    shown.press("close-search");
+    // Not by the buttons: a short touch of one is seen before it acts.
+    shown.0.update(State::close);
+    shown.images(1);
     let turned = shown.curtain();
     assert!(!turned.opens && (turned.gone - gone).abs() < 0.1);
     assert!(shown.is_home());
     // And once more.
     shown.images(3);
     let gone = shown.curtain().gone;
-    shown.press("all-games");
+    shown.0.update(State::open_all);
+    shown.images(1);
     let turned = shown.curtain();
     assert!(turned.opens && (turned.gone - gone).abs() < 0.1);
     shown.wait();
@@ -239,7 +246,8 @@ fn a_window_that_changes_size_or_turns_ends_it_at_once() {
 fn between_two_images_the_view_is_not_built_again() {
     let mut shown = Shown::new(2, PORTRAIT);
     shown.press("all-games");
-    shown.images(2);
+    // Until the button that was pressed is back in its place.
+    shown.images(8);
     // The view says it again each time it is built.
     shown.0.state.is_still.set(true);
     let before = shown.curtain().wave.get();

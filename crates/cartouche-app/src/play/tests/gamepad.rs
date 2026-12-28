@@ -205,7 +205,7 @@ fn a_gamepad_there_before_the_game_hides_the_touch_buttons_from_the_start() {
     let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
     phone.until("the home", |phone| phone.shows("resume"));
     phone.plug();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the game runs", |phone| phone.shows("top-screen"));
     assert!(!phone.shows("a"));
 }
@@ -547,7 +547,7 @@ fn the_keys_of_the_keyboard_change_too() {
     let mut phone = Phone::playing(GBA, DESKTOP);
     phone.screen.key(KeyEvent::from(Typed::Escape));
     phone.settle();
-    phone.screen.click("change-keys-in-game");
+    phone.click("change-keys-in-game");
     phone.settle();
     assert!(phone.shows("keys-screen"));
     phone.typed(PhysicalKeyCode::Enter, Typed::Enter);
@@ -574,10 +574,10 @@ fn the_screen_of_the_keys_opens_from_the_home() {
     for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
         let mut phone = Phone::with(("Comet Drift.gba", GBA.1), window, true, true);
         phone.until("the home", |phone| phone.shows("change-keys"));
-        phone.screen.click("change-keys");
+        phone.click("change-keys");
         phone.settle();
         assert!(phone.shows("keys-screen") && phone.place("home-screen")[2] == 0.0);
-        phone.screen.click("back");
+        phone.click("back");
         phone.settle();
         assert!(phone.place("home-screen")[2] > 0.0 && !phone.shows("keys-screen"));
     }
@@ -664,14 +664,14 @@ fn the_keys_screen_names_the_buttons_as_they_are_printed() {
             let mut phone = Phone::playing(DS, window);
             phone.plug_in(pad.clone());
             phone.hit(Control::Middle);
-            phone.screen.click("change-keys-in-game");
+            phone.click("change-keys-in-game");
             phone.settle();
             for (console, printed) in ["a", "b", "x", "y"].into_iter().zip(printed) {
                 let line = format!("{}, {printed}", console.to_uppercase());
                 assert_eq!(phone.says(&format!("key-{console}")), line, "{}", pad.name);
             }
             // Changed and put back, they are this gamepad's again.
-            phone.screen.click("key-a");
+            phone.click("key-a");
             phone.hit(places[1]);
             assert_eq!(phone.says("key-a"), format!("A, {}", printed[1]));
             phone.go_to("default-keys");

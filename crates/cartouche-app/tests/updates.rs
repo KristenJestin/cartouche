@@ -472,6 +472,7 @@ fn the_home_offers_the_update_and_the_switch() {
         reaches(&updates, &offered);
         frames(&mut screen);
         screen.click("update-install");
+        frames(&mut screen);
         until("installation", || phone.handed().len() == 1);
     }
 }
@@ -600,6 +601,7 @@ fn on_a_computer_update_then_restart_closes_the_app() {
     assert!(screen.find_by_role("button", strings::UPDATE).is_ok());
     assert_eq!(phone.server.asked("/v0.1.0-beta.5.apk"), 0);
     screen.click("update-install");
+    frames(&mut screen);
     reaches(&updates, &Step::Ready(next));
     assert_eq!(computer.did(), ["prepare", "install"]);
     assert!(!phone.download().exists(), "the archive stays");
@@ -612,6 +614,7 @@ fn on_a_computer_update_then_restart_closes_the_app() {
     let restart = screen.find_by_role("button", strings::UPDATE_RESTART);
     assert!(restart.is_ok(), "it does not say how to use it");
     screen.click("update-install");
+    frames(&mut screen);
     assert_eq!(computer.did(), ["prepare", "install", "restart"]);
     assert_eq!(
         format!("{:?}", screen.take_shell_request()),
@@ -671,6 +674,7 @@ fn a_program_that_may_not_replace_itself_opens_the_page_of_the_version() {
     let mut screen = home(Some(updates.clone()), 1);
     assert!(screen.find_by_role("button", strings::UPDATE_PAGE).is_ok());
     screen.click("update-install");
+    frames(&mut screen);
     assert_eq!(
         screen.take_url_requests(),
         ["https://github.com/KristenJestin/cartouche/releases/tag/v0.1.0-beta.5"]
@@ -826,6 +830,7 @@ fn each_answer_is_said_beside_the_button() {
 
     let held = phone.server.gate.lock().unwrap();
     screen.click(CHECK);
+    frames(&mut screen);
     shows(&mut screen, strings::CHECK_LOOKING);
     drop(held);
     says(&updates, Some(Check::Unanswered));
@@ -833,6 +838,7 @@ fn each_answer_is_said_beside_the_button() {
 
     phone.server.publish_apks(&[]);
     screen.click(CHECK);
+    frames(&mut screen);
     says(&updates, Some(Check::Latest));
     shows(&mut screen, strings::CHECK_LATEST);
 }
@@ -946,6 +952,7 @@ fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
             frames(&mut screen);
             // Under "All games" the home is still there, with its own: the one that is seen.
             screen.click_by_role("button", strings::CHECK_FOR_UPDATES);
+            frames(&mut screen);
             says(&updates, Some(Check::Latest));
             until("the two looks", || phone.server.asked("/releases") == 2);
         }

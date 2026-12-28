@@ -26,7 +26,7 @@ fn saved() -> Vec<u8> {
 
 impl Phone {
     fn press(&mut self, key: &str) {
-        self.screen.click(key);
+        self.click(key);
         self.frame();
     }
 
@@ -69,7 +69,7 @@ impl Phone {
     }
 
     fn play_from_home(&mut self) {
-        self.screen.click("resume");
+        self.click("resume");
         self.runs();
     }
 

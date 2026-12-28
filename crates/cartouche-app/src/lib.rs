@@ -22,6 +22,7 @@ mod passage;
 pub mod pixel;
 mod platform;
 pub mod play;
+mod press;
 mod saves;
 mod server;
 mod sharing;
@@ -101,6 +102,7 @@ fn started(
         .on_network_change(State::network_changed)
         .on_save_state(State::to_find_again)
         .on_restore_state(State::find_again)
+        .font_smoothing(theme::SMOOTHING)
         // The app is dark whatever the system is: Android would otherwise put dark icons on it.
         .color_scheme(ColorScheme::Dark)
         .on_frame_encoded(move |frame| encoded.borrow_mut().encoded(frame))

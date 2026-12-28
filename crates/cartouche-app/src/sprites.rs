@@ -4,8 +4,9 @@
 
 use cartouche_core::layout::{Button, Fitted, Part};
 
-use crate::palette::{KeyColours, Keys, Palette, Rgb};
+use crate::palette::{KeyColours, Keys, Palette, Rgb, SlabColours, mix};
 use crate::pixel::bayer;
+use crate::press::Pose;
 
 /// Around a button, for what shows beside the thumb that holds it.
 pub(crate) const GLOW: usize = 4;
@@ -244,6 +245,109 @@ pub(crate) fn button(
     sprite
 }
 
+/// What a slab stands on, in squares: it is seen of it at rest.
+pub(crate) const BASE: usize = 4;
+/// Around a slab, for its shadow and for the ring of the focus.
+pub(crate) const MARGIN: usize = 7;
+const DARK: Rgb = [0x05, 0x05, 0x0c];
+
+impl Pose {
+    /// How much lower than at rest the slab is, in squares.
+    pub fn lower(self) -> i32 {
+        match self {
+            Pose::Rest => 0,
+            Pose::Hover | Pose::Focus => -1,
+            Pose::Over => -2,
+            Pose::Mid => 1,
+            Pose::Down | Pose::Off => 3,
+        }
+    }
+}
+
+/// A button of `width` by `height` squares, its base included, with [`MARGIN`] around: a slab on a
+/// base, which it goes down on.
+pub(crate) fn slab(
+    (width, height): (usize, usize),
+    colours: &SlabColours,
+    ring: Rgb,
+    pose: Pose,
+) -> Sprite {
+    let mut sprite = Sprite::new(width + 2 * MARGIN, height + 2 * MARGIN);
+    let (w, h) = (width as i32, height.saturating_sub(BASE) as i32);
+    let (margin, base) = (MARGIN as i32, BASE as i32);
+    // Its corners lack three steps of two squares.
+    let block = |x: i32, y: i32| {
+        let inside = (0..w).contains(&x) && (0..h).contains(&y);
+        inside && x.min(w - 1 - x) / 2 + y.min(h - 1 - y) / 2 >= 2
+    };
+    let down = pose.lower();
+    let (is_off, is_down) = (pose == Pose::Off, pose == Pose::Down);
+    let shadow = base + if is_down { 1 } else { 3 };
+    let is_face = |x: i32, y: i32| block(x, y - down);
+    let is_on = |x: i32, y: i32| is_face(x, y) || !is_off && block(x, y - base);
+    let SlabColours {
+        light, face, base, ..
+    } = *colours;
+    let low = mix(face, base, 0.42);
+    let face = match pose {
+        Pose::Off => mix(face, base, 0.72),
+        Pose::Down => mix(face, base, 0.16),
+        Pose::Hover | Pose::Focus => mix(face, light, 0.14),
+        _ => face,
+    };
+    let dither = |x: i32, y: i32| bayer((x / 2) as usize % 8, (y / 2) as usize % 8);
+    for y in -margin..height as i32 + margin {
+        for x in -margin..w + margin {
+            let far = (x + margin, y + margin);
+            let colour = if is_face(x, y) {
+                let line = y - down;
+                let part = line as f32 / h as f32;
+                let is_top = line < 2 || !is_face(x, y - 2);
+                if is_off {
+                    let is_even = (far.0 / 2 + far.1 / 2) % 2 == 0;
+                    if is_even { face } else { mix(face, base, 0.5) }
+                } else if is_top {
+                    if is_down { mix(face, base, 0.5) } else { light }
+                } else if is_down {
+                    let is_low = (0.3 - part) * 1.6 > dither(far.0, far.1);
+                    if is_low { low } else { face }
+                } else {
+                    let is_low = (part - 0.62) * 1.5 > dither(far.0, far.1);
+                    if is_low { low } else { face }
+                }
+            } else if is_on(x, y) {
+                base
+            } else if [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                .iter()
+                .any(|(i, j)| is_on(x + i, y + j))
+            {
+                if is_off { mix(base, DARK, 0.5) } else { DARK }
+            } else if !is_off && block(x, y - shadow) {
+                DARK
+            } else {
+                continue;
+            };
+            sprite.set(far.0 as usize, far.1 as usize, colour);
+        }
+    }
+    if pose == Pose::Focus {
+        for y in -margin..height as i32 + margin {
+            for x in -margin..w + margin {
+                let near = |away: i32| {
+                    (-away..=away).any(|j| {
+                        let i = away - j.abs();
+                        is_on(x + i, y + j) || is_on(x - i, y + j)
+                    })
+                };
+                if !is_on(x, y) && !near(1) && (2..=4).any(near) {
+                    sprite.set((x + margin) as usize, (y + margin) as usize, ring);
+                }
+            }
+        }
+    }
+    sprite
+}
+
 /// The cross, with an arrow on each arm.
 pub(crate) fn cross_button(side: usize, colours: &KeyColours, keys: &Keys, ways: usize) -> Sprite {
     let mut sprite = button(
@@ -306,7 +410,7 @@ pub(crate) fn miniature(
     let cells = |points: f32| (points / cell).round() as usize;
     let keys = palette.keys();
     let mut sprite = Sprite::new(cells(window.0).max(1), cells(window.1).max(1));
-    sprite.fill([0, 0, sprite.width, sprite.height], palette.ground);
+    sprite.fill([0, 0, sprite.width, sprite.height], palette.around);
     for (part, place) in &fitted.parts {
         let (x, y) = (cells(place.x), cells(place.y));
         let (width, height) = (cells(place.right()) - x, cells(place.bottom()) - y);
@@ -364,6 +468,15 @@ pub(crate) enum Mark {
     Device,
     Server,
     Cancel,
+    Search,
+    Add,
+    Grid,
+    /// From the server to this device, and what stops it.
+    Get,
+    Stop,
+    /// The server does not answer.
+    Away,
+    Next,
 }
 
 impl Mark {
@@ -540,6 +653,82 @@ impl Mark {
                 ".#.....#.",
                 "#.......#",
             ],
+            Mark::Search => &[
+                "..####.....",
+                ".#....#....",
+                "#......#...",
+                "#......#...",
+                "#......#...",
+                "#......#...",
+                ".#....#....",
+                "..#####....",
+                ".......##..",
+                "........##.",
+                ".........##",
+            ],
+            Mark::Add => &[
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+                "#########",
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+            ],
+            Mark::Grid => &[
+                "####.####",
+                "#..#.#..#",
+                "#..#.#..#",
+                "####.####",
+                ".........",
+                "####.####",
+                "#..#.#..#",
+                "#..#.#..#",
+                "####.####",
+            ],
+            Mark::Get => &[
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+                "#...#...#",
+                ".##.#.##.",
+                "..#####..",
+                "...###...",
+                "....#....",
+                ".........",
+                "#########",
+            ],
+            Mark::Stop => &[
+                "########", "########", "########", "########", "########", "########", "########",
+                "########",
+            ],
+            Mark::Away => &[
+                "#..#####...",
+                ".##.....##.",
+                "#.#.......#",
+                "...#####...",
+                "..#.#...#..",
+                ".....#.....",
+                "....#.#....",
+                ".......#...",
+                ".....#..#..",
+                ".........#.",
+                "..........#",
+            ],
+            Mark::Next => &[
+                "......#....",
+                ".......#...",
+                "........#..",
+                ".........#.",
+                "###########",
+                ".........#.",
+                "........#..",
+                ".......#...",
+                "......#....",
+            ],
         }
     }
 
@@ -582,6 +771,73 @@ mod tests {
             assert_eq!(at(GLOW + 25), Some(keys.low.lip));
             assert_eq!(at(GLOW + 26), None);
             assert_eq!(sprite.at(GLOW, GLOW), None, "{shape:?}");
+        }
+    }
+
+    /// From the top of a sprite to the first square of a slab's face, in its middle, how much of its
+    /// base is seen, then of its shadow.
+    fn seen(pose: Pose) -> (usize, usize, usize) {
+        let colours = SlabColours::neutral();
+        let sprite = slab((40, 34), &colours, [255; 3], pose);
+        let column: Vec<_> = (0..sprite.height).map(|y| sprite.at(27, y)).collect();
+        let is_not_face = |at: &Option<Rgb>| at.is_none_or(|at| at == DARK || at == [255; 3]);
+        let top = column.iter().take_while(|at| is_not_face(at)).count();
+        let base = column
+            .iter()
+            .filter(|at| **at == Some(colours.base))
+            .count();
+        let bottom = column.iter().rposition(|at| *at == Some(colours.base));
+        let under = column[bottom.unwrap_or(top) + 1..].iter();
+        (top, base, under.filter(|at| **at == Some(DARK)).count())
+    }
+
+    #[test]
+    fn the_whole_of_a_button_goes_down_on_its_base_and_its_shadow_shortens() {
+        assert_eq!(seen(Pose::Rest), (MARGIN, BASE, 3));
+        assert_eq!(seen(Pose::Down), (MARGIN + 3, BASE - 3, 1));
+        assert_eq!(seen(Pose::Hover), (MARGIN - 1, BASE + 1, 3));
+        assert_eq!(seen(Pose::Over), (MARGIN - 2, BASE + 2, 3));
+        assert_eq!(seen(Pose::Off).1, 0, "it lies flat");
+    }
+
+    #[test]
+    fn a_pressed_button_has_no_light_and_only_the_focus_has_a_ring() {
+        let colours = SlabColours::neutral();
+        let ring = [1, 2, 3];
+        for pose in [
+            Pose::Rest,
+            Pose::Hover,
+            Pose::Focus,
+            Pose::Down,
+            Pose::Mid,
+            Pose::Over,
+            Pose::Off,
+        ] {
+            let sprite = slab((40, 34), &colours, ring, pose);
+            let has = |colour| (0..sprite.height).any(|y| sprite.at(27, y) == Some(colour));
+            let is_lit = !matches!(pose, Pose::Down | Pose::Off);
+            assert_eq!(has(colours.light), is_lit, "{pose:?}");
+            assert_eq!(has(ring), pose == Pose::Focus, "{pose:?}");
+        }
+    }
+
+    #[test]
+    fn the_words_of_a_button_are_read_on_every_square_of_its_face() {
+        use crate::palette::contrast;
+
+        let names = ["Moss Harbour", "Paper Comet", "Night Ferry", "Tin Garden"];
+        let mut all: Vec<_> = names.map(|name| Palette::named(name).slab()).into();
+        all.extend([Palette::house().slab(), SlabColours::neutral()]);
+        for colours in all {
+            for pose in [Pose::Rest, Pose::Focus, Pose::Down, Pose::Mid] {
+                let sprite = slab((40, 34), &colours, [255; 3], pose);
+                // The middle of the face, where the words are.
+                let from = (MARGIN as i32 + pose.lower()) as usize;
+                for y in from + 9..from + 21 {
+                    let read = contrast(sprite.at(27, y).unwrap(), colours.ink);
+                    assert!(read >= 4.5, "{pose:?}: {read}");
+                }
+            }
         }
     }
 
@@ -667,6 +923,13 @@ mod tests {
             Mark::Device,
             Mark::Server,
             Mark::Cancel,
+            Mark::Search,
+            Mark::Add,
+            Mark::Grid,
+            Mark::Get,
+            Mark::Stop,
+            Mark::Away,
+            Mark::Next,
         ] {
             let lines = mark.lines();
             assert!(lines.len() <= 11 && lines[0].len() <= 11, "{mark:?}");

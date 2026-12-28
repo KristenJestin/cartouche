@@ -383,6 +383,9 @@ fn the_pinned_cores_begin_from_a_state_with_the_save_of_its_time() {
             "{name}"
         );
         let state = first.engine.state().unwrap();
+        let system = crate::identify(&setup.game).unwrap().0;
+        assert_eq!(first.engine.emulator(), crate::pinned(system));
+        assert!(crate::is_of_pinned_format(system, &state.data), "{name}");
         drop(first);
 
         has_save(b"now!");

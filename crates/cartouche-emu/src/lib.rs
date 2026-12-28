@@ -21,4 +21,4 @@ pub use game::{System, identify};
 pub use libretro::{Buttons, Picture};
 pub use player::{Emulator, Player};
 pub use save::{Disk, KEPT, PREVIOUS, RealDisk, UNSETTLED, replace_save};
-pub use state::State;
+pub use state::{State, is_of_pinned_format, pinned};

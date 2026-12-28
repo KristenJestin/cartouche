@@ -139,9 +139,7 @@ impl<O: Output> Engine<O> {
             Beginning::Newest => {
                 if let Some(cut) = Cut::take(&setup.save) {
                     let whole = finish_cut(&mut core, system, &cut);
-                    // Whatever became of it, the player's own game begins anew.
-                    drop(core);
-                    core = Core::load(&setup.cores, &setup.folder, game::open(&setup.game)?)?;
+                    // On the disk before anything else can fail.
                     if let Some(whole) = whole {
                         match Cut::finish(&setup.save, &whole) {
                             Ok(kept) => {
@@ -153,6 +151,10 @@ impl<O: Output> Engine<O> {
                             Err(e) => output.save_failed(&e),
                         }
                     }
+                    Cut::forget(&setup.save);
+                    // Whatever became of it, the player's own game begins anew.
+                    drop(core);
+                    core = Core::load(&setup.cores, &setup.folder, game::open(&setup.game)?)?;
                 }
             }
             Beginning::Save(replace) => {

@@ -1053,6 +1053,56 @@ fn a_save_cut_by_a_kill_after_a_pause_in_the_silence_is_finished_too() {
 }
 
 #[test]
+fn a_recovered_save_is_on_the_disk_before_the_game_is_loaded_again() {
+    let mut device = Device::new();
+    device.has_save(&parts(0));
+    // Loaded once to play, once to finish the save, and refused the third time.
+    let setup = device.game("a.nds", &format!("{FOUR_PARTS}\nrefuse=3"));
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, SILENCES[0]);
+    device.kill(game);
+    let refused = Engine::load(setup, Events::nowhere());
+    assert!(matches!(refused.err(), Some(Error::Refused)));
+    assert_eq!(device.save(), Some(parts(4)));
+    assert_eq!(device.unsettled(), None);
+}
+
+#[test]
+fn a_start_closed_while_it_finishes_a_save_is_tried_once_more() {
+    for closed in 1..=2 {
+        let mut device = Device::new();
+        device.has_save(&parts(0));
+        let setup = device.game("a.nds", FOUR_PARTS);
+        let mut game = device.start(setup.clone());
+        device.play(&mut game, SILENCES[0]);
+        device.kill(game);
+        // Each of these starts goes no further than this.
+        for _ in 0..closed {
+            assert!(Cut::take(&setup.save).is_some());
+        }
+        let mut game = device.start(setup);
+        device.play(&mut game, 1);
+        // The third time it may be the state that brings the program down: it is not tried.
+        let is_finished = closed == 1;
+        assert_eq!(device.saved().len(), usize::from(is_finished));
+        assert_eq!(device.unsettled().is_none(), is_finished);
+        let mut names = device.files();
+        names.retain(|name| name.contains("state"));
+        assert!(names.is_empty(), "{names:?}");
+    }
+}
+
+#[test]
+fn a_state_a_kill_cut_in_the_middle_of_its_writing_does_not_stay() {
+    let device = Device::new();
+    device.has_save(&parts(0));
+    let part = device.path("saves/game.sav.unsettled-state.part");
+    std::fs::write(&part, "half").unwrap();
+    device.start(device.game("a.nds", FOUR_PARTS));
+    assert!(!part.exists());
+}
+
+#[test]
 fn a_part_is_never_finished_when_nothing_leads_from_it_to_the_whole() {
     let state = "saves/game.sav.unsettled-state";
     let unsettled = "saves/game.sav.unsettled";
@@ -1081,6 +1131,9 @@ fn a_part_is_never_finished_when_nothing_leads_from_it_to_the_whole() {
         assert!(device.saved().is_empty());
         assert_eq!(device.save(), Some(parts(0)));
         assert_eq!(device.unsettled(), Some(caught));
+        // It led nowhere: it is not tried again.
+        assert!(!device.path(state).exists());
+        assert!(!device.path(&format!("{state}-tried")).exists());
     }
 }
 

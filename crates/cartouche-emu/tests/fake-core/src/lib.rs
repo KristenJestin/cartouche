@@ -16,7 +16,7 @@
 //! - `load=refuse`: no state loads; `state=refuse`: none is made;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
-//! - `refuse`: the game is not accepted.
+//! - `refuse`: the game is not accepted; `refuse=N`: from the Nth time it is loaded, by `log.txt`.
 //!
 //! What happens to it is written in `log.txt`, in the save folder, one line per event.
 
@@ -234,7 +234,14 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                         fake.log(&format!("option {key}={}", fake.option(key)));
                     }
                 }
-                ("refuse", _) => return false,
+                ("refuse", "") => return false,
+                ("refuse", n) => {
+                    let log = std::fs::read_to_string(fake.log.as_ref().unwrap()).unwrap();
+                    let loads = log.lines().filter(|l| l.starts_with("load ")).count();
+                    if loads >= n.parse().unwrap() {
+                        return false;
+                    }
+                }
                 _ => panic!("unknown line in the script: {line}"),
             }
         }

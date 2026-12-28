@@ -16,6 +16,7 @@ type Reply<T> = Sender<Result<T, Error>>;
 enum Command {
     Pause(Reply<()>),
     FinishSave(Reply<bool>),
+    GiveWay(Reply<bool>),
     Resume,
     Reset(Reply<bool>),
     State(Reply<State>),
@@ -153,6 +154,12 @@ impl Player {
         self.ask(Command::FinishSave)
     }
 
+    /// Drops the state kept in case the program is killed in the middle of a save: whatever failed
+    /// to be written may fit in its space. `false` when there was none.
+    pub fn give_way(&self) -> Result<bool, Error> {
+        self.ask(Command::GiveWay)
+    }
+
     /// Restarts the console, as its power button does. The save stays.
     ///
     /// `false`, and nothing is done, when [`Player::finish_save`] finished a save the game has only
@@ -231,6 +238,9 @@ fn play<O: Output>(mut engine: Engine<O>, inbox: &Receiver<Command>, outside: &M
             }
             Ok(Command::FinishSave(reply)) => {
                 let _ = reply.send(engine.finish_save(now, || now.elapsed() < PATIENCE));
+            }
+            Ok(Command::GiveWay(reply)) => {
+                let _ = reply.send(Ok(engine.give_way()));
             }
             Ok(Command::Resume) => {
                 if paused {

@@ -610,10 +610,11 @@ impl<D: Disk> Keeper<D> {
         self.help.wait();
     }
 
-    /// The save it was in the middle of is whole, or nobody goes on with it.
-    fn forget_state(&mut self) {
+    /// The save it was in the middle of is whole, or nobody goes on with it. Or its space is wanted
+    /// for more than a help. Says whether there was a state.
+    pub fn forget_state(&mut self) -> bool {
         self.wants_state = false;
-        self.help.forget();
+        self.help.forget()
     }
 
     pub fn is_pending(&self) -> bool {

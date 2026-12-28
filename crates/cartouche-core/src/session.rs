@@ -650,7 +650,12 @@ impl Session {
             present.kept_at == moves
         };
         if !is_there {
-            self.write_snapshot(cause, &state, &present.line)?;
+            let write = || self.write_snapshot(cause, &state, &present.line);
+            // As for a save: the state kept for a kill may take just the space that is missing.
+            write().or_else(|e| match self.with_player(Player::give_way) {
+                Ok(true) => write(),
+                _ => Err(e),
+            })?;
             present.kept_at = moves;
             if is_leaving {
                 present.left_at = Some(moves);

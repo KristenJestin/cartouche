@@ -1935,3 +1935,36 @@ fn a_game_that_cannot_be_brought_back_before_a_reset_was_left_at_the_press() {
         assert_eq!(game.device.game_save(), press.1);
     }
 }
+
+/// A disk with no space left for as long as this file is there.
+struct TakenBy(PathBuf);
+
+impl Disk for TakenBy {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.0.exists() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn the_state_kept_for_a_kill_gives_way_to_the_moment_kept_on_leaving() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nwrite=2-3\nscreen=ds");
+    let state = device.saves().join("game.sav.unsettled-state");
+    let disk = Box::new(TakenBy(state.clone()));
+    let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    until("the state is kept", || state.exists());
+    session.leave().unwrap();
+    assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
+}

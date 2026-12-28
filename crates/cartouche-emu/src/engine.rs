@@ -285,6 +285,11 @@ impl<O: Output> Engine<O> {
         }
     }
 
+    /// See [`crate::Player::give_way`].
+    pub fn give_way(&mut self) -> bool {
+        self.keeper.forget_state()
+    }
+
     pub fn resume(&mut self) {
         self.pacer.restart();
     }

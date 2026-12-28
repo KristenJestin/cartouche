@@ -32,6 +32,7 @@ pub(crate) const BAND: &str = "band-lines";
 pub(crate) const INSTALL: &str = "update-install";
 
 /// What the parts of the screen need to know of the window.
+#[derive(Clone, Copy)]
 pub(crate) struct Window {
     pub layout: Layout,
     /// What the system covers.
@@ -42,16 +43,16 @@ pub(crate) struct Window {
 
 impl Window {
     /// A whole number of the screen's pixels.
-    fn whole(&self, points: f32) -> f32 {
+    pub(crate) fn whole(&self, points: f32) -> f32 {
         (points * self.layout.scale).round() / self.layout.scale
     }
 
-    fn is_wide(&self) -> bool {
+    pub(crate) fn is_wide(&self) -> bool {
         self.layout.shape == Shape::Wide
     }
 
     /// From the left of the window to the words.
-    fn left(&self) -> f32 {
+    pub(crate) fn left(&self) -> f32 {
         self.safe[3]
             + match self.layout.shape {
                 Shape::Portrait => 22.0,
@@ -61,7 +62,7 @@ impl Window {
     }
 
     /// From the buttons to the bottom of the window.
-    fn under(&self) -> f32 {
+    pub(crate) fn under(&self) -> f32 {
         let least = match self.layout.shape {
             Shape::Portrait => 28.0,
             Shape::Landscape => 26.0,
@@ -399,7 +400,7 @@ fn words(
     }
     if let Some(percent) = state.percent {
         let room = room.min(320.0);
-        block = block.child(progress(percent, room, palette, window).mt(10.0));
+        block = block.child(steps(percent, room, palette, window).mt(10.0));
     }
     block = block.child(
         buttons(
@@ -751,7 +752,7 @@ fn percent(done: u64, total: u64) -> u64 {
 }
 
 /// How much of a game came, in steps of one pixel of the buttons' edges.
-fn progress(percent: u64, width: f32, palette: &Palette, window: &Window) -> El {
+pub(crate) fn steps(percent: u64, width: f32, palette: &Palette, window: &Window) -> El {
     let step = window.whole(size::NOTCH);
     let steps = (width * percent as f32 / 100.0 / step).round();
     el().key("progress")
@@ -1496,13 +1497,14 @@ fn open_page(version: Version, tx: &mut Tx) {
 }
 
 /// A line at the top, for a moment, where no button is.
-pub(crate) fn notice(words: &str, window: &Window) -> El {
+/// `top`: from the top of the window to it.
+pub(crate) fn notice(words: &str, window: &Window, top: f32) -> El {
     let palette = Palette::house();
     let ink = colour::rgb(palette.ink);
     let (width, _) = window.layout.window;
     col()
         .key("notice-place")
-        .absolute(0.0, window.safe[0] + 14.0)
+        .absolute(0.0, window.safe[0] + top)
         .w(width)
         .items_center()
         .transition(motion::rise())

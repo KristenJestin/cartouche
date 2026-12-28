@@ -4,12 +4,12 @@
 use cartouche_core::layout::{Fitted, Hold, Layout, Part, Placement, Rect};
 use rune::{El, ImageFilter, Tx, el, text};
 
-use super::buttons::Grid;
-use super::sprites::{self, Drawn, LIP, Mark, Shape};
 use super::{Mode, Play, Then};
+use crate::brush::{Brush, Button};
 use crate::controls::CHANGE_KEYS_IN_GAME;
-use crate::home::{Screen, State};
+use crate::home::State;
 use crate::saves::SAVES_IN_GAME;
+use crate::sprites::{self, Drawn, Mark, Shape};
 use crate::strings;
 use crate::theme::{colour, motion, type_};
 
@@ -35,14 +35,14 @@ pub(crate) fn placement_key(placement: Placement) -> String {
 
 /// What the view knows of the window.
 #[derive(Clone, Copy)]
-pub(super) struct Room {
+pub(super) struct Room<'a> {
     pub window: (f32, f32),
     /// What the system covers: the top, the right, the bottom, the left.
     pub covered: [f32; 4],
-    pub grid: Grid,
+    pub brush: Brush<'a>,
 }
 
-impl Room {
+impl Room<'_> {
     fn top(&self) -> f32 {
         self.covered[0] + 6.0
     }
@@ -140,7 +140,9 @@ impl Places {
             return Places {
                 rows: rows
                     .into_iter()
-                    .map(|(y, pitch)| Rect::new(right - wide, y, wide, pitch - room.grid.unit))
+                    .map(|(y, pitch)| {
+                        Rect::new(right - wide, y, wide, pitch - room.brush.grid.unit)
+                    })
                     .collect(),
                 ground: is_over.then(|| Rect::new(0.0, head_at, width, height - head_at)),
                 from: Side::Bottom,
@@ -167,7 +169,7 @@ impl Places {
         };
         let rows: Vec<Rect> = pitches(button, (room.top(), bottom), count)
             .into_iter()
-            .map(|(y, pitch)| Rect::new(x, y, wide, pitch - room.grid.unit))
+            .map(|(y, pitch)| Rect::new(x, y, wide, pitch - room.brush.grid.unit))
             .collect();
         let first = rows.iter().map(|row| row.y).fold(f32::MAX, f32::min);
         let last = rows.iter().map(Rect::bottom).fold(0.0, f32::max);
@@ -207,17 +209,6 @@ impl Places {
 }
 
 impl State {
-    /// The keyboard or the gamepad came to a row of the menu, or left it.
-    fn menu_focus(&mut self, key: &'static str, is_on: bool) {
-        if let Screen::Play(play) = &mut self.screen {
-            if is_on {
-                play.focused = Some(key);
-            } else if play.focused == Some(key) {
-                play.focused = None;
-            }
-        }
-    }
-
     /// The game goes on with its buttons there: they are seen at once.
     fn place_buttons(&mut self, placement: Placement, tx: &mut Tx) {
         let mut is_kept = true;
@@ -254,52 +245,14 @@ impl Play {
     }
 }
 
-type Press = Box<dyn Fn(&mut State, &mut Tx)>;
-
-struct Row {
-    key: &'static str,
-    mark: Mark,
-    name: &'static str,
-    /// Beside the name, where there is room.
-    hint: Option<String>,
-    is_main: bool,
-    is_off: bool,
-    press: Press,
-}
-
-impl Row {
-    fn new(
-        key: &'static str,
-        mark: Mark,
-        name: &'static str,
-        press: impl Fn(&mut State, &mut Tx) + 'static,
-    ) -> Row {
-        Row {
-            key,
-            mark,
-            name,
-            hint: None,
-            is_main: false,
-            is_off: false,
-            press: Box::new(press),
-        }
-    }
-}
-
-const ICON: usize = 11;
-
-fn name_width(name: &str) -> f32 {
-    rune::text::measure(name, &[], type_::ROW, None).0.ceil()
-}
-
 impl Play {
     /// The rows of the menu, and what it says.
-    fn said(&self, hold: Hold) -> (Vec<Row>, &'static str, String) {
+    fn said(&self, hold: Hold) -> (Vec<Button>, &'static str, String) {
         if matches!(self.mode, Mode::AskingReset) {
             let goes = self.asked().is_some();
-            let keep = Row {
+            let keep = Button {
                 is_main: true,
-                ..Row::new(CANCEL_RESET, Mark::Play, strings::KEEP_PLAYING, |s, tx| {
+                ..Button::new(CANCEL_RESET, Mark::Play, strings::KEEP_PLAYING, |s, tx| {
                     s.playing(tx, Play::resume);
                 })
             };
@@ -308,9 +261,9 @@ impl Play {
             } else {
                 strings::RESET
             };
-            let reset = Row {
+            let reset = Button {
                 is_off: goes,
-                ..Row::new("do-reset", Mark::Restart, name, |s, tx| {
+                ..Button::new("do-reset", Mark::Restart, name, |s, tx| {
                     s.playing(tx, Play::reset);
                 })
             };
@@ -320,30 +273,30 @@ impl Play {
                 strings::RESET_TEXT.into(),
             );
         }
-        let resume = Row {
+        let resume = Button {
             is_main: true,
-            ..Row::new(RESUME, Mark::Play, strings::RESUME, |s, tx| {
+            ..Button::new(RESUME, Mark::Play, strings::RESUME, |s, tx| {
                 s.playing(tx, Play::resume);
             })
         };
         let snapshot = match &self.kept {
-            Some(at) => Row {
+            Some(at) => Button {
                 hint: Some(at.clone()),
-                ..Row::new("snapshot", Mark::Done, strings::KEPT, |s, tx| {
+                ..Button::new("snapshot", Mark::Done, strings::KEPT, |s, tx| {
                     s.playing(tx, Play::snapshot);
                 })
             },
-            None => Row::new("snapshot", Mark::Snapshot, strings::SNAPSHOT, |s, tx| {
+            None => Button::new("snapshot", Mark::Snapshot, strings::SNAPSHOT, |s, tx| {
                 s.playing(tx, Play::snapshot);
             }),
         };
         let mut rows = vec![
             resume,
             snapshot,
-            Row::new(SAVES_IN_GAME, Mark::Saves, strings::SAVES, |s, tx| {
+            Button::new(SAVES_IN_GAME, Mark::Saves, strings::SAVES, |s, tx| {
                 s.open_saves_in_game(tx);
             }),
-            Row::new(
+            Button::new(
                 CHANGE_KEYS_IN_GAME,
                 Mark::Keys,
                 strings::KEYS_CELL,
@@ -354,17 +307,22 @@ impl Play {
             .console
             .is_some_and(|console| Placement::ready(console, hold).len() > 1);
         if has_choice {
-            rows.push(Row::new(
+            rows.push(Button::new(
                 PLACEMENT,
                 Mark::Placement,
                 strings::PLACEMENT,
                 |s, tx| s.playing(tx, Play::choose_placement),
             ));
         }
-        rows.push(Row::new(RESET, Mark::Restart, strings::RESET, |s, tx| {
-            s.playing(tx, Play::ask_reset);
-        }));
-        rows.push(Row::new(
+        rows.push(Button::new(
+            RESET,
+            Mark::Restart,
+            strings::RESET,
+            |s, tx| {
+                s.playing(tx, Play::ask_reset);
+            },
+        ));
+        rows.push(Button::new(
             "leave-game",
             Mark::Leave,
             strings::LEAVE_GAME,
@@ -375,12 +333,12 @@ impl Play {
 
     /// Over the game that waits.
     pub(super) fn menu(&self, room: &Room, hold: Hold, fitted: &Fitted) -> El {
-        let grid = room.grid;
+        let brush = room.brush;
+        let grid = brush.grid;
         let ground = self.palette.ground;
         let (rows, title, words) = self.said(hold);
-        let (icon, gap) = ((ICON as f32) * grid.unit, 7.0);
-        let widest = rows.iter().map(|row| name_width(row.name));
-        let needs = 3.0 * gap + icon + widest.fold(0.0, f32::max);
+        let needs = rows.iter().map(|row| brush.least(&row.name));
+        let needs = needs.fold(0.0, f32::max);
         let places = Places::new(room, hold, fitted, rows.len(), needs);
         let main = fitted.place(Part::Main).unwrap_or_default();
         let deep = 6.0 * grid.unit;
@@ -412,15 +370,15 @@ impl Play {
                         .size(place.width, place.height)
                         .fill(colour::rgb(ground)),
                 )
-                .child(self.seam(grid, over, is_beside, ends, ground));
+                .child(brush.seam(over, is_beside, ends, ground));
         } else if is_beside {
             let edge = |x: f32| Rect::new(x, main.y, deep, main.height);
             menu = menu
-                .child(self.seam(grid, edge(main.x), true, (1.05, -0.05), ground))
-                .child(self.seam(grid, edge(main.right() - deep), true, (-0.05, 1.05), ground));
+                .child(brush.seam(edge(main.x), true, (1.05, -0.05), ground))
+                .child(brush.seam(edge(main.right() - deep), true, (-0.05, 1.05), ground));
         } else {
             let edge = Rect::new(main.x, main.bottom() - deep, main.width, deep);
-            menu = menu.child(self.seam(grid, edge, false, (-0.05, 1.05), ground));
+            menu = menu.child(brush.seam(edge, false, (-0.05, 1.05), ground));
         }
         let head = places.head.map(|place| {
             // It is asked: every word of it is needed.
@@ -450,79 +408,20 @@ impl Play {
                 )
         });
         // One light row: the one the keyboard or the gamepad is on, or the first.
-        let is_somewhere = rows.iter().any(|row| self.focused == Some(row.key));
         let rows = rows.into_iter().zip(places.rows).map(|(row, place)| {
-            let is_light = self.focused == Some(row.key) || row.is_main && !is_somewhere;
-            self.row(grid, row, place, is_light)
+            brush
+                .button(row, (place.width, place.height), (place.x, place.y))
+                .absolute(place.x, place.y)
         });
         // The first is the first to a screen reader and to the keyboard.
         menu.children(rows).children(head)
     }
 
-    fn row(&self, grid: Grid, row: Row, place: Rect, is_light: bool) -> El {
-        const GAP: f32 = 7.0;
-        let keys = self.palette.keys();
-        let colours = if is_light { keys.light } else { keys.dim };
-        let ink = colours.ink;
-        let squares = (
-            (place.width / grid.unit).round() as usize,
-            ((place.height / grid.unit).round() as usize).saturating_sub(LIP),
-        );
-        let face = squares.1 as f32 * grid.unit;
-        let at = (grid.snap(place.x) - place.x, grid.snap(place.y) - place.y);
-        let drawn = if row.is_off { Drawn::Off } else { Drawn::Up };
-        let icon = ICON as f32 * grid.unit;
-        let is_wide = place.width >= 190.0;
-        let before = if is_wide { 12.0 } else { GAP };
-        let start = before + icon + if is_wide { 10.0 } else { GAP };
-        let hint = row.hint.filter(|_| is_wide);
-        let label = match &hint {
-            Some(hint) => format!("{}, {hint}", row.name),
-            None => row.name.to_owned(),
-        };
-        let (key, press) = (row.key, row.press);
-        el().key(key)
-            .role("button")
-            .label(label)
-            .absolute(place.x, place.y)
-            .size(place.width, place.height)
-            .focusable(true)
-            // The light goes to it.
-            .no_focus_ring()
-            .on_focus_change(move |s: &mut State, is_on, tx: &mut Tx| {
-                let is_seen = is_on && tx.focus_visible();
-                s.menu_focus(key, is_seen);
-            })
-            .press_offset(0.0, grid.unit)
-            .on_press(move |s: &mut State, tx: &mut Tx| press(s, tx))
-            .child(self.sprite(grid, Shape::Block, squares, colours, drawn, at))
-            .child(self.mark(
-                grid,
-                row.mark,
-                ink,
-                (place.x, place.y),
-                Rect::new(before, at.1, icon, face),
-            ))
-            .child(
-                rune::row()
-                    .absolute(start, at.1)
-                    .size(place.width - start - GAP, face)
-                    .items_center()
-                    .justify_between()
-                    .inert()
-                    .child(text(row.name).font(type_::ROW).color(colour::rgb(ink)))
-                    .children(
-                        hint.map(|hint| {
-                            text(hint).mr(6.0).font(type_::HINT).color(colour::rgb(ink))
-                        }),
-                    ),
-            )
-    }
-
     /// Where the buttons may be, each drawn small. Nothing else is on the screen.
     pub(super) fn placements(&self, room: &Room, hold: Hold) -> El {
         let (width, height) = room.window;
-        let grid = room.grid;
+        let brush = room.brush;
+        let grid = brush.grid;
         let keys = self.palette.keys();
         let mut page = el()
             .key("placements")
@@ -574,7 +473,7 @@ impl Play {
             );
             let is_chosen = placement == chosen;
             let colours = if is_chosen { keys.light } else { keys.dim };
-            let drawing = self.miniature(placement, || {
+            let drawing = brush.miniature(placement, || {
                 let area = (width - left - right, height - top - bottom);
                 let layout = Layout::ready(console, hold, placement, area);
                 let fitted = layout.fit(layout.area(room.window, room.covered));
@@ -587,8 +486,7 @@ impl Play {
                 name.to_owned()
             };
             let name_at = Rect::new(edge, card_height - name_height, 11.0 * grid.unit, 30.0);
-            let is_marked =
-                is_chosen.then(|| self.mark(grid, Mark::Done, colours.ink, place, name_at));
+            let is_marked = is_chosen.then(|| brush.mark(Mark::Done, colours.ink, place, name_at));
             page = page.child(
                 el().key(placement_key(placement))
                     .role("button")
@@ -598,7 +496,7 @@ impl Play {
                     .focusable(true)
                     .press_offset(0.0, grid.unit)
                     .on_press(move |s: &mut State, tx: &mut Tx| s.place_buttons(placement, tx))
-                    .child(self.sprite(grid, Shape::Block, card, colours, Drawn::Up, (0.0, 0.0)))
+                    .child(brush.sprite(Shape::Block, card, colours, Drawn::Up, (0.0, 0.0)))
                     .child(
                         el().absolute(grid.snap((card_width - drawn_width) / 2.0), grid.snap(edge))
                             .size(
@@ -625,11 +523,15 @@ impl Play {
                     ),
             );
         }
-        let close = Row::new(CLOSE_PLACEMENTS, Mark::Back, strings::BACK, |s, tx| {
+        let close = Button::new(CLOSE_PLACEMENTS, Mark::Back, strings::BACK, |s, tx| {
             s.playing(tx, Play::back);
         });
         let place = Rect::new(width - side - 112.0, top + 16.0, 112.0, 48.0);
-        page.child(self.row(grid, close, place, self.focused == Some(CLOSE_PLACEMENTS)))
+        page.child(
+            brush
+                .button(close, (place.width, place.height), (place.x, place.y))
+                .absolute(place.x, place.y),
+        )
     }
 }
 

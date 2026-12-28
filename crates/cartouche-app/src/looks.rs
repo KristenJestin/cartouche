@@ -54,6 +54,23 @@ impl Subject {
         }
     }
 
+    /// A game the library does not know.
+    pub fn named(title: &str) -> Subject {
+        Subject {
+            is_game: true,
+            name: title.to_owned(),
+            ..Subject::default()
+        }
+    }
+
+    /// Without where the player left it: with its cover, or its letter.
+    pub fn without_picture(self) -> Subject {
+        Subject {
+            picture: None,
+            ..self
+        }
+    }
+
     fn is_same_game(&self, other: &Subject) -> bool {
         (&self.name, &self.cover) == (&other.name, &other.cover)
     }

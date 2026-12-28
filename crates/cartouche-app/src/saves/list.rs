@@ -33,6 +33,13 @@ pub(crate) struct Rows {
     pub trouble: Option<String>,
 }
 
+/// A line of the screen.
+pub(crate) enum Line<'a> {
+    /// The name of a day, by its rank.
+    Day(usize),
+    Entry(&'a Row),
+}
+
 pub(crate) struct Row {
     pub listed: Listed,
     /// Empty for an unreadable entry.
@@ -126,6 +133,43 @@ impl Rows {
             days,
             ..Rows::default()
         }
+    }
+
+    /// How many lines the screen has: the days, and the entries of each under it.
+    pub(crate) fn lines(&self) -> usize {
+        self.all.len() + self.days.len()
+    }
+
+    pub(crate) fn line(&self, at: usize) -> Line<'_> {
+        let mut start = 0;
+        for (day, (_, count)) in self.days.iter().enumerate() {
+            if at == start {
+                return Line::Day(day);
+            }
+            if at <= start + count {
+                return Line::Entry(&self.all[at - day - 1]);
+            }
+            start += count + 1;
+        }
+        unreachable!("the days hold every entry")
+    }
+
+    /// The day an element of the list is under, by its key.
+    pub(crate) fn day_of(&self, key: &str) -> Option<usize> {
+        if let Some(day) = key.strip_prefix("day-") {
+            return day.parse().ok();
+        }
+        let mut left = self.all.iter().position(|row| row.key() == key)?;
+        self.days.iter().position(|(_, count)| {
+            let is_in = left < *count;
+            left = left.saturating_sub(*count);
+            is_in
+        })
+    }
+
+    pub(crate) fn entry(&self, id: &EntryId) -> Option<&Row> {
+        let is_it = |row: &&Row| matches!(&row.listed, Listed::Entry(entry) if entry.id == *id);
+        self.all.iter().find(is_it)
     }
 
     /// The newest that can be read.

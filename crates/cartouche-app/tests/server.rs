@@ -2,6 +2,7 @@
 
 mod player;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -478,4 +479,76 @@ fn a_refresh_of_a_large_library_keeps_the_place_in_the_grid() {
     player.0.wheel(1000.0, 600.0, 100_000.0);
     player.wait();
     assert!(player.says("A 000"));
+}
+
+/// Every button of the page is large enough for a finger, inside the window, and reached by the
+/// arrows, which are what a gamepad gives.
+fn all_is_reached(player: &mut Player, page: &str, window: (f32, f32)) {
+    player.wait();
+    let elements = player.0.elements().into_iter();
+    let buttons = elements
+        .filter(|each| each.focusable && !each.inert && !each.exiting && each.role == "button");
+    let buttons: Vec<_> = buttons
+        .filter_map(|each| Some((each.key?, each.rect)))
+        .collect();
+    assert!(buttons.len() > 1, "{page}");
+    for (key, [x, _, width, height]) in &buttons {
+        let place = format!("{key} of {page} in {window:?}: {x}, {width}x{height}");
+        assert!(*width >= 48.0 && *height >= 48.0, "{place}");
+        assert!(*x >= 0.0 && x + width <= window.0, "{place}");
+    }
+    let mut seen = HashSet::new();
+    for way in [
+        Key::Down,
+        Key::Up,
+        Key::Left,
+        Key::Up,
+        Key::Down,
+        Key::Right,
+    ] {
+        for _ in 0..buttons.len() {
+            player.press(way.clone());
+            let mut all = player.0.elements().into_iter();
+            seen.extend(all.find(|each| each.focused).and_then(|each| each.key));
+        }
+    }
+    for (key, _) in buttons {
+        assert!(
+            seen.contains(&key),
+            "{key} of {page} in {window:?}: {seen:?}"
+        );
+    }
+}
+
+#[test]
+fn everything_of_adding_a_game_is_reached_whatever_the_window() {
+    for window in [
+        PORTRAIT,
+        (800.0, 360.0),
+        DESKTOP,
+        (320.0, 568.0),
+        (568.0, 320.0),
+    ] {
+        let server = FakeRomm::start();
+        is_quick(&server);
+        let device = Device::new();
+        let mut player = device.open(Arc::new(Memory::default()), window);
+        player.until("the home", |player| player.shows("add-first"));
+        player.click("add-first");
+        all_is_reached(&mut player, "the choice", window);
+        player.click("from-server");
+        player.types(server.address.strip_prefix("http://").unwrap());
+        player.press(Key::Enter);
+        player.until("the other way", |player| player.shows("try-plain"));
+        all_is_reached(&mut player, "the address", window);
+        player.click("try-plain");
+        player.until_said("This connection is not private");
+        all_is_reached(&mut player, "a connection that is not private", window);
+        player.click("go-on");
+        player.until_said("K7QX2MPA");
+        all_is_reached(&mut player, "the code", window);
+        server.state().player = Who::Denies;
+        player.until_said("The code was refused on your server.");
+        all_is_reached(&mut player, "a refused code", window);
+    }
 }

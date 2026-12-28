@@ -1,5 +1,7 @@
 //! A gamepad that is not real: what the system would say of it is said by the test.
 
+use std::collections::{BTreeMap, VecDeque};
+
 use cartouche_input::{Axis, Control, Device, Event, Way};
 use rune::{Key as Typed, KeyEvent};
 
@@ -74,17 +76,51 @@ impl Phone {
         focused.next().and_then(|each| each.key).unwrap_or_default()
     }
 
-    /// The directions go from row to row, up to this one: they are below the first, or above it.
-    pub(super) fn go_to(&mut self, key: &str) {
-        for way in [Way::Down, Way::Up] {
-            for _ in 0..8 {
-                if self.focus() == key {
-                    return;
+    pub(super) fn focus_on(&mut self, key: &str) {
+        let key = key.to_owned();
+        self.app.update(move |_, tx| tx.focus(key, true));
+        self.frame();
+        self.frame();
+    }
+
+    /// All that the four directions go to from here, each with the way there. `until`: no further
+    /// than this one.
+    pub(super) fn reached(&mut self, until: Option<&str>) -> BTreeMap<String, Vec<Way>> {
+        let start = self.focus();
+        let mut reached = BTreeMap::from([(start.clone(), Vec::new())]);
+        let mut next = VecDeque::from([start.clone()]);
+        while let Some(from) = next.pop_front() {
+            for way in [Way::Down, Way::Up, Way::Right, Way::Left] {
+                self.focus_on(&from);
+                self.pad(Control::Dpad(way), true);
+                self.pad(Control::Dpad(way), false);
+                self.frame();
+                let to = self.focus();
+                if to.is_empty() || reached.contains_key(&to) {
+                    continue;
                 }
-                self.hit(Control::Dpad(way));
+                let ways = reached[&from].iter().copied().chain([way]).collect();
+                reached.insert(to.clone(), ways);
+                if until == Some(to.as_str()) {
+                    self.focus_on(&start);
+                    return reached;
+                }
+                next.push_back(to);
             }
         }
-        panic!("no direction goes to {key}: {}", self.focus());
+        self.focus_on(&start);
+        reached
+    }
+
+    /// With the directions alone.
+    pub(super) fn go_to(&mut self, key: &str) {
+        let reached = self.reached(Some(key));
+        let ways = reached.get(key);
+        let ways = ways.unwrap_or_else(|| panic!("no direction goes to {key}: {reached:?}"));
+        for way in ways {
+            self.hit(Control::Dpad(*way));
+        }
+        assert_eq!(self.focus(), key);
     }
 
     fn keys_of_pad(&self) -> cartouche_input::Keys {
@@ -447,11 +483,8 @@ fn the_gamepad_changes_its_own_keys_and_puts_them_back() {
             Some(Action::Button(Button::B)),
             "no button of the console is left without a key"
         );
-        // A is at the bottom now, in the menus too. The way back to the default is the last line.
-        for _ in 0..20 {
-            phone.hit(Control::Dpad(Way::Down));
-        }
-        assert_eq!(phone.focus(), "default-keys", "in {window:?}");
+        // A is at the bottom now, in the menus too.
+        phone.go_to("default-keys");
         phone.hit(Control::South);
         assert!(!phone.shows("default-keys"));
         assert_eq!(
@@ -641,11 +674,7 @@ fn the_keys_screen_names_the_buttons_as_they_are_printed() {
             phone.screen.click("key-a");
             phone.hit(places[1]);
             assert_eq!(phone.says("key-a"), format!("A, {}", printed[1]));
-            // The way back to the default is the last line, under the fold.
-            for _ in 0..20 {
-                phone.hit(Control::Dpad(Way::Down));
-            }
-            assert_eq!(phone.focus(), "default-keys");
+            phone.go_to("default-keys");
             phone.hit(places[1]);
             assert!(phone.shows("keys-screen"), "it does A now");
             assert_eq!(phone.says("key-a"), format!("A, {}", printed[0]));

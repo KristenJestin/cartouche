@@ -6,13 +6,16 @@ use rune::{
     TouchEvent, TouchPhase, Tx, col, el, row, text,
 };
 
-use super::buttons::Grid;
 use super::measure::{Case, Figures};
 use super::menu::{self, Room};
 use super::{Mode, Offer, Play};
+use crate::brush::{Brush, Button, Grid, HIGH};
 use crate::home::State;
+use crate::pages::Window;
 use crate::passage::Passage;
 use crate::saves::list::moment;
+use crate::sprites::Mark;
+use crate::stage::{Scene, Stage, Subjects, line};
 use crate::strings;
 use crate::theme::{colour, motion, size, type_};
 
@@ -23,7 +26,13 @@ pub(crate) const WITHOUT: &str = "start-without";
 pub(crate) const BACK_TO_GAMES: &str = "back-to-games";
 
 /// `passage`: the game comes, or goes.
-pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El {
+pub(crate) fn play(
+    s: &State,
+    play: &Play,
+    cx: &Cx<State>,
+    whole: &Window,
+    passage: Option<&Passage>,
+) -> El {
     let window = cx.window_size();
     let safe = cx.safe_area();
     let scale = cx.env().scale;
@@ -71,7 +80,16 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El
     let room = Room {
         window,
         covered: safe,
-        grid: Grid::new(window, scale),
+        brush: Brush {
+            grid: Grid::new(window, scale),
+            palette: play.palette,
+            sheet: &play.sheet,
+            focused: s.focused.as_deref(),
+        },
+    };
+    let stage = Stage {
+        window: whole,
+        brush: room.brush,
     };
     let mut placed = None;
     // With the menu open there is nothing else to press. A game that is left goes with it.
@@ -108,7 +126,7 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El
                         .image_filter(ImageFilter::Nearest),
                 );
             } else if !has_menu {
-                screen = screen.child(play.touched(room.grid, *part, *place));
+                screen = screen.child(play.touched(room.brush, *part, *place));
             }
         }
         placed = Some((fitted, hold));
@@ -119,25 +137,19 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El
     }
 
     if let Some(error) = play.failure() {
-        let card = over_for_good(window.0, strings::GAME_FAILED, error.to_owned());
-        if !is_seen {
-            screen = screen.child(veil(window));
-        }
-        return screen.child(over(window, card));
+        let page = over_for_good(s, play, &stage, strings::GAME_FAILED, error.to_owned());
+        return screen.child(page);
     }
     if let Some(why) = play.stopped() {
-        let card = over_for_good(
-            window.0,
-            strings::GAME_STOPPED,
-            strings::stopped_by_itself(why),
-        );
-        return screen.child(veil(window)).child(over(window, card));
+        let why = strings::stopped_by_itself(why);
+        let page = over_for_good(s, play, &stage, strings::GAME_STOPPED, why);
+        return screen.child(page);
     }
     if let (Some(passage), true) = (passage, is_seen) {
         if let (true, Some((fitted, hold))) = (has_menu, &placed) {
             screen = screen.child(play.menu(&room, *hold, fitted));
         }
-        return passage.over_game(screen, room.grid.unit);
+        return passage.over_game(screen, room.brush.grid.unit);
     }
     match (&play.mode, &placed) {
         (Mode::Paused | Mode::AskingReset, Some((fitted, hold))) => {
@@ -149,20 +161,18 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El
     match &play.mode {
         // Without a game yet there is no menu.
         Mode::Playing | Mode::Paused | Mode::AskingReset | Mode::Placing => screen,
-        Mode::Looking => screen.child(over(window, looking(window.0))),
-        Mode::Offered(offer) => screen
-            .child(veil(window))
-            .child(over(window, offered(play, offer, window.0))),
+        Mode::Looking => screen.child(looking(s, play, &stage)),
+        Mode::Offered(offer) => screen.child(offered(s, play, offer, &stage)),
         Mode::Leaving => screen.child(veil(window)),
         Mode::Measuring(measure) => match (measure.says(), measure.case) {
-            (Some(case), _) => screen.child(over(window, instruction(case)).inert()),
+            (Some(case), _) => screen.child(over(window, instruction(play, case)).inert()),
             // What this case is about: a card over the game, the whole time.
             (None, Case::DrawnOver) => {
-                screen.child(over(window, instruction(Case::DrawnOver)).inert())
+                screen.child(over(window, instruction(play, Case::DrawnOver)).inert())
             }
             _ => screen,
         },
-        Mode::Measured(done) => screen.child(over(window, figures(done, window.0))),
+        Mode::Measured(done) => screen.child(over(window, figures(play, &stage, done))),
     }
 }
 
@@ -181,7 +191,7 @@ fn put(key: &'static str, place: Rect) -> El {
 
 /// Where a game stops above the buttons, or beside them, its second colour goes away in squares.
 fn seams(play: &Play, room: &Room, hold: Hold, fitted: &Fitted) -> Vec<El> {
-    let grid = room.grid;
+    let grid = room.brush.grid;
     let (window, unit) = (room.window, grid.unit);
     let Some(main) = fitted.place(Part::Main) else {
         return Vec::new();
@@ -241,18 +251,19 @@ fn seams(play: &Play, room: &Room, hold: Hold, fitted: &Fitted) -> Vec<El> {
     found
         .into_iter()
         .filter(|(place, _)| place.height > 4.0 * unit && place.width > 0.0)
-        .map(|(place, ends)| play.seam(grid, place, false, ends, play.palette.mid))
+        .map(|(place, ends)| room.brush.seam(place, false, ends, play.palette.mid))
         .collect()
 }
 
 /// The stylus of the right stick.
 fn pointer(play: &Play) -> El {
+    let ink = colour::rgb(play.palette.ink);
     el().key("pointer")
         .absolute(0.0, 0.0)
         .size(size::POINTER, size::POINTER)
         .radius(size::POINTER / 2.0)
-        .fill(colour::accent().alpha(0.35))
-        .border(2.0, colour::accent())
+        .fill(ink.alpha(0.35))
+        .border(2.0, ink)
         .inert()
         .live_offset(&play.pointer.place)
         .live_opacity(&play.pointer.light)
@@ -275,145 +286,144 @@ fn over((width, height): (f32, f32), what: El) -> El {
         .child(what)
 }
 
-fn card(key: &'static str) -> El {
+/// A plate over the game, for the hidden measures.
+fn plate(play: &Play, key: &'static str) -> El {
     col()
         .key(key)
-        .px(size::CARD_PADDING)
-        .pt(size::CARD_PADDING_TOP)
-        .pb(size::CARD_PADDING)
-        .radius(size::CARD_RADIUS)
-        .fill(colour::card())
+        .px(16.0)
+        .py(14.0)
+        .fill(colour::rgb(play.palette.ground))
 }
 
-fn wide_button(key: &'static str, name: &'static str, main: bool) -> El {
-    let (fill, pressed, ink) = if main {
-        (
-            colour::accent(),
-            colour::accent_pressed(),
-            colour::on_accent(),
-        )
-    } else {
-        (colour::raised(), colour::raised_pressed(), colour::text())
-    };
-    row()
-        .key(key)
-        .role("button")
-        .label(name)
-        .focusable(true)
-        .w_full()
-        .h(size::BUTTON)
-        .radius(size::BUTTON / 2.0)
-        .gap(size::BUTTON_GAP)
-        .center()
-        .fill(fill)
-        .press_fill(pressed)
-        .press_scale(motion::PRESSED)
-        .child(text(name).font(type_::BUTTON).color(ink))
+/// The game itself, where nothing better shows what is said.
+fn game(s: &State, play: &Play) -> Subjects {
+    Subjects::Game(s.played_subject(play))
 }
 
-fn looking(width: f32) -> El {
-    question(
-        width,
-        "looking",
-        strings::LOOKING_FOR_SAVE,
-        strings::LOOKING_FOR_SAVE_TEXT,
+/// A page that takes the place of the game until it is answered.
+fn asks(
+    s: &State,
+    stage: &Stage,
+    key: &'static str,
+    of: Subjects,
+    title: &str,
+    words: Vec<El>,
+    buttons: Vec<Button>,
+) -> El {
+    let words = col()
+        .key("words")
+        .child(stage.title(title))
+        .children(words.into_iter().map(|line| line.mt(8.0)))
+        .child(stage.buttons(buttons, stage.words()).mt(18.0));
+    stage.scene(
+        s,
+        Scene {
+            key,
+            head: None,
+            upright: Some(of.clone()),
+            beside: of,
+            words,
+        },
     )
-    .transition(motion::fade())
-    .child(
-        wide_button(WITHOUT, strings::START_WITHOUT, false)
-            .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::go_without)),
-    )
+}
+
+fn looking(s: &State, play: &Play, stage: &Stage) -> El {
+    let without = Button::new(WITHOUT, Mark::Play, strings::START_WITHOUT, |s, tx| {
+        s.playing(tx, Play::go_without);
+    });
+    let words = line(strings::LOOKING_FOR_SAVE_TEXT, colour::words_dim());
+    let of = game(s, play);
+    let title = strings::LOOKING_FOR_SAVE;
+    asks(s, stage, "looking", of, title, vec![words], vec![without])
 }
 
 /// The save of the server, or the moment that goes with it, before the game goes on.
-fn offered(play: &Play, offer: &Offer, width: f32) -> El {
-    let title = match (offer.newer.is_first, offer.newer.is_moment) {
+fn offered(s: &State, play: &Play, offer: &Offer, stage: &Stage) -> El {
+    let newer = &offer.newer;
+    let title = match (newer.is_first, newer.is_moment) {
         (true, false) => strings::FIRST_SAVE,
         (true, true) => strings::FIRST_MOMENT,
         (false, false) => strings::NEWER_SAVE,
         (false, true) => strings::NEWER_MOMENT,
     };
-    let (opens, how) = if offer.newer.is_moment {
+    let (opens, how) = if newer.is_moment {
         ("opens-on-moment", strings::OPENS_ON_MOMENT)
     } else {
         ("opens-on-title", strings::OPENS_ON_TITLE)
     };
-    let (words, stay) = if offer.is_first {
+    let (kept, stay) = if offer.is_first {
         (strings::FIRST_SAVE_TEXT, strings::START_WITHOUT)
     } else {
         (strings::NEWER_SAVE_TEXT, strings::STAY_HERE)
     };
-    let (day, time) = moment(offer.newer.made);
-    let goes = play.asked().is_some();
-    let made = strings::made_there(&day, &time, &offer.newer.from);
-    let mut card = question(width, "offered", title, made).transition(motion::rise());
-    if offer.newer.has_unread {
-        let words = text(strings::UNREAD_THERE).key("unread-save");
-        card = card.child(words.font(type_::BODY).color(colour::text()).wrap());
+    let (day, time) = moment(newer.made);
+    let made = strings::made_there(&day, &time, &newer.from);
+    let mut words = vec![line(made, colour::words_dim())];
+    if newer.has_unread {
+        words.push(line(strings::UNREAD_THERE, colour::warning()).key("unread-save"));
     }
-    card.child(
-        text(how)
-            .key(opens)
-            .font(type_::BODY)
-            .color(colour::text())
-            .wrap(),
-    )
-    .child(text(words).font(type_::BODY).color(colour::dim()).wrap())
-    .child(
-        wide_button(
-            TAKE,
-            if goes {
-                strings::GOING_BACK
-            } else {
-                strings::PLAY_FROM_IT
-            },
-            true,
-        )
-        .on_press(|s: &mut State, tx: &mut Tx| {
+    words.push(line(how, colour::words()).key(opens));
+    words.push(line(kept, colour::words_dim()));
+    let goes = play.asked().is_some();
+    let take = if goes {
+        strings::GOING_BACK
+    } else {
+        strings::PLAY_FROM_IT
+    };
+    let take = Button {
+        is_off: goes,
+        ..Button::new(TAKE, Mark::Play, take, |s, tx| {
             let now = tx.clock();
             s.playing(tx, |play| play.take(now));
-        }),
-    )
-    .child(
-        wide_button(STAY, stay, false).on_press(|s: &mut State, tx: &mut Tx| {
-            let now = tx.clock();
-            s.playing(tx, |play| play.stay(now));
-        }),
-    )
-}
-
-fn question(width: f32, key: &'static str, title: &'static str, words: impl Into<String>) -> El {
-    card(key)
-        .w(width.min(size::SHEET) - 2.0 * size::MARGIN)
-        .gap(size::BUTTON_GAP)
-        .child(text(title).font(type_::SHELF).color(colour::text()))
-        .child(
-            text(words.into())
-                .font(type_::BODY)
-                .color(colour::dim())
-                .wrap(),
-        )
+        })
+        .main()
+    };
+    let stay = Button::new(STAY, Mark::Here, stay, |s, tx| {
+        let now = tx.clock();
+        s.playing(tx, |play| play.stay(now));
+    });
+    // Where the player is here is not what is offered: its picture would mislead.
+    let of = match play.offered_picture() {
+        Some(pixels) => Subjects::Moment(pixels),
+        None => Subjects::Game(s.played_subject(play).without_picture()),
+    };
+    asks(s, stage, "offered", of, title, words, vec![take, stay])
 }
 
 /// It did not start, or stopped by itself.
-fn over_for_good(width: f32, title: &'static str, why: String) -> El {
-    question(width, "failed", title, why).child(
-        wide_button(BACK_TO_GAMES, strings::BACK_TO_GAMES, true)
-            .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::leave)),
+fn over_for_good(s: &State, play: &Play, stage: &Stage, title: &str, why: String) -> El {
+    let back = Button::new(
+        BACK_TO_GAMES,
+        Mark::Back,
+        strings::BACK_TO_GAMES,
+        |s, tx| {
+            s.playing(tx, Play::leave);
+        },
+    );
+    let words = line(why, colour::words_dim());
+    let of = game(s, play);
+    asks(
+        s,
+        stage,
+        "failed",
+        of,
+        title,
+        vec![words],
+        vec![back.main()],
     )
 }
 
-fn instruction(case: Case) -> El {
+fn instruction(play: &Play, case: Case) -> El {
     let words = match case {
         Case::FingerDown => strings::PLAY_MEASURE_FINGER,
         Case::NoTouch => strings::PLAY_MEASURE_NO_TOUCH,
         Case::DrawnOver => strings::PLAY_MEASURE_OVER,
     };
-    card("instruction").child(text(words).font(type_::SHELF).color(colour::text()))
+    plate(play, "instruction").child(text(words).font(type_::ROW).color(colour::words()))
 }
 
 /// The three cases side by side, on one screen to capture.
-fn figures(done: &[Figures], width: f32) -> El {
+fn figures(play: &Play, stage: &Stage, done: &[Figures]) -> El {
     type Line = (&'static str, fn(&Figures) -> String);
     const LINES: [Line; 9] = [
         (strings::MEASURE_SHOWN, |f| {
@@ -436,39 +446,55 @@ fn figures(done: &[Figures], width: f32) -> El {
         (strings::MEASURE_SKIPPED, |f| f.skipped.to_string()),
         (strings::MEASURE_CUTS, |f| f.cuts.to_string()),
     ];
-    let whole = (width - 2.0 * size::CARD_MARGIN).min(size::SHEET) - 2.0 * size::CARD_PADDING;
+    let whole = (stage.window.layout.window.0 - 64.0).min(388.0);
     let column = (whole * 0.21).floor();
     let line = |name: &'static str, cells: Vec<String>, ink: Color| {
         row()
             .w_full()
             .py(3.0)
-            .child(text(name).grow(1.0).font(type_::COVER).color(colour::dim()))
+            .child(
+                text(name)
+                    .grow(1.0)
+                    .font(type_::HINT)
+                    .color(colour::words_dim()),
+            )
             .children(cells.into_iter().map(|cell| {
                 row()
                     .w(column)
                     .justify_end()
-                    .child(text(cell).font(type_::COVER).color(ink))
+                    .child(text(cell).font(type_::HINT).color(ink))
             }))
     };
     let heads = strings::PLAY_MEASURE_COLUMNS.map(str::to_owned).into();
     let pass = done.iter().find_map(|figures| figures.shown);
-    card("figures")
-        .w(whole + 2.0 * size::CARD_PADDING)
-        .child(line(strings::MEASURE_TITLE, heads, colour::accent()))
+    let close = Button::new(
+        "close-figures",
+        Mark::Done,
+        strings::MEASURE_CLOSE,
+        |s, tx| {
+            s.playing(tx, Play::resume);
+        },
+    );
+    let brush = stage.brush;
+    let side = (brush.grid.whole(whole), brush.grid.whole(HIGH));
+    plate(play, "figures")
+        .w(whole + 32.0)
+        .child(line(
+            strings::MEASURE_TITLE,
+            heads,
+            colour::rgb(play.palette.ink),
+        ))
         .children(
-            LINES.map(|(name, cell)| line(name, done.iter().map(cell).collect(), colour::text())),
+            LINES.map(|(name, cell)| line(name, done.iter().map(cell).collect(), colour::words())),
         )
         .children(pass.map(|pass| {
             text(strings::play_measure_conditions(pass.hz, pass.real_times))
-                .py(size::BUTTON_GAP)
-                .font(type_::COVER)
-                .color(colour::dim())
+                .py(10.0)
+                .font(type_::HINT)
+                .color(colour::words_dim())
                 .wrap()
         }))
-        .child(
-            wide_button("close-figures", strings::MEASURE_CLOSE, false)
-                .on_press(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::resume)),
-        )
+        .child(brush.button(close, side, (0.0, 0.0)))
 }
 
 fn shown(figures: &Figures, say: impl Fn(&crate::measure::Pass) -> String) -> String {

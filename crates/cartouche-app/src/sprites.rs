@@ -1,4 +1,4 @@
-//! What is drawn in pixels over and around a game: its buttons, their icons, the dither at the end
+//! What is drawn in pixels on every screen: the buttons, their icons, the dither at the end
 //! of a picture, a small drawing of a placement. Each is a small image whose pixels are the squares
 //! seen on the screen.
 
@@ -8,13 +8,13 @@ use crate::palette::{KeyColours, Keys, Palette, Rgb};
 use crate::pixel::bayer;
 
 /// Around a button, for what shows beside the thumb that holds it.
-pub(super) const GLOW: usize = 4;
+pub(crate) const GLOW: usize = 4;
 /// Under its face: what is seen of its side.
-pub(super) const LIP: usize = 2;
+pub(crate) const LIP: usize = 2;
 
 /// An image with holes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Sprite {
+pub(crate) struct Sprite {
     pub width: usize,
     pub height: usize,
     pub rgba: Vec<u8>,
@@ -52,7 +52,7 @@ impl Sprite {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     Round,
     Block,
     Cross,
@@ -98,11 +98,11 @@ const WAYS: [(Button, f32, f32); 4] = [
     (Button::Left, -1.0, 0.0),
 ];
 /// At rest, then the four directions and their diagonals.
-pub(super) const CROSSES: usize = 9;
+pub(crate) const CROSSES: usize = 9;
 
 /// Which image of the cross shows these directions. Two that are opposite, by two thumbs, show
 /// nothing.
-pub(super) fn cross(held: &[Button]) -> usize {
+pub(crate) fn cross(held: &[Button]) -> usize {
     let is = |way: usize| i32::from(held.contains(&WAYS[way].0));
     let (down, right) = (is(2) - is(0), is(1) - is(3));
     match (right, down) {
@@ -130,7 +130,7 @@ fn is_way_held(cross: usize, way: usize) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Drawn {
+pub(crate) enum Drawn {
     Up,
     /// Lower by a square, lit, with dots around.
     Held,
@@ -141,7 +141,7 @@ pub(super) enum Drawn {
 }
 
 /// A button of `width` by `height` squares, with [`GLOW`] around and [`LIP`] under.
-pub(super) fn button(
+pub(crate) fn button(
     shape: Shape,
     (width, height): (usize, usize),
     colours: &KeyColours,
@@ -245,7 +245,7 @@ pub(super) fn button(
 }
 
 /// The cross, with an arrow on each arm.
-pub(super) fn cross_button(side: usize, colours: &KeyColours, keys: &Keys, ways: usize) -> Sprite {
+pub(crate) fn cross_button(side: usize, colours: &KeyColours, keys: &Keys, ways: usize) -> Sprite {
     let mut sprite = button(
         Shape::Cross,
         (side, side),
@@ -282,7 +282,7 @@ pub(super) fn cross_button(side: usize, colours: &KeyColours, keys: &Keys, ways:
 
 /// Where the ground takes over from something, or lets go of it: `depth` squares that go from
 /// `from` to `to`, both 1 when it covers everything, and 8 on the other side, to repeat.
-pub(super) fn seam(depth: usize, is_across: bool, (from, to): (f32, f32), colour: Rgb) -> Sprite {
+pub(crate) fn seam(depth: usize, is_across: bool, (from, to): (f32, f32), colour: Rgb) -> Sprite {
     let (width, height) = if is_across { (depth, 8) } else { (8, depth) };
     let mut sprite = Sprite::new(width, height);
     for y in 0..height {
@@ -297,7 +297,7 @@ pub(super) fn seam(depth: usize, is_across: bool, (from, to): (f32, f32), colour
 }
 
 /// A placement, `cell` points to a square.
-pub(super) fn miniature(
+pub(crate) fn miniature(
     fitted: &Fitted,
     window: (f32, f32),
     cell: f32,
@@ -344,7 +344,7 @@ pub(super) fn miniature(
 
 /// The icons of the game and of its menu, a letter to a square, 11 at most.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Mark {
+pub(crate) enum Mark {
     Play,
     Snapshot,
     Saves,
@@ -356,6 +356,14 @@ pub(super) enum Mark {
     Back,
     Menu,
     Swap,
+    /// The place where the player is.
+    Here,
+    /// Into the app, and out of it.
+    Import,
+    Export,
+    Device,
+    Server,
+    Cancel,
 }
 
 impl Mark {
@@ -471,6 +479,66 @@ impl Mark {
                 "..#...#.#.#",
                 "..#....###.",
                 "..#.....#..",
+            ],
+            Mark::Here => &[
+                "..#####..",
+                ".##...##.",
+                "##.....##",
+                "#...#...#",
+                "##.....##",
+                ".##...##.",
+                "..##.##..",
+                "...###...",
+                "....#....",
+            ],
+            Mark::Import => &[
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+                "#########",
+                "....#....",
+                "....#....",
+                "....#....",
+                "....#....",
+            ],
+            Mark::Export => &[
+                ".....#.....",
+                "....###....",
+                "...#.#.#...",
+                ".....#.....",
+                ".....#.....",
+                ".....#.....",
+                "#....#....#",
+                "#.........#",
+                "#.........#",
+                "###########",
+            ],
+            Mark::Device => &[
+                "#######", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#",
+                "#######", "#..#..#", "#######",
+            ],
+            Mark::Server => &[
+                "###########",
+                "#.........#",
+                "#.#.#.....#",
+                "#.........#",
+                "###########",
+                "#.........#",
+                "#.#.#.....#",
+                "#.........#",
+                "###########",
+            ],
+            Mark::Cancel => &[
+                "#.......#",
+                ".#.....#.",
+                "..#...#..",
+                "...#.#...",
+                "....#....",
+                "...#.#...",
+                "..#...#..",
+                ".#.....#.",
+                "#.......#",
             ],
         }
     }
@@ -593,6 +661,12 @@ mod tests {
             Mark::Back,
             Mark::Menu,
             Mark::Swap,
+            Mark::Here,
+            Mark::Import,
+            Mark::Export,
+            Mark::Device,
+            Mark::Server,
+            Mark::Cancel,
         ] {
             let lines = mark.lines();
             assert!(lines.len() <= 11 && lines[0].len() <= 11, "{mark:?}");

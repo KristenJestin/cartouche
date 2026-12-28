@@ -160,6 +160,21 @@ impl Layout {
         (frame, unit / self.scale)
     }
 
+    /// A part of the window that shows one game with nothing over it, likewise.
+    pub fn part(&self, (width, height): (f32, f32)) -> (Frame, f32) {
+        let (width, height) = (self.pixels(width).max(1.0), self.pixels(height).max(1.0));
+        let unit = (width / 240.0).max(height / 160.0).ceil();
+        let frame = Frame {
+            width: (width / unit).ceil() as u16,
+            height: (height / unit).ceil() as u16,
+            pixel: 1,
+            dot: 1,
+            fade: Fade::Bare,
+            peek: 0,
+        };
+        (frame, unit / self.scale)
+    }
+
     /// One of the grid, likewise.
     pub fn tile(&self) -> (Frame, f32) {
         // On a computer's screen a cover at one pixel to one is no longer drawn in pixels.

@@ -549,6 +549,14 @@ pub fn percent_of(count: u32, percent: f64) -> String {
 }
 
 pub const GET_THE_BETAS: &str = "Get the betas";
+pub const CHECK_FOR_UPDATES: &str = "Check for updates";
+pub const CHECK_LOOKING: &str = "Looking…";
+pub const CHECK_LATEST: &str = "You have the latest version";
+pub const CHECK_UNANSWERED: &str = "GitHub did not answer";
+pub fn version(version: Version) -> String {
+    format!("Version {version}")
+}
+
 pub const UPDATE_INSTALL: &str = "Install";
 pub const UPDATE: &str = "Update";
 pub const UPDATE_PAGE: &str = "Open its page";

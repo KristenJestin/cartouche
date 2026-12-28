@@ -451,6 +451,9 @@ impl State {
 
     /// The app left the screen, or came back to it.
     pub(crate) fn seen(&mut self, seen: bool, tx: &mut Tx) {
+        if let (true, Some(updates)) = (seen, &self.updates) {
+            updates.came_back();
+        }
         match &self.games {
             Some(games) if seen => games.is_back(),
             // The program may be killed from now on.
@@ -731,6 +734,15 @@ impl State {
             match key.key {
                 Key::Up => tx.focus("back", true),
                 Key::Down => tx.focus_next_in("add-screen", true),
+                _ => return false,
+            }
+            return true;
+        }
+        // Nor the search field: what is under it could not be reached.
+        if tx.focused() == Some(SEARCH_FIELD) {
+            match key.key {
+                Key::Up => tx.focus(CLOSE_ALL, true),
+                Key::Down => tx.focus_next_in("search-screen", true),
                 _ => return false,
             }
             return true;

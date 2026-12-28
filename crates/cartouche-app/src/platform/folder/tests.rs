@@ -1,9 +1,6 @@
 //! The folder of a made-up program, with a local server for GitHub. Nothing here is on the machine's
 //! own Cartouche: everything is in temporary folders.
 
-#[path = "../../../tests/github/mod.rs"]
-mod github;
-
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -11,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use github::{Server, until};
+use crate::github::{Server, until};
 use tempfile::TempDir;
 
 use super::super::desktop::OwnFolder;

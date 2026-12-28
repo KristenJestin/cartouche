@@ -191,6 +191,9 @@ impl State {
     pub(crate) fn listens(&mut self, listens: bool, _: &mut Tx) {
         self.controls.is_listening = listens;
         self.controls.held = None;
+        if let (true, Some(updates)) = (listens, &self.updates) {
+            updates.came_back();
+        }
         if !listens {
             self.controls.pads.let_go();
             if let Screen::Play(play) = &mut self.screen {

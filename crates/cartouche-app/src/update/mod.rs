@@ -4,6 +4,8 @@
 //! It writes in two places of its own, `Place`, and never where the games and the saves are.
 
 mod releases;
+#[cfg(test)]
+mod tests;
 mod version;
 
 use std::fs;
@@ -22,10 +24,15 @@ pub use version::Version;
 pub const RELEASES: &str =
     "https://api.github.com/repos/KristenJestin/cartouche/releases?per_page=50";
 
-/// Between two looks, however often the app is opened.
-const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
-/// How often an app left open, or without network, wonders whether it is time to look.
-const WONDER_EVERY: Duration = Duration::from_secs(15 * 60);
+// GitHub gives an address 60 requests an hour: these stay well below.
+/// An app opened, or come back to, does not look this soon after an answer.
+const LOOK_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// Left open, it looks this often.
+const LOOK_EVERY: Duration = Duration::from_secs(30 * 60);
+/// Left open without an answer, it does not ask again sooner.
+const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
+/// How often an app left open wonders whether it is time to look.
+const WONDER_EVERY: Duration = Duration::from_secs(60);
 
 /// A version's page, for the player to read or to download from.
 const PAGE: &str = "https://github.com/KristenJestin/cartouche/releases/tag";
@@ -98,6 +105,15 @@ pub enum Step {
     Failed(Version),
 }
 
+/// What came of a look the player asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Looking,
+    Latest,
+    Found(Version),
+    Unanswered,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Memory {
@@ -117,6 +133,14 @@ struct State {
     /// The system installs, and stops the app when it wants.
     handed: bool,
     changed: bool,
+    /// `None` when the player asked nothing: an automatic look says nothing.
+    check: Option<Check>,
+    /// A request is on its way.
+    looking: bool,
+    /// The last request, whatever came of it.
+    tried: u64,
+    /// The time a test let pass.
+    ahead: u64,
     waker: Option<Waker>,
 }
 
@@ -164,6 +188,10 @@ impl Updates {
                 ready: false,
                 handed: false,
                 changed: false,
+                check: None,
+                looking: false,
+                tried: 0,
+                ahead: 0,
                 waker: None,
             }),
         }));
@@ -171,17 +199,66 @@ impl Updates {
         updates
     }
 
-    /// Looks now if it is time to, then for as long as the app runs.
+    /// Looks as an app that is opened does, then for as long as it runs.
     pub fn start(&self) {
         let updates = self.clone();
         thread::spawn(move || {
+            updates.came_back();
             loop {
-                if updates.is_due() {
-                    updates.look();
-                }
                 thread::sleep(WONDER_EVERY);
+                updates.wonder();
             }
         });
+    }
+
+    /// The app is in front of the player again. Does not wait for the answer.
+    pub fn came_back(&self) {
+        let mut state = self.state();
+        // What was answered before the player left is old news.
+        self.forget_answer(&mut state);
+        if is_older(&state, state.memory.looked, LOOK_AGAIN) && claim(&mut state) {
+            drop(state);
+            self.ask_aside();
+        }
+    }
+
+    /// Looks if an app left open has to. Waits for the answer.
+    #[doc(hidden)]
+    pub fn wonder(&self) {
+        let mut state = self.state();
+        let due = is_older(&state, state.memory.looked, LOOK_EVERY)
+            && is_older(&state, state.tried, RETRY_AFTER);
+        if due && claim(&mut state) {
+            drop(state);
+            self.ask();
+        }
+    }
+
+    /// The player asks: looks whatever the time of the last look, and says what came of it.
+    pub fn check_now(&self) {
+        let mut state = self.state();
+        state.check = Some(Check::Looking);
+        self.tell(&mut state);
+        // A request on its way answers this one too.
+        if claim(&mut state) {
+            drop(state);
+            self.ask_aside();
+        }
+    }
+
+    pub fn check(&self) -> Option<Check> {
+        self.state().check
+    }
+
+    /// The version that runs.
+    pub fn installed(&self) -> Version {
+        self.0.installed
+    }
+
+    /// For a test: the clock moves on by `time`.
+    #[doc(hidden)]
+    pub fn skip(&self, time: Duration) {
+        self.state().ahead += time.as_secs();
     }
 
     /// What wakes the interface when something changes.
@@ -213,6 +290,9 @@ impl Updates {
                 return false;
             }
             state.playing = playing;
+            if playing {
+                state.check = None;
+            }
             self.tell(&mut state);
             !playing && std::mem::take(&mut state.ready)
         };
@@ -228,7 +308,7 @@ impl Updates {
     }
 
     pub fn set_betas(&self, betas: bool) {
-        {
+        let claimed = {
             let mut state = self.state();
             state.memory.betas = Some(betas);
             state.memory.offer = None;
@@ -236,11 +316,15 @@ impl Updates {
             if !is_under_way(&state.step) {
                 self.offer(&mut state);
             }
+            self.forget_answer(&mut state);
             self.remember(&state.memory);
             self.tell(&mut state);
+            // A request on its way is read with the switch as it now is.
+            claim(&mut state)
+        };
+        if claimed {
+            self.ask_aside();
         }
-        let updates = self.clone();
-        thread::spawn(move || updates.look());
     }
 
     /// How the version offered would get in.
@@ -328,33 +412,47 @@ impl Updates {
         memory.betas.unwrap_or(self.0.installed.is_beta())
     }
 
-    fn is_due(&self) -> bool {
-        let (now, looked) = (now(), self.state().memory.looked);
-        // A clock set back must not stop the looks.
-        now < looked || now - looked >= CHECK_EVERY.as_secs()
+    fn forget_answer(&self, state: &mut State) {
+        if state.check.is_some_and(|check| check != Check::Looking) {
+            state.check = None;
+            self.tell(state);
+        }
     }
 
-    /// Asks GitHub for its releases. Without an answer nothing is said, and it is asked again later.
-    fn look(&self) {
-        let betas = self.betas();
+    fn ask_aside(&self) {
+        let updates = self.clone();
+        thread::spawn(move || updates.ask());
+    }
+
+    /// Asks GitHub for its releases, once `claim` allowed it. Without an answer nothing is said
+    /// unless the player asked, and it is asked again later.
+    fn ask(&self) {
         let shared = &self.0;
-        let found = releases::list(&shared.agent, &shared.releases).and_then(|list| {
+        let list = releases::list(&shared.agent, &shared.releases);
+        let mut state = self.state();
+        state.looking = false;
+        let betas = self.wants_betas(&state.memory);
+        let found = list.and_then(|list| {
             releases::newest(shared.installed, betas, shared.installer.suffix(), &list)
         });
+        let is_asked = state.check == Some(Check::Looking);
         let Ok(found) = found else {
+            if is_asked {
+                state.check = Some(Check::Unanswered);
+                self.tell(&mut state);
+            }
             return;
         };
-        let mut state = self.state();
-        // The switch moved meanwhile, and its own look is on its way.
-        if self.wants_betas(&state.memory) != betas {
-            return;
-        }
-        state.memory.looked = now();
+        let version = found.as_ref().map(|release| release.version);
+        state.check = is_asked.then(|| version.map_or(Check::Latest, Check::Found));
+        state.memory.looked = now(&state);
         state.memory.offer = found;
-        if !is_under_way(&state.step) {
+        // A failure stays said: coming back from the system's window looks again.
+        let has_failed = matches!(state.step, Step::Failed(failed) if version == Some(failed));
+        if !is_under_way(&state.step) && !has_failed {
             self.offer(&mut state);
-            self.tell(&mut state);
         }
+        self.tell(&mut state);
         self.remember(&state.memory);
     }
 
@@ -456,7 +554,24 @@ fn is_under_way(step: &Step) -> bool {
     )
 }
 
-fn now() -> u64 {
+/// Whether a request may leave: one at a time.
+fn claim(state: &mut State) -> bool {
+    if state.looking {
+        return false;
+    }
+    state.looking = true;
+    state.tried = now(state);
+    true
+}
+
+/// Whether `then` is at least `age` ago.
+fn is_older(state: &State, then: u64, age: Duration) -> bool {
+    let now = now(state);
+    // A clock set back must not stop the looks.
+    now < then || now - then >= age.as_secs()
+}
+
+fn now(state: &State) -> u64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.map_or(0, |since| since.as_secs())
+    since.map_or(0, |since| since.as_secs()) + state.ahead
 }

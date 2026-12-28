@@ -299,12 +299,18 @@ fn looking(width: f32) -> El {
     )
 }
 
-/// The save of the server, before the game goes on.
+/// The save of the server, or the moment that goes with it, before the game goes on.
 fn offered(play: &Play, offer: &Offer, width: f32) -> El {
-    let title = if offer.newer.is_first {
-        strings::FIRST_SAVE
+    let title = match (offer.newer.is_first, offer.newer.is_moment) {
+        (true, false) => strings::FIRST_SAVE,
+        (true, true) => strings::FIRST_MOMENT,
+        (false, false) => strings::NEWER_SAVE,
+        (false, true) => strings::NEWER_MOMENT,
+    };
+    let (opens, how) = if offer.newer.is_moment {
+        ("opens-on-moment", strings::OPENS_ON_MOMENT)
     } else {
-        strings::NEWER_SAVE
+        ("opens-on-title", strings::OPENS_ON_TITLE)
     };
     let (words, stay) = if offer.is_first {
         (strings::FIRST_SAVE_TEXT, strings::START_WITHOUT)
@@ -319,28 +325,35 @@ fn offered(play: &Play, offer: &Offer, width: f32) -> El {
         let words = text(strings::UNREAD_THERE).key("unread-save");
         card = card.child(words.font(type_::BODY).color(colour::text()).wrap());
     }
-    card.child(text(words).font(type_::BODY).color(colour::dim()).wrap())
-        .child(
-            wide_button(
-                TAKE,
-                if goes {
-                    strings::GOING_BACK
-                } else {
-                    strings::PLAY_FROM_IT
-                },
-                true,
-            )
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                let now = tx.clock();
-                s.playing(tx, |play| play.take(now));
-            }),
+    card.child(
+        text(how)
+            .key(opens)
+            .font(type_::BODY)
+            .color(colour::text())
+            .wrap(),
+    )
+    .child(text(words).font(type_::BODY).color(colour::dim()).wrap())
+    .child(
+        wide_button(
+            TAKE,
+            if goes {
+                strings::GOING_BACK
+            } else {
+                strings::PLAY_FROM_IT
+            },
+            true,
         )
-        .child(
-            wide_button(STAY, stay, false).on_press(|s: &mut State, tx: &mut Tx| {
-                let now = tx.clock();
-                s.playing(tx, |play| play.stay(now));
-            }),
-        )
+        .on_press(|s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            s.playing(tx, |play| play.take(now));
+        }),
+    )
+    .child(
+        wide_button(STAY, stay, false).on_press(|s: &mut State, tx: &mut Tx| {
+            let now = tx.clock();
+            s.playing(tx, |play| play.stay(now));
+        }),
+    )
 }
 
 fn question(width: f32, key: &'static str, title: &'static str, words: impl Into<String>) -> El {

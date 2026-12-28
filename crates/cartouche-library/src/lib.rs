@@ -28,5 +28,5 @@ pub use files::Files;
 pub use key::{GameId, Key, SaveId, SaveKey, Sha1};
 pub use library::{Added, Game, Library, Place, Refreshed};
 pub use rom::{Console, Format, LARGEST};
-pub use source::{Body, Listed, Listing, NewSave, Refused, Save, Source, plain_text};
+pub use source::{Body, Listed, Listing, NewMoment, NewSave, Refused, Save, Source, plain_text};
 pub use vault::{Secret, Vault};

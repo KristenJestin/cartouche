@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use cartouche_library::{Error, Game, Key, Library, NewSave, Place, SaveId, Source, Vault};
+use cartouche_library::{
+    Error, Game, Key, Library, NewMoment, NewSave, Place, SaveId, Source, Vault,
+};
 use cartouche_romm::{Answer, Device, Romm, Server, SignIn};
 use fake::{Answer as Reply, COVER, DEVICE, FakeRomm, Memory, Player, TOKEN, rom, sha1_of};
 use serde_json::{Value, json};
@@ -723,6 +725,106 @@ fn a_server_that_refuses_a_save_or_has_a_newer_one_says_so() {
         assert_eq!(romm.send_save(&game, &save), Err(error));
     }
     assert!(server.state().saves.is_empty());
+}
+
+fn moment(n: u8, bytes: &[u8]) -> NewMoment<'_> {
+    NewMoment {
+        id: id(n),
+        bytes,
+        made: UNIX_EPOCH + Duration::from_secs(u64::from(n)),
+        emulator: ("melonDS DS", "1.4.0"),
+    }
+}
+
+#[test]
+fn a_moment_is_sent_once_and_replaces_nothing() {
+    let server = FakeRomm::start();
+    server.has(7, "Comet Drift.nds", &game_bytes(1));
+    server.has_state(3, 7, "Comet Drift.state", b"of another app");
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    let sent = romm.send_moment(&game, &moment(1, b"PK one")).unwrap();
+    assert_eq!((sent.id, sent.size), (Some(id(1)), 6));
+    // The same bytes at another moment are another one.
+    romm.send_moment(&game, &moment(2, b"PK one")).unwrap();
+    // The answer was lost: it is found there.
+    server.state().loses_next_answer = true;
+    let lost = romm.send_moment(&game, &moment(3, b"PK three"));
+    assert!(lost.is_err(), "{lost:?}");
+    let again = romm.send_moment(&game, &moment(3, b"PK three")).unwrap();
+    assert_eq!(again.id, Some(id(3)));
+
+    let state = server.state();
+    assert_eq!(state.states.len(), 4);
+    assert_eq!(state.states[0].1, b"of another app");
+    assert_eq!(state.states[1].0["emulator"], "cartouche");
+    assert_eq!(state.states[1].0["core"], "melonDS DS");
+    let posts = state.requests.iter().filter(|r| r.method == "POST");
+    let posts: Vec<_> = posts.collect();
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[0].query("core_version"), Some("1.4.0"));
+    assert_eq!(posts[0].query("device_id"), Some(fake::DEVICE));
+    assert!(posts[0].query("emulator_version").is_some());
+    // Reading marks nothing as read there, and nothing is ever taken away.
+    assert!(
+        state
+            .requests
+            .iter()
+            .all(|r| r.method == "GET" || r.method == "POST")
+    );
+}
+
+#[test]
+fn the_moments_say_when_they_were_made_and_where() {
+    let server = FakeRomm::start();
+    server.has(7, "Comet Drift.nds", &game_bytes(1));
+    server.has_state(3, 7, "Comet Drift.state", b"of another app");
+    server.state().states[0].0["core"] = json!("DeSmuME");
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    romm.send_moment(&game, &moment(9, b"PK ours")).unwrap();
+
+    let moments = romm.moments(&game).unwrap();
+    assert_eq!(moments.len(), 2);
+    assert_eq!(moments[0].id, None);
+    assert_eq!(moments[0].origin.as_deref(), Some("A handheld"));
+    assert_eq!(moments[0].emulator.as_deref(), Some("melonds"));
+    assert_eq!(moments[0].core.as_deref(), Some("DeSmuME"));
+    let bytes = romm.moment(&game, &moments[0].key).unwrap();
+    assert_eq!(bytes, b"of another app");
+    assert_eq!(moments[1].id, Some(id(9)));
+    assert_eq!(moments[1].made, UNIX_EPOCH + Duration::from_secs(9));
+    assert_eq!(moments[1].origin.as_deref(), Some("This one"));
+    assert_eq!(moments[1].emulator, None);
+    assert_eq!(romm.moment(&game, &moments[1].key).unwrap(), b"PK ours");
+    // The saves are others.
+    assert!(romm.saves(&game).unwrap().is_empty());
+
+    // The names of the devices are a nicety.
+    server.instead(|request| {
+        request
+            .path
+            .contains("/devices")
+            .then(|| Reply::detail(403, "no"))
+    });
+    let romm = self::romm(&server);
+    let moments = romm.moments(&game).unwrap();
+    assert_eq!(moments[0].origin, None);
+    assert_eq!(moments[1].emulator.as_deref(), Some("Cartouche"));
+}
+
+#[test]
+fn a_server_that_refuses_a_moment_says_so() {
+    let server = FakeRomm::start();
+    server.has(7, "Comet Drift.nds", &game_bytes(1));
+    let romm = romm(&server);
+    let game = romm.list().unwrap().games[0].key;
+    for (status, error) in [(403, Error::Refused), (413, Error::TooLarge)] {
+        server.instead(move |request| {
+            (request.method == "POST").then(|| Reply::detail(status, "no"))
+        });
+        assert_eq!(romm.send_moment(&game, &moment(1, b"PK")), Err(error));
+    }
 }
 
 // What must stay inside.

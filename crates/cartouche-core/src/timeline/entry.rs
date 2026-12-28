@@ -2,11 +2,11 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cartouche_emu::{Emulator, Picture, State};
+use cartouche_emu::{Emulator, Picture, State, System};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -127,6 +127,19 @@ const RECEIVED: &str = "received.bin";
 /// More than any file that is brought: a damaged entry announces any size.
 const LARGEST_RECEIVED: u64 = 64 << 20;
 
+/// More screens than any console has, and larger ones: a damaged file, or one of a server, announces
+/// any size, and as many as it likes.
+const MOST_SCREENS: usize = 2;
+const LARGEST_SCREEN: u32 = 256;
+
+/// The screens of a console, as its emulator draws them.
+fn screens_of(system: System) -> &'static [(u32, u32)] {
+    match system {
+        System::Gba => &[(240, 160)],
+        System::Ds => &[(256, 192); 2],
+    }
+}
+
 fn file_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Save => "game.sav",
@@ -226,15 +239,17 @@ pub(super) fn encode(
     Ok(zip.finish().map_err(io::Error::other)?.into_inner())
 }
 
-type Zip = ZipArchive<File>;
-
-fn open(path: &Path) -> Result<Zip, String> {
+fn open(path: &Path) -> Result<ZipArchive<File>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     ZipArchive::new(file).map_err(|e| e.to_string())
 }
 
 /// No more than `limit` bytes of `name`: a damaged file announces any size.
-fn read(zip: &mut Zip, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn read<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     let file = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
     let mut bytes = Vec::new();
     file.take(limit)
@@ -245,7 +260,15 @@ fn read(zip: &mut Zip, name: &str, limit: u64) -> Result<Vec<u8>, String> {
 
 /// Everything about the entry at `path` but its content, or why it cannot be read.
 pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
-    let header = read(&mut open(path)?, HEADER, 1 << 16)?;
+    describe(&mut open(path)?, path, order)
+}
+
+fn describe<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    path: &Path,
+    order: u64,
+) -> Result<Entry, String> {
+    let header = read(zip, HEADER, 1 << 16)?;
     let header = String::from_utf8(header).map_err(|_| "it does not say what it is")?;
     let mut lines = header.lines();
     if lines.next() != Some(FIRST_LINE) {
@@ -285,8 +308,10 @@ pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
     let screens = pairs.iter().filter(|(key, _)| *key == "screen");
     let screens = screens.map(|(_, size)| {
         let (width, height) = size.split_once('x')?;
-        Some((width.parse().ok()?, height.parse().ok()?))
+        let size: (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+        (size.0.max(size.1) <= LARGEST_SCREEN).then_some(size)
     });
+    let screens: Option<Vec<_>> = screens.take(MOST_SCREENS + 1).collect();
     Ok(Entry {
         id: EntryId::parse(need("id")?).ok_or("its id is not one")?,
         order,
@@ -302,18 +327,45 @@ pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
         sha256: need("sha256")?.to_owned(),
         size: u64::try_from(parsed("size")?).map_err(|_| "its size is not one")?,
         // An entry whose picture is lost is still an entry.
-        screens: screens.collect::<Option<_>>().unwrap_or_default(),
+        screens: screens
+            .filter(|screens| screens.len() <= MOST_SCREENS)
+            .unwrap_or_default(),
         game: find("game").map(str::to_owned),
         line: find("line").map(str::to_owned),
         path: path.to_owned(),
     })
 }
 
+/// The entry of another device in the bytes of its file: what it is, its content and its picture.
+/// Nothing is read that is larger than what this console has.
+pub(super) fn unpack(
+    file: &[u8],
+    system: System,
+    largest: u64,
+) -> Result<(Entry, Vec<u8>, Vec<Picture>), String> {
+    let mut zip = ZipArchive::new(Cursor::new(file)).map_err(|e| e.to_string())?;
+    let mut entry = describe(&mut zip, Path::new(""), 0)?;
+    if entry.size > largest {
+        return Err("it is larger than any snapshot".into());
+    }
+    let content = entry.content_in(&mut zip)?;
+    // Without its picture it is still the same moment.
+    if entry.screens != screens_of(system) {
+        entry.screens.clear();
+    }
+    let pictures = entry.picture_in(&mut zip).unwrap_or_default();
+    Ok((entry, content, pictures))
+}
+
 impl Entry {
     /// The save, or the emulator's bytes, checked.
     pub(super) fn content(&self) -> Result<Vec<u8>, String> {
+        self.content_in(&mut open(&self.path)?)
+    }
+
+    fn content_in<R: Read + Seek>(&self, zip: &mut ZipArchive<R>) -> Result<Vec<u8>, String> {
         let name = file_of(self.kind);
-        let bytes = read(&mut open(&self.path)?, name, self.size.saturating_add(1))?;
+        let bytes = read(zip, name, self.size.saturating_add(1))?;
         if bytes.len() as u64 != self.size || sha256(&bytes) != self.sha256 {
             return Err("its content is not what was written".into());
         }
@@ -330,12 +382,15 @@ impl Entry {
     }
 
     pub(super) fn picture(&self) -> Result<Vec<Picture>, String> {
-        let mut zip = open(&self.path)?;
+        self.picture_in(&mut open(&self.path)?)
+    }
+
+    fn picture_in<R: Read + Seek>(&self, zip: &mut ZipArchive<R>) -> Result<Vec<Picture>, String> {
         let screens = self.screens.iter().enumerate();
         screens
             .map(|(n, &(width, height))| {
                 let size = u64::from(width) * u64::from(height) * 4;
-                let rgba = read(&mut zip, &screen_file(n), size.saturating_add(1))?;
+                let rgba = read(zip, &screen_file(n), size.saturating_add(1))?;
                 if rgba.len() as u64 != size {
                     return Err("its picture is not whole".into());
                 }

@@ -555,6 +555,15 @@ impl Play {
         {
             return self.offer(newer, false, now);
         }
+        // The moment on offer did not open: its save takes its place.
+        if let Mode::Offered(offer) = &self.mode
+            && offer.newer.is_moment
+            && self.has_started()
+            && self.asked.is_none()
+            && let Some(newer) = self.offered().filter(|newer| !newer.is_moment)
+        {
+            return self.offer(newer, false, now);
+        }
         if let Some((hz, at)) = self.recorder.borrow().refreshed {
             self.game.display(hz, at);
         }

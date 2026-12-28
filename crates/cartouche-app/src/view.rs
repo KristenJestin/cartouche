@@ -16,7 +16,7 @@ use crate::palette::Palette;
 use crate::passage::HomeSeen;
 use crate::sprites::Mark;
 use crate::stage::Stage;
-use crate::theme::{colour, motion, size, type_};
+use crate::theme::{colour, motion, size};
 use crate::{controls, invented, play, saves, strings};
 
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -97,7 +97,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Add(add) => {
             root = root.child(add::view::add(s, add, &window, s.brush(Palette::house())))
         }
-        Screen::Measure(measure) => root = root.child(measured(s, measure, &window)),
+        Screen::Measure(measure) => {
+            root = root
+                .child(s.brush(Palette::house()).slate((width, height)))
+                .child(measured(s, measure, &window));
+        }
         Screen::Play(play) => {
             root = root.child(play::view::play(s, play, &window, passage).hidden(s.is_covered()))
         }
@@ -171,7 +175,7 @@ fn measured(s: &State, measure: &Measure, window: &Window) -> El {
         (Measure::Done { down, up }, _) => screen.child(results(s, down, up, window)),
         (Measure::Preparing { ready }, _) => screen.center().child(
             text(strings::measure_preparing(*ready, invented::MANY))
-                .font(type_::LINE)
+                .font(s.brush(Palette::house()).words())
                 .color(colour::words_dim()),
         ),
         // Never without its games.
@@ -189,13 +193,13 @@ fn results(s: &State, down: &Option<Pass>, up: &Option<Pass>, window: &Window) -
     let one = |name: &'static str, pass: &Option<Pass>| {
         let column = col().w(column).child(
             text(name)
-                .font(type_::SAID)
+                .font(brush.words())
                 .color(colour::rgb(brush.palette.ink)),
         );
         let Some(pass) = pass else {
             return column.child(
                 text(strings::MEASURE_NO_FRAME)
-                    .font(type_::LINE)
+                    .font(brush.words())
                     .color(colour::words_dim()),
             );
         };
@@ -219,14 +223,14 @@ fn results(s: &State, down: &Option<Pass>, up: &Option<Pass>, window: &Window) -
         column.children(figures.map(|(name, figure)| {
             col()
                 .mt(6.0)
-                .child(text(name).font(type_::HINT).color(colour::words_dim()))
-                .child(text(figure).font(type_::HEAD).color(colour::words()))
+                .child(text(name).font(brush.words()).color(colour::words_dim()))
+                .child(text(figure).font(brush.words()).color(colour::words()))
         }))
     };
-    let wide = brush.grid.whole(column);
+    let wide = brush.grid.dots(column);
     let button = |key: &'static str, mark, name: &'static str, press: fn(&mut State, &mut Tx)| {
         let button = Button::new(key, mark, name, press);
-        brush.button(button, (wide, brush.grid.whole(HIGH)), (0.0, 0.0))
+        brush.button(button, (wide, brush.grid.dots(HIGH)), (0.0, 0.0))
     };
     let conditions = up.as_ref().or(down.as_ref()).map(|pass| {
         text(strings::measure_conditions(
@@ -236,7 +240,7 @@ fn results(s: &State, down: &Option<Pass>, up: &Option<Pass>, window: &Window) -
         ))
         .w(width)
         .mt(10.0)
-        .font(type_::HINT)
+        .font(brush.words())
         .color(colour::words_dim())
         .wrap()
     });

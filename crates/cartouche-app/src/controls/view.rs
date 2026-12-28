@@ -1,16 +1,18 @@
 //! The screen that changes the keys: a gamepad or the keyboard at the top, what each button of the
 //! console has, and the console itself, whose buttons are pressed to change theirs.
 
+use std::rc::Rc;
+
 use cartouche_core::layout::{Button, Rect};
 use cartouche_input::{Action, Of};
 use rune::{BackGestureEvent, El, PhysicalInput, ScrollSpec, Sequence, Tx, col, el, row, text};
 
 use super::KeysScreen;
-use crate::brush::{self, Brush, HIGH, lit};
+use crate::brush::{self, Brush, HIGH, lit, pressable};
 use crate::home::State;
 use crate::pages::Window;
 use crate::sprites::{Drawn, Mark, Shape};
-use crate::stage::{Stage, line};
+use crate::stage::Stage;
 use crate::strings;
 use crate::theme::{colour, motion, type_};
 
@@ -43,7 +45,7 @@ pub(crate) fn keys(s: &State, screen: &KeysScreen, window: &Window, brush: Brush
     } else {
         stage.side().max(window.safe[1] + edge)
     };
-    let inside = (width - 2.0 * side).min(MOST);
+    let inside = (width - 2.0 * side).min(MOST.max(560.0 * brush.grid.dot));
     let map = Map {
         s,
         screen,
@@ -91,14 +93,17 @@ pub(crate) fn keys(s: &State, screen: &KeysScreen, window: &Window, brush: Brush
                 .child(map.block(other, small))
         };
         let buttons = Action::Button;
-        row()
-            .w(inside)
+        let page = if window.is_wide() {
+            row().items_center()
+        } else {
+            row().items_start()
+        };
+        page.w(inside)
             .min_h(if window.is_wide() {
                 (height - above - window.bottom) * 0.8
             } else {
                 0.0
             })
-            .items_center()
             .gap(28.0)
             .child(
                 map.left(part)
@@ -145,22 +150,22 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
                 .key("devices")
                 .w(width)
                 .flex_wrap()
-                .gap(18.0)
+                .gap(10.0)
                 .children(devices.into_iter().enumerate().map(|(at, (of, name))| {
                     let is_shown = of == screen.of;
-                    device(at, of, name, is_shown)
+                    device(at, of, name, is_shown, stage, width)
                 })),
         )
     } else {
         page.child(
             text(strings::NO_GAMEPAD)
-                .font(type_::LINE_SMALL)
+                .font(stage.brush.words())
                 .color(colour::words_dim())
                 .wrap(),
         )
     };
     let page = page.gap(8.0);
-    let high = stage.brush.grid.whole(HIGH);
+    let high = stage.brush.grid.dots(HIGH);
     if let Some((action, _)) = screen.awaited {
         let words = match screen.of {
             Of::Keyboard => strings::PRESS_ON_KEYBOARD,
@@ -174,17 +179,17 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
             .child(
                 text(strings::action(action))
                     .mt(8.0)
-                    .font(type_::MAIN_WIDE)
+                    .font(type_::head(stage.window.layout.scale))
                     .color(colour::words()),
             )
             .child(
                 text(words)
                     .key("awaited")
-                    .font(type_::HEAD)
+                    .font(stage.brush.words())
                     .color(colour::words())
                     .sequence(Sequence::new(motion::BREATHES).repeating()),
             )
-            .child(line(
+            .child(stage.line(
                 strings::key_now(&names(s, screen, action)),
                 colour::words_dim(),
             ))
@@ -193,11 +198,12 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
     let all: Vec<_> = s.controls.store.keys(&screen.of).all().collect();
     // The buttons with letters need little room, the names of the others' keys all of it.
     let letters = 6.min(all.len());
-    let first = 116.0;
+    let dots = |count: f32| count * stage.brush.grid.dot;
+    let first = dots(74.0);
     let one = |(action, _): &(Action, &[String]), (column, name): (f32, f32)| {
         let mut name = row().w(name).gap(4.0).items_baseline().child(
             text(strings::action(*action))
-                .font(type_::SAID)
+                .font(stage.brush.words())
                 .color(colour::words()),
         );
         if matches!(
@@ -206,7 +212,7 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
         ) {
             name = name.child(
                 text(strings::ON_DS)
-                    .font(type_::HINT)
+                    .font(stage.brush.words())
                     .color(colour::words_dim()),
             );
         }
@@ -215,7 +221,7 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
                 .key(format!("has-{}", action.name()))
                 .grow(1.0)
                 .min_w(0.0)
-                .font(type_::HINT)
+                .font(stage.brush.words())
                 .color(colour::words_dim())
                 .truncate(),
         )
@@ -226,15 +232,26 @@ fn says(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> El {
             .gap(2.0)
             .children(part.iter().map(|each| one(each, widths)))
     };
-    let table = row()
-        .gap(12.0)
+    // One under the other where there is no room for two: beside the console of a phone.
+    let is_narrow = width < dots(210.0);
+    let (first, short) = if is_narrow {
+        (width, dots(62.0))
+    } else {
+        (first, dots(28.0))
+    };
+    let second = if is_narrow {
+        width
+    } else {
+        width - first - 12.0
+    };
+    let table = if is_narrow { col() } else { row().gap(12.0) }
         // Said with each button of the console.
         .a11y_hidden()
-        .child(list(left, (first, 40.0)))
-        .child(list(right, (width - first - 12.0, 68.0)));
+        .child(list(left, (first, short)))
+        .child(list(right, (second, dots(62.0))));
     page.child(
         text(strings::KEYS_TEXT)
-            .font(type_::LINE_SMALL)
+            .font(stage.brush.words())
             .color(colour::words_dim())
             .wrap(),
     )
@@ -255,7 +272,7 @@ fn default_keys(s: &State, screen: &KeysScreen, stage: &Stage, width: f32) -> Op
         State::default_keys,
     );
     let wide = brush.wanted(strings::DEFAULT_KEYS).min(width);
-    Some(brush.button(button, (wide, brush.grid.whole(HIGH)), (0.0, 0.0)))
+    Some(brush.button(button, (wide, brush.grid.dots(HIGH)), (0.0, 0.0)))
 }
 
 fn names(s: &State, screen: &KeysScreen, action: Action) -> String {
@@ -270,30 +287,17 @@ fn names(s: &State, screen: &KeysScreen, action: Action) -> String {
     names.join(", ")
 }
 
-fn device(at: usize, of: Of, name: String, is_shown: bool) -> El {
-    let ink = if is_shown {
-        colour::words()
-    } else {
-        colour::words_dim()
+/// The one that is shown is in the light colour.
+fn device(at: usize, of: Of, name: String, is_shown: bool, stage: &Stage, width: f32) -> El {
+    let button = brush::Button {
+        is_main: is_shown,
+        ..brush::Button::word(format!("device-{at}"), name, move |s: &mut State, _| {
+            s.show_keys_of(of.clone());
+        })
     };
-    let bar = is_shown.then(|| {
-        el().pin(Some(0.0), None, Some(0.0), Some(4.0))
-            .h(3.0)
-            .fill(ink)
-    });
-    row()
-        .key(format!("device-{at}"))
-        .role("button")
-        .label(name.clone())
-        .focusable(true)
-        .h(48.0)
-        .min_w(48.0)
-        .max_w(260.0)
-        .items_center()
-        .press_offset(0.0, 1.0)
-        .on_press(move |s: &mut State| s.show_keys_of(of.clone()))
-        .child(text(name).font(type_::LINK).color(ink).truncate())
-        .children(bar)
+    let brush = stage.brush;
+    let wide = brush.needs(&button).min(brush.grid.dots(width));
+    brush.button(button, (wide, brush.grid.dots(48.0)), (0.0, 0.0))
 }
 
 impl Map<'_> {
@@ -306,8 +310,12 @@ impl Map<'_> {
     fn is_lit(&self, action: Action) -> bool {
         match self.screen.awaited {
             Some((awaited, _)) => awaited == action,
-            None => self.brush.focused == Some(&row_key(action)),
+            None => self.brush.focused == Some(&row_key(action)) || self.is_down(action),
         }
+    }
+
+    fn is_down(&self, action: Action) -> bool {
+        self.brush.lower(&row_key(action)) > 0.0
     }
 
     /// What is pressed to change the keys of a button, without what is drawn there.
@@ -315,21 +323,20 @@ impl Map<'_> {
         let key = row_key(action);
         let names = names(self.s, self.screen, action);
         let label = strings::key_line(strings::action(action), &names);
-        lit(el().key(key.clone()), key)
+        let zone = lit(el().key(key.clone()), key.clone(), true)
             .role("button")
             .label(label)
-            .size(width, height)
-            .press_offset(0.0, self.brush.grid.unit)
-            .on_press(move |s: &mut State, tx: &mut Tx| s.await_key(action, tx))
-            .on_physical_input(|s: &mut State, input: &PhysicalInput, tx: &mut Tx| {
-                s.keys_key(input, tx)
-            })
+            .size(width, height);
+        pressable(zone, key, Rc::new(move |s, tx| s.await_key(action, tx))).on_physical_input(
+            |s: &mut State, input: &PhysicalInput, tx: &mut Tx| s.keys_key(input, tx),
+        )
     }
 
     fn drawn(&self, action: Action, shape: Shape, size: (f32, f32)) -> El {
         let keys = self.brush.palette.keys();
         let is_off = self.screen.awaited.is_some() && !self.is_awaited(action);
         let (colours, drawn) = match (self.is_lit(action), is_off) {
+            _ if self.is_down(action) => (keys.low, Drawn::Held),
             (true, _) => (keys.light, Drawn::Up),
             (_, true) => (keys.low, Drawn::Off),
             _ => (keys.low, Drawn::Up),
@@ -349,7 +356,7 @@ impl Map<'_> {
                     self.brush.grid.squares(height),
                 );
                 let name = text(strings::action(action))
-                    .font(type_::touch(15.0))
+                    .font(self.brush.named(strings::action(action), 22.0, size.0))
                     .color(colour::rgb(colours.ink));
                 el().absolute(0.0, 0.0)
                     .size(size.0, height)

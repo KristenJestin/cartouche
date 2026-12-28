@@ -29,6 +29,7 @@ use crate::pages::{self, Window};
 use crate::palette::Palette;
 use crate::passage::Passage;
 use crate::play::{self, Machine, Mode, Play, Start, Then};
+use crate::press::Presses;
 use crate::saves::Saves;
 use crate::sharing::Share;
 use crate::strings;
@@ -119,6 +120,7 @@ pub struct State {
     pub(crate) left_home: Option<Window>,
     /// The button in pixels the keyboard or the gamepad is on, by its key.
     pub(crate) focused: Option<String>,
+    pub(crate) presses: Presses,
     /// What is drawn on every screen but a game.
     pub(crate) sheet: Sheet,
     /// The system asks for less motion. As the view last heard it.
@@ -226,6 +228,7 @@ impl State {
             has_curtains: Cell::new(false),
             left_home: None,
             focused: None,
+            presses: Presses::default(),
             sheet: Sheet::default(),
             is_still: Cell::new(false),
             window: Cell::new(None),
@@ -558,6 +561,7 @@ impl State {
             self.search();
             changed = true;
         }
+        changed |= self.poll_presses(now, tx);
         self.keep_page(tx);
         if self.focused.is_some() && self.focused.as_deref() != tx.focused() {
             // It left the screen with the focus.
@@ -666,6 +670,7 @@ impl State {
             palette,
             sheet: &self.sheet,
             focused: self.focused.as_deref(),
+            presses: &self.presses,
         }
     }
 

@@ -117,7 +117,7 @@ impl Phone {
 
     /// A tap on the game, whatever it does.
     fn opens_the_game(&mut self) {
-        self.screen.click("resume");
+        self.click("resume");
         self.frame();
     }
 
@@ -139,7 +139,7 @@ impl Phone {
     }
 
     fn answers(&mut self, key: &str) {
-        self.screen.click(key);
+        self.click(key);
         self.frame();
     }
 
@@ -147,7 +147,7 @@ impl Phone {
         if !self.shows("sheet") {
             self.back();
         }
-        self.screen.click("leave-game");
+        self.click("leave-game");
         self.until("the home", |phone| {
             phone.play().is_none() && phone.is_home_back() && phone.home_is_up_to_date()
         });
@@ -370,7 +370,7 @@ fn a_game_with_only_snapshots_is_offered_the_save_of_the_server_before_it_resume
     phone.back();
     for _ in 0..4 {
         let before = phone.list().len();
-        phone.screen.click("snapshot");
+        phone.click("snapshot");
         phone.until("it is kept", |phone| phone.list().len() > before);
         phone.settle();
     }
@@ -383,7 +383,7 @@ fn a_game_with_only_snapshots_is_offered_the_save_of_the_server_before_it_resume
     server.has_save(3, 7, "Comet Drift.srm", &there(1));
     let mut phone = device.opens(QUIET);
     let before = phone.log().matches("back to frame").count();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert!(!phone.play().unwrap().has_started(), "it did not resume");
     phone.answers(TAKE);
@@ -394,7 +394,7 @@ fn a_game_with_only_snapshots_is_offered_the_save_of_the_server_before_it_resume
     assert_eq!(phone.list().len(), 6, "all five snapshots are still there");
     // What was left before is no longer where the game resumes.
     phone.leaves();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     assert_eq!(phone.save(), Some(there(1)));
 }
@@ -450,7 +450,7 @@ fn a_game_with_its_own_save_here_never_waits_for_the_server() {
     phone.leaves();
     let _gate = Gate::on(&server);
     let start = Instant::now();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until("the game runs", |phone| {
         assert!(!phone.shows(WITHOUT), "nobody waits");
         phone.is_playing()
@@ -533,14 +533,14 @@ fn a_game_that_saved_by_itself_before_any_answer_hides_and_sends_nothing() {
     let mut phone = device.opens(SAVES_SOON);
     assert_eq!(kept(&server), [1, 2, 3], "a fresh start is not sent");
     assert_eq!(phone.line(), "1 save not sent yet");
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     // Away and back is no answer.
     phone.back();
     phone.until("the home", |phone| phone.play().is_none());
     phone.rests();
     assert_eq!(kept(&server), [1, 2, 3]);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     phone.answers(STAY);
     phone.until("it leaves after the answer", |_| {
@@ -548,7 +548,7 @@ fn a_game_that_saved_by_itself_before_any_answer_hides_and_sends_nothing() {
     });
     phone.until_it_plays();
     phone.leaves();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE), "asked once");
@@ -571,7 +571,7 @@ fn a_fresh_start_the_player_went_away_from_does_not_pass_for_the_newest() {
     has_weeks(&server, 3);
     is_back(&server);
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     phone.answers(TAKE);
     phone.until_it_plays();
@@ -647,7 +647,7 @@ fn a_game_with_only_snapshots_waits_for_the_save_of_the_server() {
     let mut phone = Phone::launch(device.folder.clone(), QUIET, PORTRAIT, true, vault);
     phone.until("resume", |phone| phone.shows("resume"));
     phone.settle();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert!(!phone.play().unwrap().has_started(), "it did not resume");
     phone.answers(TAKE);
@@ -700,7 +700,7 @@ fn a_save_that_was_accepted_is_where_the_game_starts_after_a_crash() {
     // Long before the game was left here.
     has_weeks(&server, 5);
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     phone.answers(TAKE);
     phone.until_it_plays();
@@ -708,7 +708,7 @@ fn a_save_that_was_accepted_is_where_the_game_starts_after_a_crash() {
     let device = phone.killed(&server);
 
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert_eq!(phone.last_start(), None, "not from the old snapshot");
@@ -716,7 +716,7 @@ fn a_save_that_was_accepted_is_where_the_game_starts_after_a_crash() {
     assert!(!phone.shows(TAKE));
     // From there on, where the player leaves it.
     phone.leaves();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     assert!(phone.last_start().is_some());
 }
@@ -740,7 +740,7 @@ fn a_save_accepted_over_the_game_is_where_it_starts_after_a_crash() {
     phone.rests();
     let device = phone.killed(&server);
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     assert_eq!(phone.last_start(), None);
     assert_eq!(phone.save(), Some(there(2)));
@@ -759,7 +759,7 @@ fn weeks_of_play_elsewhere_are_found_again_from_resume_and_after_a_crash() {
     phone.back();
     for _ in 0..4 {
         let before = phone.list().len();
-        phone.screen.click("snapshot");
+        phone.click("snapshot");
         phone.until("it is kept", |phone| phone.list().len() > before);
         phone.settle();
     }
@@ -778,7 +778,7 @@ fn weeks_of_play_elsewhere_are_found_again_from_resume_and_after_a_crash() {
     let mut phone = Phone::launch(device.folder.clone(), game, PORTRAIT, true, vault);
     phone.until("resume", |phone| phone.shows("resume"));
     phone.settle();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert!(!phone.play().unwrap().has_started());
     phone.answers(TAKE);
@@ -789,7 +789,7 @@ fn weeks_of_play_elsewhere_are_found_again_from_resume_and_after_a_crash() {
     let device = phone.killed(&server);
 
     let mut phone = device.opens(game);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE));
@@ -925,7 +925,7 @@ fn the_same_player_signing_in_again_finds_what_waited_and_what_they_answered() {
             false => signed_in(&server, "phone-again"),
         };
         let mut phone = device.opens(QUIET);
-        phone.screen.click("resume");
+        phone.click("resume");
         phone.until_it_plays();
         phone.rests();
         assert!(!phone.shows(TAKE), "by address: {by_address}");
@@ -963,7 +963,7 @@ fn nothing_leaves_and_nothing_is_lost_until_the_server_says_who_the_player_is() 
     phone.has_network(false);
     phone.has_network(true);
     phone.rests();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert_eq!(kept(&server), [1]);
     phone.answers(STAY);
@@ -1039,7 +1039,7 @@ fn a_sign_in_of_a_beta_shares_at_once_and_stays_the_same_player_at_the_next() {
     let mut phone = device.opens(SAVES_SOON);
     assert_eq!(kept(&server), [1, 0x5a, 0x66]);
     assert_eq!(phone.line(), "");
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE), "answered already");
@@ -1060,7 +1060,7 @@ fn the_answer_given_with_a_sign_in_of_a_beta_holds_after_the_next() {
     drop(phone);
     device.vault = signed_in(&server, fake::DEVICE);
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE));
@@ -1136,7 +1136,7 @@ fn the_same_save_come_again_later_does_not_skip_where_the_player_left() {
     drop(phone);
     has_made_at(&server, 9, now() + 60, &there(1));
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE), "it is the save of the game already");
@@ -1161,7 +1161,7 @@ fn a_no_is_remembered_and_the_save_can_still_be_found_in_the_list() {
     drop(phone);
 
     let mut phone = device.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     phone.seen(false);
@@ -1172,16 +1172,16 @@ fn a_no_is_remembered_and_the_save_can_still_be_found_in_the_list() {
 
     let list = phone.list();
     let brought = list.iter().find(|entry| entry.from.is_some()).unwrap();
-    phone.screen.click(SAVES);
+    phone.click(SAVES);
     let row = crate::saves::list::key_of(&brought.id);
     phone.until("the list", |phone| phone.shows(&row));
     phone.settle();
     let go = crate::saves::view::go_key(&brought.id);
     if !phone.shows(&go) {
-        phone.screen.click(&row);
+        phone.click(&row);
         phone.settle();
     }
-    phone.screen.click(&go);
+    phone.click(&go);
     phone.until_it_plays();
     assert_eq!(phone.save(), Some(there(1)));
 
@@ -1212,7 +1212,7 @@ fn a_press_meant_for_the_game_is_no_answer_and_a_gamepad_answers() {
     phone.hit(Control::South);
     phone.until("the menu", |phone| phone.shows("sheet"));
     phone.settle();
-    phone.screen.click(RESUME);
+    phone.click(RESUME);
     phone.is_offered();
     assert_eq!(phone.focus(), TAKE);
     phone.hit(Control::Dpad(cartouche_input::Way::Down));
@@ -1314,7 +1314,7 @@ fn the_exact_moment_goes_from_a_device_to_another_and_back() {
     drop(phone);
 
     let mut phone = first.opens(QUIET);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert!(phone.shows(ON_THE_MOMENT));
     phone.answers(TAKE);
@@ -1419,7 +1419,7 @@ fn a_moment_without_a_save_that_does_not_open_gives_way_to_a_start_and_is_not_of
     phone.rests();
     assert!(!phone.shows(TAKE));
     phone.leaves();
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.until_it_plays();
     phone.rests();
     assert!(!phone.shows(TAKE), "it would fail each time");
@@ -1495,7 +1495,7 @@ fn two_devices_one_after_the_other_go_on_from_each_other() {
     // It went further there.
     has_made_at(&server, 9, now() + 5, &there(9));
     let mut phone = first.opens(SAVES_SOON);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     phone.answers(TAKE);
     phone.until_it_plays();
@@ -1543,7 +1543,7 @@ fn two_devices_without_network_keep_both_saves_and_share_them_once_it_is_back() 
     let mut phone = second.opens(SAVES_SOON);
     // It never said anything of what is there.
     assert_eq!(kept(&server), [0x5a]);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     phone.answers(STAY);
     phone.until_it_plays();
@@ -1552,7 +1552,7 @@ fn two_devices_without_network_keep_both_saves_and_share_them_once_it_is_back() 
     assert_eq!(phone.line(), "");
     drop(phone);
     let mut phone = first.opens(SAVES_SOON);
-    phone.screen.click("resume");
+    phone.click("resume");
     phone.is_offered();
     assert!(phone.play().unwrap().timeline().is_none());
 }
@@ -1715,9 +1715,9 @@ fn a_whole_evening_of_play_only_adds_to_the_server() {
     phone.until_it_plays();
     phone.until("it saved again", |phone| phone.saved_here() > before_it);
     phone.back();
-    phone.screen.click("snapshot");
+    phone.click("snapshot");
     phone.settle();
-    phone.screen.click(RESUME);
+    phone.click(RESUME);
     phone.until("it goes on", Phone::is_playing);
     phone.seen(false);
     phone.seen(true);
@@ -1729,14 +1729,14 @@ fn a_whole_evening_of_play_only_adds_to_the_server() {
     phone.answers(STAY);
     phone.until("it stays", Phone::is_playing);
     phone.back();
-    phone.screen.click("reset-game");
+    phone.click("reset-game");
     phone.settle();
-    phone.screen.click("do-reset");
+    phone.click("do-reset");
     phone.until("it starts again", Phone::is_playing);
     phone.leaves();
     // An old save, from the list; then the network goes and comes back.
     let list = phone.list();
-    phone.screen.click(SAVES);
+    phone.click(SAVES);
     let old = list.iter().rfind(|entry| entry.from.is_some()).unwrap();
     let old = old.id.clone();
     phone.until("the list", |phone| phone.shows("saves-list"));

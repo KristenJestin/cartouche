@@ -584,8 +584,10 @@ impl Play {
         &self.screens.0[0]
     }
 
+    /// What is around its screens: not the slate, which is the ground outside a game.
+    #[expect(clippy::misnamed_getters)]
     pub(crate) fn ground(&self) -> Rgb {
-        self.palette.ground
+        self.palette.around
     }
 
     /// The game is over and only drawn, for the time it goes away: all the rest ends as if this

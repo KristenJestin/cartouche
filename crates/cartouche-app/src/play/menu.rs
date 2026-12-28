@@ -1,17 +1,19 @@
 //! The menu of a game: rows of buttons that start where the menu button was, over the game that
 //! waits. And the choice of where the buttons are.
 
+use std::rc::Rc;
+
 use cartouche_core::layout::{Fitted, Hold, Layout, Part, Placement, Rect};
 use rune::{El, ImageFilter, Tx, el, text};
 
 use super::{Mode, Play, Then};
-use crate::brush::{Brush, Button};
+use crate::brush::{Brush, Button, lit, pressable};
 use crate::controls::CHANGE_KEYS_IN_GAME;
 use crate::home::State;
 use crate::saves::SAVES_IN_GAME;
-use crate::sprites::{self, Drawn, Mark, Shape};
+use crate::sprites::{self, BASE, Mark};
 use crate::strings;
-use crate::theme::{colour, motion, type_};
+use crate::theme::{colour, motion};
 
 pub(crate) const RESUME: &str = "resume-game";
 pub(crate) const RESET: &str = "reset-game";
@@ -335,7 +337,7 @@ impl Play {
     pub(super) fn menu(&self, room: &Room, hold: Hold, fitted: &Fitted) -> El {
         let brush = room.brush;
         let grid = brush.grid;
-        let ground = self.palette.ground;
+        let ground = self.palette.around;
         let (rows, title, words) = self.said(hold);
         let needs = rows.iter().map(|row| brush.least(&row.name));
         let needs = needs.fold(0.0, f32::max);
@@ -398,17 +400,25 @@ impl Play {
                     rune::col()
                         .w(place.width)
                         .gap(3.0)
-                        .child(text(title).font(type_::HEAD).color(colour::words()).wrap())
+                        .child(
+                            text(title)
+                                .font(brush.words())
+                                .color(colour::words())
+                                .wrap(),
+                        )
                         .child(
                             text(words)
-                                .font(type_::LINE_SMALL)
+                                .font(brush.words())
                                 .color(colour::words_dim())
                                 .max_lines(lines),
                         ),
                 )
         });
-        // One light row: the one the keyboard or the gamepad is on, or the first.
         let rows = rows.into_iter().zip(places.rows).map(|(row, place)| {
+            let row = Button {
+                is_row: true,
+                ..row
+            };
             brush
                 .button(row, (place.width, place.height), (place.x, place.y))
                 .absolute(place.x, place.y)
@@ -422,12 +432,11 @@ impl Play {
         let (width, height) = room.window;
         let brush = room.brush;
         let grid = brush.grid;
-        let keys = self.palette.keys();
         let mut page = el()
             .key("placements")
             .absolute(0.0, 0.0)
             .size(width, height)
-            .fill(colour::rgb(self.palette.ground))
+            .fill(colour::rgb(self.palette.around))
             .transition(motion::fade());
         let Some(console) = self.console else {
             return page;
@@ -441,27 +450,25 @@ impl Play {
         let (inside, gap) = (width - 2.0 * side, 12.0);
         let (first, foot) = (top + 16.0 + 48.0 + 12.0, bottom + 16.0);
         // Under each drawing its name, and around it the edge of the button.
-        let (name_height, edge) = (34.0, 4.0 * grid.unit);
+        let (name_height, edge) = (brush.words().line_height + 4.0, 7.0 * grid.dot);
+        let foot_height = name_height + (BASE + 1) as f32 * grid.dot;
         let count = ready.len() as f32;
         let most = (inside - gap * (count - 1.0)) / count - 2.0 * edge;
-        let tall = height - first - foot - name_height - 2.0 * edge;
+        let tall = height - first - foot - foot_height - edge;
         let shrink = (most / width).min(tall / height).max(0.05);
         let cell = grid.fine();
         let (drawn_width, drawn_height) = (width * shrink, height * shrink);
-        let card = (
-            grid.squares(drawn_width + 2.0 * edge),
-            grid.squares(drawn_height + 2.0 * edge + name_height),
-        );
-        let (card_width, card_height) = (card.0 as f32 * grid.unit, card.1 as f32 * grid.unit);
+        let card_width = grid.dots(drawn_width + 2.0 * edge);
+        let card_height = grid.dots(drawn_height + edge + foot_height);
         let start = side + (inside - card_width * count - gap * (count - 1.0)) / 2.0;
         page = page.child(
             el().key("placements-title")
                 .absolute(side, top + 16.0)
-                .size(inside - 60.0, 48.0)
+                .size(inside - brush.least(strings::BACK).max(112.0), 48.0)
                 .child(
                     rune::row().h(48.0).items_center().child(
                         text(strings::PLACEMENTS)
-                            .font(type_::HEAD)
+                            .font(brush.words())
                             .color(colour::words()),
                     ),
                 ),
@@ -472,7 +479,10 @@ impl Play {
                 grid.snap(first),
             );
             let is_chosen = placement == chosen;
-            let colours = if is_chosen { keys.light } else { keys.dim };
+            let key = placement_key(placement);
+            let colours = brush.slab_colours(is_chosen);
+            let pose = brush.pose_of(&key);
+            let lower = pose.lower() as f32 * grid.dot;
             let drawing = brush.miniature(placement, || {
                 let area = (width - left - right, height - top - bottom);
                 let layout = Layout::ready(console, hold, placement, area);
@@ -485,27 +495,35 @@ impl Play {
             } else {
                 name.to_owned()
             };
-            let name_at = Rect::new(edge, card_height - name_height, 11.0 * grid.unit, 30.0);
-            let is_marked = is_chosen.then(|| brush.mark(Mark::Done, colours.ink, place, name_at));
+            let name_at = Rect::new(
+                edge,
+                card_height - foot_height + lower,
+                brush.icon_side(),
+                name_height,
+            );
+            let is_marked =
+                is_chosen.then(|| brush.small_mark(Mark::Done, colours.ink, place, name_at));
+            let card = lit(el().key(key.clone()), key.clone(), true);
+            let press = Rc::new(move |s: &mut State, tx: &mut Tx| s.place_buttons(placement, tx));
             page = page.child(
-                el().key(placement_key(placement))
+                pressable(card, key, press)
                     .role("button")
                     .label(said)
                     .absolute(place.0, place.1)
                     .size(card_width, card_height)
-                    .focusable(true)
-                    .press_offset(0.0, grid.unit)
-                    .on_press(move |s: &mut State, tx: &mut Tx| s.place_buttons(placement, tx))
-                    .child(brush.sprite(Shape::Block, card, colours, Drawn::Up, (0.0, 0.0)))
+                    .child(brush.slab(colours, (card_width, card_height), pose, (0.0, 0.0)))
                     .child(
-                        el().absolute(grid.snap((card_width - drawn_width) / 2.0), grid.snap(edge))
-                            .size(
-                                drawing_side(drawn_width, cell),
-                                drawing_side(drawn_height, cell),
-                            )
-                            .pixels(&drawing)
-                            .image_filter(ImageFilter::Nearest)
-                            .inert(),
+                        el().absolute(
+                            grid.snap((card_width - drawn_width) / 2.0),
+                            grid.snap(edge) + lower,
+                        )
+                        .size(
+                            drawing_side(drawn_width, cell),
+                            drawing_side(drawn_height, cell),
+                        )
+                        .pixels(&drawing)
+                        .image_filter(ImageFilter::Nearest)
+                        .inert(),
                     )
                     .children(is_marked)
                     .child(
@@ -515,18 +533,24 @@ impl Play {
                             .pl(if is_chosen {
                                 edge + name_at.width + 8.0
                             } else {
-                                edge + 2.0
+                                edge
                             })
                             .items_center()
                             .inert()
-                            .child(text(name).font(type_::ROW).color(colour::rgb(colours.ink))),
+                            .child(
+                                text(name)
+                                    .font(brush.words())
+                                    .truncate()
+                                    .color(colour::rgb(colours.ink)),
+                            ),
                     ),
             );
         }
         let close = Button::new(CLOSE_PLACEMENTS, Mark::Back, strings::BACK, |s, tx| {
             s.playing(tx, Play::back);
         });
-        let place = Rect::new(width - side - 112.0, top + 16.0, 112.0, 48.0);
+        let wide = brush.least(strings::BACK).max(112.0);
+        let place = Rect::new(width - side - wide, top + 16.0, wide, 48.0);
         page.child(
             brush
                 .button(close, (place.width, place.height), (place.x, place.y))

@@ -51,12 +51,12 @@ impl Phone {
     }
 
     fn has_saves(&mut self, count: u32) {
-        self.screen.click(SAVES);
+        self.click(SAVES);
         self.until("the list", |phone| phone.focus().starts_with("go-"));
         for each in 0..count {
             let mut save = vec![1; 512];
             save[0] = each as u8;
-            self.screen.click("import-save");
+            self.click("import-save");
             self.frame();
             let file = FileHandle::from_bytes("a.sav", save);
             self.screen.resolve_file_dialog_handle(Some(file)).unwrap();
@@ -72,14 +72,14 @@ impl Phone {
         let game = ("Comet Drift.gba", "save=512\nwrite=20-28");
         let mut phone = Phone::with(game, window, window != DESKTOP, true);
         phone.until("the home", |phone| phone.shows("resume"));
-        phone.screen.click("resume");
+        phone.click("resume");
         phone.until("it saved", |phone| {
             let timeline = phone.play().and_then(Play::timeline);
             timeline.is_some_and(|timeline| !timeline.list().is_empty())
         });
         phone.settle();
         phone.back();
-        phone.screen.click("leave-game");
+        phone.click("leave-game");
         phone.until("the home resumes it", |phone| {
             phone.play().is_none() && phone.is_home_back()
         });
@@ -106,12 +106,12 @@ fn everything_of_the_keys_is_reached() {
         let mut phone = Phone::playing(DS, window);
         phone.plug();
         phone.back();
-        phone.screen.click("change-keys-in-game");
+        phone.click("change-keys-in-game");
         phone.settle();
-        phone.screen.click("key-b");
+        phone.click("key-b");
         phone.settle();
         assert!(phone.shows("awaited") && phone.shows("cancel-key"));
-        phone.screen.click("cancel-key");
+        phone.click("cancel-key");
         phone.settle();
         assert!(!phone.shows("awaited") && phone.shows("keys-screen"));
         phone.all_is_reached("the keys", window);
@@ -127,11 +127,11 @@ fn a_press_on_an_entry_only_opens_it_however_often_it_is_pressed() {
             timeline.is_some_and(|timeline| !timeline.list().is_empty())
         });
         phone.back();
-        phone.screen.click("snapshot");
+        phone.click("snapshot");
         phone.until("it is kept", |phone| {
             phone.screen.state.notice == Some(strings::SNAPSHOT_KEPT.into())
         });
-        phone.screen.click(SAVES_IN_GAME);
+        phone.click(SAVES_IN_GAME);
         phone.until("the list", |phone| phone.focus().starts_with("go-"));
         phone.settle();
         let ids = phone.ids();
@@ -139,7 +139,7 @@ fn a_press_on_an_entry_only_opens_it_however_often_it_is_pressed() {
         assert!(phone.shows(&go_key(newest)) && !phone.shows(&go_key(oldest)));
         let row = key_of(oldest);
         for _ in 0..2 {
-            phone.screen.click(&row);
+            phone.click(&row);
             phone.settle();
         }
         assert!(phone.shows(&go_key(oldest)) && !phone.shows(&go_key(newest)));
@@ -194,10 +194,12 @@ fn a_long_list_goes_to_a_day_at_one_press_and_says_which_one_it_is_at() {
         phone.has_saves(0);
         let day = |phone: &Phone| phone.screen.state.saves.as_ref().unwrap().day();
         assert_eq!(day(&phone), 0);
-        phone.screen.click(&day_tab(4));
+        // The last one seen whole on a phone held upright.
+        let to = if window == PORTRAIT { 2 } else { 4 };
+        phone.click(&day_tab(to));
         phone.settle();
-        assert_eq!(day(&phone), 4, "in {window:?}");
-        let there = key_of(&EntryId::parse(&format!("{:032x}", 5)).unwrap());
+        assert_eq!(day(&phone), to, "in {window:?}");
+        let there = key_of(&EntryId::parse(&format!("{:032x}", to + 1)).unwrap());
         let [_, y, ..] = phone.place(&there);
         assert!(y > 0.0 && y < window.1 / 2.0 + 60.0, "{y} in {window:?}");
         // By hand, back to the start.
@@ -222,7 +224,7 @@ fn a_save_that_arrives_does_not_take_the_place_of_the_open_one() {
         timeline.is_some_and(|timeline| !timeline.list().is_empty())
     });
     phone.back();
-    phone.screen.click(SAVES_IN_GAME);
+    phone.click(SAVES_IN_GAME);
     phone.until("the list", |phone| phone.focus().starts_with("go-"));
     phone.settle();
     let (before, open) = (phone.ids(), phone.focus());

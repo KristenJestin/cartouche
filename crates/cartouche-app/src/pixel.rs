@@ -4,7 +4,7 @@
 
 use rune::{ImageError, ImageLimits, SvgRasterOptions, downsample_rgba, raster_rgba_contain};
 
-use crate::palette::{Palette, Rgb};
+use crate::palette::{Palette, Rgb, slate};
 use crate::theme;
 
 /// Colours a cover is brought to: with thousands it looks like a blurred photograph, not pixels.
@@ -613,30 +613,75 @@ fn cartridge(fade: Fade, width: usize, height: usize, palette: &Palette) -> Art 
     art
 }
 
-/// The dots a letter covers, `size` high with its middle at (`x`, `y`).
+/// The dots a letter covers, about `size` high with its middle at (`x`, `y`). Each square of the
+/// letter is a whole number of dots.
 fn letter_mask(letter: char, size: f32, x: f32, y: f32, width: usize, height: usize) -> Vec<bool> {
+    use theme::type_::{CAPITAL, SQUARES};
+
     let letter = match letter {
         '&' => "&amp;".to_owned(),
         '<' => "&lt;".to_owned(),
         letter => letter.to_string(),
     };
-    // A capital of this face is 0.7 of its size.
-    let line = y + size * 0.35;
+    let square = (size * 0.8 / CAPITAL).round().max(1.0);
+    let line = (y + square * CAPITAL / 2.0).round();
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><text x="{x}" y="{line}" text-anchor="middle" font-family="{}" font-weight="900" font-size="{size}" fill="white">{letter}</text></svg>"#,
-        theme::WORDS_FAMILY
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}"><text x="0" y="{line}" font-family="{}" font-size="{}" fill="white">{letter}</text></svg>"#,
+        theme::FAMILY,
+        SQUARES * square,
     );
     let options = SvgRasterOptions::new(width.max(height) as u32)
-        .font_bytes(theme::WORDS_FONT)
-        .fallback_family(theme::WORDS_FAMILY);
-    match rune::svg_rgba_with_options(svg.as_bytes(), &options) {
-        Ok((w, _, rgba)) if w as usize == width => {
-            let pixels = rgba.as_chunks::<4>().0.iter();
-            pixels.map(|pixel| pixel[3] > 127).collect()
-        }
+        .font_bytes(theme::FONT)
+        .fallback_family(theme::FAMILY);
+    let drawn = match rune::svg_rgba_with_options(svg.as_bytes(), &options) {
+        Ok((w, _, rgba)) if w as usize == width => rgba,
         // Its colours are still its own.
-        _ => Vec::new(),
+        _ => return Vec::new(),
+    };
+    let is_on = |at: usize| drawn[at * 4 + 3] > 127;
+    let columns = || (0..width).filter(|x| (0..height).any(|y| is_on(y * width + x)));
+    let (Some(first), Some(last)) = (columns().next(), columns().next_back()) else {
+        return Vec::new();
+    };
+    // Its middle where it is wanted.
+    let from = (x - (last + 1 - first) as f32 / 2.0).round().max(0.0) as usize;
+    let of = |at: usize| {
+        (at % width + first)
+            .checked_sub(from)
+            .filter(|x| *x < width)
+    };
+    (0..width * height)
+        .map(|at| of(at).is_some_and(|x| is_on(at / width * width + x)))
+        .collect()
+}
+
+/// The slate behind everything outside a game: four tones mixed by the dither, the lightest at the
+/// top, with small crosses hardly seen on it.
+pub(crate) fn slate_art(width: usize, height: usize) -> Art {
+    /// From a cross to the next.
+    const STEP: usize = 26;
+    let tones = slate();
+    let (w, h) = (width as f32, height as f32);
+    let whole = w.hypot(h);
+    let light = |x: usize, y: usize| {
+        let away = (x as f32 - w * 0.2).hypot(y as f32) / whole;
+        (3.35 - away * 3.5).clamp(0.0, 3.0)
+    };
+    let mut art = Art::new(width, height, tones[0]);
+    for (at, pixel) in art.pixels.iter_mut().enumerate() {
+        let (x, y) = (at % width, at / width);
+        // Every other line of crosses is half a step further.
+        let line = (y + 3) / (STEP / 2);
+        let (i, j) = ((x + 3 + line % 2 * STEP / 2) % STEP, (y + 3) % (STEP / 2));
+        let is_cross = i < 6 && j < 6 && ((2..4).contains(&i) || (2..4).contains(&j));
+        let tone = if is_cross {
+            light(x, y).round() as usize + 1
+        } else {
+            (light(x, y) + bayer(x % 8, y % 8)) as usize
+        };
+        *pixel = tones[tone.min(3)];
     }
+    art
 }
 
 /// The first letter or figure of a name.
@@ -750,6 +795,16 @@ mod tests {
             assert!(count(colours.light) > 100, "{fade:?}");
             assert!(count(colours.lip) > 10, "{fade:?}");
         }
+    }
+
+    #[test]
+    fn the_slate_is_dithered_from_its_four_tones_and_never_moves() {
+        let art = slate_art(135, 300);
+        for tone in slate() {
+            assert!(art.pixels.contains(&tone), "{tone:?}");
+        }
+        assert!(art.pixels.iter().all(|pixel| slate().contains(pixel)));
+        assert_eq!(art, slate_art(135, 300));
     }
 
     #[test]

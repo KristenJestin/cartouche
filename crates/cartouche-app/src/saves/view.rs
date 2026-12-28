@@ -5,18 +5,20 @@ use std::rc::Rc;
 
 use cartouche_core::layout::Rect;
 use cartouche_core::{Entry, EntryId, Kind, Listed};
+use rune::tok::TextStyle;
 use rune::{BackGestureEvent, El, GrowthSpec, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 
 use super::list::{Line, Row, Rows, key_of};
 use super::{DAYS, Doing, GRID, IMPORT, LIST, Saves};
-use crate::brush::{Brush, Button, HIGH};
+use crate::brush::{Brush, Button, HIGH, pressable};
 use crate::home::State;
 use crate::layout::Shape;
 use crate::pages::Window;
+use crate::palette::Palette;
 use crate::sprites::Mark;
-use crate::stage::{End, Stage, Subjects, line};
+use crate::stage::{End, Stage, Subjects};
 use crate::strings;
-use crate::theme::{colour, motion, type_};
+use crate::theme::{colour, motion, size, type_};
 
 /// The button of the chosen entry.
 pub(crate) fn go_key(id: &EntryId) -> String {
@@ -31,12 +33,8 @@ pub(crate) fn export_key(id: &EntryId) -> String {
 const LONG: usize = 13;
 /// Between two entries.
 const GAP: f32 = 4.0;
-/// The name of a day.
-const DAY: f32 = 36.0;
-/// The place of a day among the others.
-const TAB: f32 = 48.0;
-/// The days beside the list.
-const RAIL: f32 = 86.0;
+/// How high a day among the others is, in squares of the words.
+const TAB: f32 = 40.0;
 
 /// How the screen is cut in this window.
 #[derive(Clone, Copy)]
@@ -44,43 +42,69 @@ struct Cut {
     /// Where the list starts, and how wide it is.
     left: f32,
     list: f32,
+    /// Of the words.
+    line: f32,
     /// An entry, and its picture at the right.
     row: f32,
     picture: f32,
-    /// The chosen one, open in the list. `None`: it is beside it.
+    /// The picture and the words of the chosen one, open in the list. `None`: it is beside it.
     open: Option<f32>,
+    /// Its buttons, under.
+    foot: f32,
 }
 
-/// Of an open entry, the picture and the words; its buttons are under.
-const OPEN: f32 = 144.0;
+/// As wide as the longest name of a day needs.
+fn tab_width(brush: &Brush, rows: &Rows) -> f32 {
+    let names = rows.days.iter().map(|(day, _)| strings::short_day(day));
+    let needs = names.map(|name| brush.needs(&Button::word("", name, |_, _| {})));
+    needs.fold(size::TOUCH, f32::max)
+}
+
+/// The days beside the list, with what is around them.
+fn rail(brush: &Brush, rows: &Rows) -> f32 {
+    tab_width(brush, rows) + 24.0
+}
+
+/// The time of an entry, larger.
+fn time_font(brush: &Brush) -> TextStyle {
+    type_::head(brush.grid.scale)
+}
 
 impl Cut {
-    fn new(stage: &Stage, has_days: bool) -> Cut {
+    fn new(stage: &Stage, days: Option<&Rc<Rows>>) -> Cut {
         let (width, _) = stage.window.layout.window;
-        let days = if has_days { RAIL } else { 0.0 };
+        let days = days.map_or(0.0, |rows| rail(&stage.brush, rows));
         let safe = stage.window.safe;
         let snap = |points: f32| stage.brush.grid.snap(points);
+        let line = stage.brush.words().line_height;
+        let row = |lines: f32| snap(f32::max(lines * line + 12.0, 60.0));
         match stage.window.layout.shape {
             Shape::Portrait => Cut {
                 left: safe[3],
                 list: width - safe[3] - safe[1],
-                row: 76.0,
-                picture: snap((width - safe[3] - safe[1]) * 0.54),
-                open: Some(OPEN + 8.0 + stage.brush.grid.whole(HIGH) + 14.0),
+                line,
+                row: row(3.0),
+                picture: snap((width - safe[3] - safe[1]) * 0.46),
+                open: Some(snap(time_font(&stage.brush).line_height + 5.0 * line + 8.0)),
+                foot: 8.0 + stage.brush.grid.dots(HIGH) + 14.0,
             },
             Shape::Landscape => Cut {
                 left: stage.side() + days - 12.0,
                 list: snap((width * 0.37).clamp(236.0, 330.0)),
-                row: 60.0,
+                line,
+                row: row(2.0),
                 picture: 108.0,
                 open: None,
+                foot: 0.0,
             },
             Shape::Wide => Cut {
                 left: stage.side() + days - 12.0,
-                list: 380.0,
-                row: 76.0,
+                list: f32::max(380.0, 230.0 * stage.brush.grid.dot),
+                line,
+                row: row(3.0),
                 picture: 150.0,
                 open: None,
+                foot: 0.0,
             },
         }
     }
@@ -92,12 +116,14 @@ impl Cut {
 
     fn height(&self, rows: &Rows, at: usize, chosen: Option<&EntryId>) -> f32 {
         match rows.line(at) {
-            Line::Day(_) => DAY,
+            Line::Day(_) => self.line + 14.0,
             Line::Entry(row) => match (&row.listed, self.open) {
-                (Listed::Entry(entry), Some(open)) if Some(&entry.id) == chosen => open + GAP,
+                (Listed::Entry(entry), Some(open)) if Some(&entry.id) == chosen => {
+                    open + self.foot + GAP
+                }
                 (Listed::Entry(_), _) => self.row + GAP,
                 // Its words are all there is of it.
-                (Listed::Unreadable { .. }, _) => 118.0,
+                (Listed::Unreadable { .. }, _) => 6.0 * self.line + 16.0,
             },
         }
     }
@@ -118,7 +144,7 @@ pub(crate) fn saves(s: &State, saves: &Saves, window: &Window, brush: Brush) -> 
             true
         });
     let days = saves.rows.as_ref().filter(|rows| has_days(rows));
-    let cut = Cut::new(&stage, days.is_some());
+    let cut = Cut::new(&stage, days);
     let is_beside = cut.open.is_none();
     let has_moment = is_beside && saves.rows.as_ref().is_some_and(|rows| !rows.all.is_empty());
     // What is above the list keeps its place while the list moves.
@@ -133,7 +159,7 @@ pub(crate) fn saves(s: &State, saves: &Saves, window: &Window, brush: Brush) -> 
         .size(wide, height)
         .pt(window.safe[0] + 6.0)
         .child(head(saves, &stage, wide))
-        .children(saves.said.as_deref().map(|words| said(words, wide)));
+        .children(saves.said.as_deref().map(|words| said(words, wide, &stage)));
     let Some(rows) = &saves.rows else {
         // The time to read the list, or why it cannot be, said above.
         return screen.child(column);
@@ -141,7 +167,7 @@ pub(crate) fn saves(s: &State, saves: &Saves, window: &Window, brush: Brush) -> 
     if rows.all.is_empty() {
         return screen.child(
             column
-                .child(lines_above(rows, wide))
+                .child(lines_above(rows, wide, &stage))
                 .child(empty(&stage, wide)),
         );
     }
@@ -163,7 +189,7 @@ pub(crate) fn saves(s: &State, saves: &Saves, window: &Window, brush: Brush) -> 
             col()
                 .w(cut.list)
                 .pb(window.bottom)
-                .child(lines_above(rows, wide).ml(left - cut.left))
+                .child(lines_above(rows, wide, &stage).ml(left - cut.left))
                 .child(entries(rows, cut, chosen.cloned())),
         );
     let moment = has_moment
@@ -183,7 +209,7 @@ pub(crate) fn saves(s: &State, saves: &Saves, window: &Window, brush: Brush) -> 
     let rail = days.filter(|_| is_beside).map(|rows| {
         tabs(saves, rows, &stage)
             .absolute(stage.side() - 12.0, window.safe[0] + 6.0)
-            .size(RAIL, height - window.safe[0] - 6.0)
+            .size(rail(&stage.brush, rows), height - window.safe[0] - 6.0)
     });
     // From the left to the right, for the keyboard and a reader.
     screen
@@ -207,16 +233,27 @@ fn head(saves: &Saves, stage: &Stage, width: f32) -> El {
         is_off: matches!(saves.doing, Some(Doing::Importing | Doing::Exporting)),
         ..Button::new(IMPORT, Mark::Import, words, |s, tx| s.pick_save(tx))
     };
-    let side = stage.brush.grid.whole(48.0);
-    let import = stage.brush.button(
-        import,
-        (stage.brush.grid.whole(stage.brush.least(words) + 4.0), side),
-        (0.0, 0.0),
-    );
+    let side = stage.brush.grid.dots(48.0);
+    // The names come first: the icon says it too.
+    let wide = stage.brush.needs(&import);
+    let title = type_::title(stage.window.layout.scale);
+    let names = [(strings::SAVES, title), (&saves.title, stage.brush.words())]
+        .map(|(words, font)| rune::text::measure(words, &[], font, None).0);
+    let fits = side + wide + 24.0 + names[0].max(names[1]) <= width;
+    let (import, wide) = if fits {
+        (import, wide)
+    } else {
+        let import = Button {
+            mark: Some(Mark::Get),
+            ..import.alone()
+        };
+        (import, side)
+    };
+    let import = stage.brush.button(import, (wide, side), (0.0, 0.0));
     let names = col().child(stage.title(strings::SAVES).max_lines(1)).child(
         text(saves.title.clone())
             .key("saves-of")
-            .font(type_::HINT)
+            .font(stage.brush.words())
             .color(colour::words_dim())
             .truncate(),
     );
@@ -229,7 +266,7 @@ fn head(saves: &Saves, stage: &Stage, width: f32) -> El {
 }
 
 /// Out of the scroll: what came of a press is seen wherever the list is.
-fn said(words: &str, width: f32) -> El {
+fn said(words: &str, width: f32, stage: &Stage) -> El {
     row()
         .key("saves-said")
         .w(width)
@@ -240,14 +277,14 @@ fn said(words: &str, width: f32) -> El {
             text(words.to_owned())
                 .grow(1.0)
                 .min_w(0.0)
-                .font(type_::LINE_SMALL)
+                .font(stage.brush.words())
                 .color(colour::words())
                 .wrap(),
         )
 }
 
 /// The promise, and what the player should know of these saves.
-fn lines_above(rows: &Rows, width: f32) -> El {
+fn lines_above(rows: &Rows, width: f32, stage: &Stage) -> El {
     let promise = format!(
         "{}{}",
         strings::NOTHING_ERASED,
@@ -257,7 +294,7 @@ fn lines_above(rows: &Rows, width: f32) -> El {
         text(words)
             .key(key)
             .w(width)
-            .font(type_::HINT)
+            .font(stage.brush.words())
             .color(ink)
             .wrap()
     };
@@ -285,11 +322,12 @@ fn empty(stage: &Stage, width: f32) -> El {
         .pt(28.0)
         .child(
             text(strings::NO_SAVES_TITLE)
-                .font(type_::HEAD)
+                .font(type_::head(stage.window.layout.scale))
                 .color(colour::words()),
         )
         .child(
-            line(strings::NO_SAVES_TEXT, colour::words_dim())
+            stage
+                .line(strings::NO_SAVES_TEXT, colour::words_dim())
                 .mt(4.0)
                 .max_w(stage.words().max(320.0)),
         )
@@ -297,55 +335,48 @@ fn empty(stage: &Stage, width: f32) -> El {
 
 /// A long list goes to any of its days at one press.
 fn tabs(saves: &Saves, rows: &Rows, stage: &Stage) -> El {
-    let is_upright = stage.is_upright();
+    let brush = stage.brush;
     let shown = saves.day.get().min(rows.days.len() - 1);
+    let high = TAB * brush.grid.dot;
+    let least = if stage.is_upright() {
+        size::TOUCH
+    } else {
+        tab_width(&brush, rows)
+    };
     let one = |(at, (day, count)): (usize, &(String, usize))| {
-        let is_shown = at == shown;
-        let ink = if is_shown {
-            colour::words()
-        } else {
-            colour::words_dim()
+        let button = Button {
+            label: Some(strings::day_of(day, *count)),
+            under: Some(count.to_string()),
+            is_main: at == shown,
+            ..Button::word(day_tab(at), strings::short_day(day), move |s, tx| {
+                s.show_day(at, tx);
+            })
         };
-        let bar = el().fill(if is_shown { ink } else { ink.alpha(0.0) });
-        let bar = if is_upright {
-            bar.pin(Some(0.0), None, Some(0.0), Some(2.0)).h(3.0)
-        } else {
-            bar.pin(Some(0.0), Some(8.0), None, Some(8.0)).w(3.0)
-        };
-        col()
-            .key(day_tab(at))
-            .role("button")
-            .label(strings::day_of(day, *count))
-            .focusable(true)
-            .min_w(TAB)
-            .h(TAB)
-            .px(8.0)
-            .justify_center()
-            .press_offset(0.0, 1.0)
-            .on_press(move |s: &mut State, tx: &mut Tx| s.show_day(at, tx))
-            .child(
-                text(strings::short_day(day))
-                    .font(type_::SAID)
-                    .color(ink)
-                    .max_lines(1),
-            )
-            .child(text(count.to_string()).font(type_::HINT).color(ink))
-            .child(bar)
+        let wide = brush.needs(&button).max(least);
+        brush.button(button, (wide, high), (0.0, 0.0))
     };
     let all = rows.days.iter().enumerate().map(one);
-    if is_upright {
+    if stage.is_upright() {
         let (width, _) = stage.window.layout.window;
+        // Room around the first one for its ring, which the scroll would cut.
+        let around = 7.0 * brush.grid.dot;
         col()
             .key(DAYS)
-            .w(width - stage.side())
-            .h(TAB + 4.0)
+            .ml(-around)
+            .w(width - stage.side() + around)
+            .h(high + 2.0 * around)
             .scroll_x()
-            .child(row().ml(-8.0).children(all))
+            .child(row().px(around).py(around).gap(8.0).children(all))
     } else {
-        col()
-            .key(DAYS)
-            .scroll(ScrollSpec::default())
-            .child(col().w(RAIL).pb(stage.window.bottom).children(all))
+        col().key(DAYS).scroll(ScrollSpec::default()).child(
+            col()
+                .w(rail(&brush, rows))
+                .pt(8.0)
+                .pl(12.0)
+                .gap(8.0)
+                .pb(stage.window.bottom)
+                .children(all),
+        )
     }
 }
 
@@ -376,13 +407,13 @@ fn entries(rows: &Rc<Rows>, cut: Cut, chosen: Option<EntryId>) -> El {
             },
             move |s: &State, at| {
                 let line = match shown.line(at) {
-                    Line::Day(day) => heading(&shown.days[day], cut),
+                    Line::Day(day) => heading(s, &shown.days[day], cut),
                     Line::Entry(row) => {
                         let one = s.saves.as_ref().map_or_else(el, |saves| match &row.listed {
                             Listed::Entry(entry) => {
                                 one(s, saves, &shown, (row, entry), cut, chosen.as_ref())
                             }
-                            Listed::Unreadable { .. } => unreadable(cut),
+                            Listed::Unreadable { .. } => unreadable(s, cut),
                         });
                         col().w_full().child(one)
                     }
@@ -394,18 +425,22 @@ fn entries(rows: &Rc<Rows>, cut: Cut, chosen: Option<EntryId>) -> El {
         .virtual_row_heights_version(version)
 }
 
+fn words_of(s: &State) -> TextStyle {
+    s.brush(Palette::house()).words()
+}
+
 /// By its rank: its name changes at midnight.
 pub(crate) fn day_key(day: usize) -> String {
     format!("day-{day}")
 }
 
-fn heading((day, _): &(String, usize), cut: Cut) -> El {
+fn heading(s: &State, (day, _): &(String, usize), cut: Cut) -> El {
     row()
         .w_full()
         .px(cut.inside())
         .pb(6.0)
         .items_end()
-        .child(text(day.clone()).font(type_::SAID).color(colour::words()))
+        .child(text(day.clone()).font(words_of(s)).color(colour::words()))
 }
 
 /// What an entry is, and why it was made.
@@ -456,7 +491,13 @@ fn one(
         saves.palette.ground
     };
     let x = cut.list - cut.picture;
-    let picture = picture_of(saves, entry).map(|of| {
+    let picture = picture_of(saves, entry);
+    let end = if picture.is_some() {
+        x + 10.0
+    } else {
+        cut.list - 12.0
+    };
+    let picture = picture.map(|of| {
         let place = Rect::new(x, 0.0, cut.picture, cut.row);
         stage.picture(s, &of, place, &[]).children(stage.ends(
             (cut.picture, cut.row),
@@ -468,32 +509,36 @@ fn one(
     let id = entry.id.clone();
     let words = [kind.to_owned(), cause.clone()].map(|words| {
         text(words)
-            .font(type_::HINT)
+            .font(stage.brush.words())
             .color(colour::words_dim())
             .truncate()
     });
     // A lying phone has less room: the cause is said beside the list.
-    let count = if cut.row < 70.0 { 1 } else { 2 };
+    let count = if stage.window.layout.shape == Shape::Landscape {
+        1
+    } else {
+        2
+    };
+    let key = key_of(&entry.id);
+    let lower = stage.brush.lower(&key);
     let mut line = el()
-        .key(key_of(&entry.id))
+        .key(key.clone())
         .role("button")
         .label(strings::entry_line(&listed.time, kind, &cause))
         .focusable(true)
         .focus_ring(2.0, -2.0, colour::words())
         .w_full()
         .h(cut.row)
-        .press_offset(0.0, 1.0)
-        .on_press(move |s: &mut State, tx: &mut Tx| s.choose_save(&id, tx))
         .children(picture)
         .child(
             col()
-                .absolute(cut.inside(), 0.0)
-                .size(x - cut.inside() + 10.0, cut.row)
+                .absolute(cut.inside(), lower)
+                .size(end - cut.inside(), cut.row)
                 .justify_center()
                 .inert()
                 .child(
                     text(listed.time.clone())
-                        .font(type_::MAIN)
+                        .font(stage.brush.words())
                         .color(colour::words()),
                 )
                 .children(words.into_iter().take(count)),
@@ -501,27 +546,22 @@ fn one(
     if is_chosen {
         line = line.fill(colour::rgb(ground));
     }
-    line
+    pressable(line, key, Rc::new(move |s, tx| s.choose_save(&id, tx)))
 }
 
 /// The time of the chosen entry, what it is, and its buttons.
-fn details(rows: &Rows, listed: &Row, entry: &Entry) -> El {
+fn details(rows: &Rows, listed: &Row, entry: &Entry, brush: &Brush) -> El {
     let (kind, cause) = says(rows, entry);
     col()
         .child(
             text(listed.time.clone())
-                .font(type_::MAIN_WIDE)
+                .font(time_font(brush))
                 .color(colour::words()),
         )
-        .child(
-            text(kind)
-                .font(type_::LINE_SMALL)
-                .color(colour::words())
-                .wrap(),
-        )
+        .child(text(kind).font(brush.words()).color(colour::words()).wrap())
         .child(
             text(cause)
-                .font(type_::LINE_SMALL)
+                .font(brush.words())
                 .color(colour::words_dim())
                 .max_lines(3),
         )
@@ -549,7 +589,7 @@ fn buttons(saves: &Saves, rows: &Rows, of: (&Row, &Entry), brush: Brush, width: 
         })
         .main()
     };
-    let high = brush.grid.whole(HIGH);
+    let high = brush.grid.dots(HIGH);
     // A snapshot is of use to this app only.
     let export = (entry.kind == Kind::Save).then(|| {
         let id = entry.id.clone();
@@ -562,7 +602,7 @@ fn buttons(saves: &Saves, rows: &Rows, of: (&Row, &Entry), brush: Brush, width: 
         brush.button(button.alone(), (high, high), (0.0, 0.0))
     });
     let left = width - export.as_ref().map_or(0.0, |_| high + 10.0);
-    let wide = brush.grid.whole(left);
+    let wide = brush.grid.dots(left);
     row()
         .gap(10.0)
         .child(brush.button(go, (wide, high), (0.0, 0.0)))
@@ -572,24 +612,25 @@ fn buttons(saves: &Saves, rows: &Rows, of: (&Row, &Entry), brush: Brush, width: 
 /// The chosen one, in the list.
 fn open(s: &State, saves: &Saves, rows: &Rows, of: (&Row, &Entry), cut: Cut, stage: &Stage) -> El {
     let (listed, entry) = of;
+    let high = cut.open.unwrap_or_default();
     let width = cut.list * 0.6;
     let x = stage.brush.grid.snap(cut.list - width);
-    let place = Rect::new(x, 0.0, cut.list - x, OPEN);
+    let place = Rect::new(x, 0.0, cut.list - x, high);
     let picture = stage.picture(s, &shown(saves, entry), place, &[End::Left, End::Bottom]);
     el().key(key_of(&entry.id))
         .w_full()
-        .h(cut.open.unwrap_or_default())
+        .h(high + cut.foot)
         .child(picture)
         .child(
             col()
                 .absolute(cut.inside(), 0.0)
-                .size(x - cut.inside() + 6.0, OPEN)
+                .size(x - cut.inside() + 6.0, high)
                 .justify_center()
-                .child(details(rows, listed, entry)),
+                .child(details(rows, listed, entry, &stage.brush)),
         )
         .child(
             buttons(saves, rows, of, stage.brush, cut.list - 2.0 * cut.inside())
-                .absolute(cut.inside(), OPEN + 8.0),
+                .absolute(cut.inside(), high + 8.0),
         )
 }
 
@@ -598,9 +639,23 @@ fn beside(s: &State, saves: &Saves, rows: &Rows, listed: &Row, stage: &Stage, pl
     let Listed::Entry(entry) = &listed.listed else {
         return el();
     };
+    let brush = &stage.brush;
     let right = stage.window.safe[1] + if stage.window.is_wide() { 36.0 } else { 20.0 };
-    let foot = 92.0 + stage.window.under() * 0.5;
-    let high = stage.brush.grid.whole(place.height - foot);
+    let room = place.width - 12.0 - right;
+    let most = brush.wanted(strings::GO_BACK_HERE) + brush.grid.dots(HIGH) + 10.0;
+    let (kind, cause) = says(rows, entry);
+    let measure = |words: &str, width| rune::text::measure(words, &[], brush.words(), width);
+    let words = measure(kind, None).0.max(measure(&cause, None).0);
+    let line = brush.words().line_height;
+    let under = stage.window.under() * 0.5;
+    // The words beside the buttons, or above them.
+    let is_beside = words + 14.0 + most <= room;
+    let foot = if is_beside {
+        f32::max(time_font(brush).line_height + 2.0 * line, HIGH)
+    } else {
+        time_font(brush).line_height + measure(&cause, Some(room)).1 + 6.0 + HIGH
+    };
+    let high = brush.grid.whole(place.height - foot - 8.0 - under);
     let of = shown(saves, entry);
     let picture = stage.picture(
         s,
@@ -608,46 +663,50 @@ fn beside(s: &State, saves: &Saves, rows: &Rows, listed: &Row, stage: &Stage, pl
         Rect::new(0.0, 0.0, place.width, high),
         &[End::Left, End::Bottom],
     );
-    let words = strings::GO_BACK_HERE;
-    let room = place.width - 12.0 - right;
-    let most = stage.brush.wanted(words) + stage.brush.grid.whole(HIGH) + 10.0;
+    let buttons = buttons(saves, rows, (listed, entry), stage.brush, most.min(room));
+    let foot = if is_beside {
+        row()
+            .gap(12.0)
+            .items_center()
+            .justify_between()
+            .child(details(rows, listed, entry, brush).grow(1.0).min_w(0.0))
+            .child(buttons)
+    } else {
+        let time = text(listed.time.clone())
+            .font(time_font(brush))
+            .color(colour::words());
+        let kind = text(kind).font(brush.words()).color(colour::words());
+        let cause = text(cause)
+            .font(brush.words())
+            .color(colour::words_dim())
+            .wrap();
+        col()
+            .child(row().gap(10.0).items_baseline().child(time).child(kind))
+            .child(cause)
+            .child(buttons.mt(6.0))
+    };
     el().key("moment")
         .absolute(place.x, 0.0)
         .size(place.width, place.height)
         .child(picture)
-        .child(
-            row()
-                .absolute(12.0, high + 4.0)
-                .w(room)
-                .gap(12.0)
-                .items_center()
-                .justify_between()
-                .child(details(rows, listed, entry).grow(1.0).min_w(0.0))
-                .child(buttons(
-                    saves,
-                    rows,
-                    (listed, entry),
-                    stage.brush,
-                    most.min(room * 0.62),
-                )),
-        )
+        .child(foot.absolute(12.0, high + 4.0).w(room))
 }
 
 /// It is there, and cannot be used: the core's reason is of no help to a player.
-fn unreadable(cut: Cut) -> El {
+fn unreadable(s: &State, cut: Cut) -> El {
     col()
         .w_full()
         .px(cut.inside())
         .pt(8.0)
         .child(
             text(strings::UNREADABLE_ENTRY)
-                .font(type_::MAIN)
+                .font(words_of(s))
                 .color(colour::words_dim()),
         )
         .child(
             text(strings::UNREADABLE_WHY)
-                .font(type_::HINT)
+                .font(words_of(s))
                 .color(colour::words_dim())
-                .max_lines(4),
+                .max_lines(5),
         )
 }

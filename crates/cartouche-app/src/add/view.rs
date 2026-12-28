@@ -8,9 +8,10 @@ use crate::games::{Adding, Look};
 use crate::home::State;
 use crate::looks::Subject;
 use crate::pages::{Window, edged, steps};
+use crate::palette::SlabColours;
 use crate::server::Step;
 use crate::sprites::Mark;
-use crate::stage::{Scene, Stage, Subjects, line};
+use crate::stage::{Scene, Stage, Subjects};
 use crate::strings;
 use crate::theme::{colour, motion, type_};
 
@@ -28,7 +29,7 @@ pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
             .w_full()
             .mt(14.0)
             .transition(motion::rise())
-            .child(line(wrong, colour::warning()))
+            .child(stage.line(wrong, colour::warning()))
     });
     // Under the address and its button, over the keyboard.
     let page = col()
@@ -62,7 +63,7 @@ pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
     } else {
         Some(
             text(strings::ADD_GAME)
-                .font(type_::LINK)
+                .font(stage.brush.words())
                 .color(colour::words_dim()),
         )
     };
@@ -76,6 +77,7 @@ pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
                 head: Some(head),
                 upright: is_choice.then(|| app.clone()),
                 beside: app,
+                needs: 2.0 * CHOICE * stage.brush.grid.dot + 30.0,
                 words: page,
             },
         )
@@ -83,13 +85,16 @@ pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
         .on_escape(|s: &mut State, tx: &mut Tx| s.back_from_add(tx))
 }
 
+/// How high a way to add a game is, in squares: its name, two lines under it.
+const CHOICE: f32 = 58.0;
+
 fn choice(look: &Look, stage: &Stage) -> El {
     let server = match &look.address {
         Some(address) => strings::signed_in_to(address),
         None => strings::FROM_SERVER_TEXT.to_owned(),
     };
     let grid = stage.brush.grid;
-    let size = (grid.whole(stage.words()), grid.whole(66.0));
+    let size = (grid.dots(stage.words()), CHOICE * grid.dot);
     let one = |button: Button, under: String| {
         let button = Button {
             under: Some(under),
@@ -128,11 +133,11 @@ fn files(adding: Adding, stage: &Stage) -> (&'static str, El) {
                 .child(
                     text(name)
                         .w_full()
-                        .font(type_::LINK)
+                        .font(stage.brush.words())
                         .color(colour::words())
                         .truncate(),
                 )
-                .child(line(strings::not_added(why), colour::words_dim()))
+                .child(stage.line(strings::not_added(why), colour::words_dim()))
         });
         let done = Button::new(
             "files-done",
@@ -145,7 +150,11 @@ fn files(adding: Adding, stage: &Stage) -> (&'static str, El) {
         let page = col()
             .w_full()
             .child(stage.title(strings::REFUSED_FILES))
-            .child(line(strings::added(adding.added), colour::words_dim()).mt(4.0))
+            .child(
+                stage
+                    .line(strings::added(adding.added), colour::words_dim())
+                    .mt(4.0),
+            )
             .child(col().w_full().mt(16.0).gap(12.0).children(refused))
             .child(stage.buttons(vec![done.main()], stage.words()).mt(20.0));
         return ("refused", page);
@@ -159,7 +168,7 @@ fn files(adding: Adding, stage: &Stage) -> (&'static str, El) {
                 .key("adding-name")
                 .w_full()
                 .mt(4.0)
-                .font(type_::LINE)
+                .font(stage.brush.words())
                 .color(colour::words_dim())
                 .truncate(),
         )
@@ -185,16 +194,14 @@ fn server(s: &State, sign_in: &SignIn, stage: &Stage) -> (&'static str, El) {
 }
 
 fn address(s: &State, is_looking: bool, stage: &Stage) -> El {
-    let mid = colour::rgb(stage.brush.palette.mid);
-    let field = edged(stage.window, mid, mid)
-        .press_offset(0.0, 0.0)
+    let field = edged(stage.window, colour::rgb(SlabColours::neutral().base))
         .w_full()
         .h(52.0)
         .mt(14.0)
         .px(14.0)
         .items_center()
         .child(
-            text_input(&s.address, type_::LINE)
+            text_input(&s.address, stage.brush.words())
                 .key(ADDRESS_FIELD)
                 .label(strings::ADDRESS_TITLE)
                 .grow(1.0)
@@ -211,7 +218,7 @@ fn address(s: &State, is_looking: bool, stage: &Stage) -> El {
             .mt(12.0)
             .center()
             .transition(motion::fade())
-            .child(awaited(strings::LOOKING))
+            .child(awaited(strings::LOOKING, stage))
     } else {
         let find = Button::new(
             "find-server",
@@ -224,16 +231,20 @@ fn address(s: &State, is_looking: bool, stage: &Stage) -> El {
     col()
         .w_full()
         .child(stage.title(strings::ADDRESS_TITLE))
-        .child(line(strings::ADDRESS_TEXT, colour::words_dim()).mt(4.0))
+        .child(
+            stage
+                .line(strings::ADDRESS_TEXT, colour::words_dim())
+                .mt(4.0),
+        )
         .child(field)
         .child(go)
 }
 
 /// Words that breathe while something is awaited.
-fn awaited(words: &'static str) -> El {
+fn awaited(words: &'static str, stage: &Stage) -> El {
     text(words)
         .key("awaited")
-        .font(type_::LINE)
+        .font(stage.brush.words())
         .color(colour::words_dim())
         .sequence(Sequence::new(motion::BREATHES).repeating())
 }
@@ -251,7 +262,11 @@ fn not_private(stage: &Stage) -> El {
     col()
         .w_full()
         .child(stage.title(strings::NOT_PRIVATE_TITLE))
-        .child(line(strings::NOT_PRIVATE_TEXT, colour::words_dim()).mt(4.0))
+        .child(
+            stage
+                .line(strings::NOT_PRIVATE_TEXT, colour::words_dim())
+                .mt(4.0),
+        )
         .child(
             stage
                 .buttons(vec![on.main(), change], stage.words())
@@ -284,7 +299,7 @@ fn confirm(code: &str, page: &str, silent: bool, no_browser: bool, stage: &Stage
         .w_full()
         .child(
             text(strings::CODE_TITLE)
-                .font(type_::HEAD)
+                .font(type_::head(stage.window.layout.scale))
                 .color(colour::words()),
         )
         .child(
@@ -296,7 +311,7 @@ fn confirm(code: &str, page: &str, silent: bool, no_browser: bool, stage: &Stage
                 .color(colour::rgb(stage.brush.palette.ink))
                 .selectable(true),
         )
-        .child(line(strings::CODE_TEXT, colour::words_dim()))
+        .child(stage.line(strings::CODE_TEXT, colour::words_dim()))
         .child(stage.buttons(vec![open.main()], stage.words()).mt(20.0));
     if no_browser {
         content = content.child(
@@ -304,10 +319,10 @@ fn confirm(code: &str, page: &str, silent: bool, no_browser: bool, stage: &Stage
                 .w_full()
                 .mt(12.0)
                 .transition(motion::rise())
-                .child(line(strings::no_browser(page), colour::words())),
+                .child(stage.line(strings::no_browser(page), colour::words())),
         );
     }
-    content.child(row().w_full().mt(16.0).child(awaited(waiting)))
+    content.child(row().w_full().mt(16.0).child(awaited(waiting, stage)))
 }
 
 /// The code can no longer be confirmed.

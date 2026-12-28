@@ -15,7 +15,7 @@ use crate::pages::Window;
 use crate::passage::Passage;
 use crate::saves::list::moment;
 use crate::sprites::Mark;
-use crate::stage::{Scene, Stage, Subjects, line};
+use crate::stage::{Scene, Stage, Subjects};
 use crate::strings;
 use crate::theme::{colour, motion, size, type_};
 
@@ -68,7 +68,7 @@ pub(crate) fn play(s: &State, play: &Play, whole: &Window, passage: Option<&Pass
     let has_picture = passage.is_some_and(Passage::has_picture);
     let is_seen = passage.is_none_or(Passage::sees_game);
     if is_seen && !has_picture {
-        screen = screen.fill(colour::rgb(play.palette.ground));
+        screen = screen.fill(colour::rgb(play.palette.around));
     }
     let room = Room {
         window,
@@ -78,6 +78,7 @@ pub(crate) fn play(s: &State, play: &Play, whole: &Window, passage: Option<&Pass
             palette: play.palette,
             sheet: &play.sheet,
             focused: s.focused.as_deref(),
+            presses: &s.presses,
         },
     };
     let stage = Stage {
@@ -158,10 +159,12 @@ pub(crate) fn play(s: &State, play: &Play, whole: &Window, passage: Option<&Pass
         Mode::Offered(offer) => screen.child(offered(s, play, offer, &stage)),
         Mode::Leaving => screen.child(veil(window)),
         Mode::Measuring(measure) => match (measure.says(), measure.case) {
-            (Some(case), _) => screen.child(over(window, instruction(play, case)).inert()),
+            (Some(case), _) => {
+                screen.child(over(window, instruction(play, case, stage.brush)).inert())
+            }
             // What this case is about: a card over the game, the whole time.
             (None, Case::DrawnOver) => {
-                screen.child(over(window, instruction(play, Case::DrawnOver)).inert())
+                screen.child(over(window, instruction(play, Case::DrawnOver, stage.brush)).inert())
             }
             _ => screen,
         },
@@ -285,7 +288,7 @@ fn plate(play: &Play, key: &'static str) -> El {
         .key(key)
         .px(16.0)
         .py(14.0)
-        .fill(colour::rgb(play.palette.ground))
+        .fill(colour::rgb(play.palette.around))
 }
 
 /// The game itself, where nothing better shows what is said.
@@ -300,13 +303,25 @@ fn asks(
     key: &'static str,
     of: Subjects,
     title: &str,
-    words: Vec<El>,
+    words: Vec<(&'static str, String, Color)>,
     buttons: Vec<Button>,
 ) -> El {
+    let wide = stage.words();
+    let high = |words: &str, font| rune::text::measure(words, &[], font, Some(wide)).1;
+    let title_font = type_::title(stage.window.layout.scale);
+    let lines = words
+        .iter()
+        .map(|(_, words, _)| high(words, stage.brush.words()) + 8.0);
+    let needs =
+        high(title, title_font) + lines.sum::<f32>() + 18.0 + buttons.len() as f32 * (HIGH + 12.0);
     let words = col()
         .key("words")
         .child(stage.title(title))
-        .children(words.into_iter().map(|line| line.mt(8.0)))
+        .children(
+            words
+                .into_iter()
+                .map(|(key, words, ink)| stage.line(words, ink).key(key).mt(8.0)),
+        )
         .child(stage.buttons(buttons, stage.words()).mt(18.0));
     stage.scene(
         s,
@@ -315,6 +330,7 @@ fn asks(
             head: None,
             upright: Some(of.clone()),
             beside: of,
+            needs,
             words,
         },
     )
@@ -324,7 +340,11 @@ fn looking(s: &State, play: &Play, stage: &Stage) -> El {
     let without = Button::new(WITHOUT, Mark::Play, strings::START_WITHOUT, |s, tx| {
         s.playing(tx, Play::go_without);
     });
-    let words = line(strings::LOOKING_FOR_SAVE_TEXT, colour::words_dim());
+    let words = (
+        "why",
+        strings::LOOKING_FOR_SAVE_TEXT.into(),
+        colour::words_dim(),
+    );
     let of = game(s, play);
     let title = strings::LOOKING_FOR_SAVE;
     asks(s, stage, "looking", of, title, vec![words], vec![without])
@@ -351,12 +371,16 @@ fn offered(s: &State, play: &Play, offer: &Offer, stage: &Stage) -> El {
     };
     let (day, time) = moment(newer.made);
     let made = strings::made_there(&day, &time, &newer.from);
-    let mut words = vec![line(made, colour::words_dim())];
+    let mut words = vec![("made", made, colour::words_dim())];
     if newer.has_unread {
-        words.push(line(strings::UNREAD_THERE, colour::warning()).key("unread-save"));
+        words.push((
+            "unread-save",
+            strings::UNREAD_THERE.into(),
+            colour::warning(),
+        ));
     }
-    words.push(line(how, colour::words()).key(opens));
-    words.push(line(kept, colour::words_dim()));
+    words.push((opens, how.into(), colour::words()));
+    words.push(("kept", kept.into(), colour::words_dim()));
     let goes = play.asked().is_some();
     let take = if goes {
         strings::GOING_BACK
@@ -393,7 +417,7 @@ fn over_for_good(s: &State, play: &Play, stage: &Stage, title: &str, why: String
             s.playing(tx, Play::leave);
         },
     );
-    let words = line(why, colour::words_dim());
+    let words = ("why", why, colour::words_dim());
     let of = game(s, play);
     asks(
         s,
@@ -406,13 +430,13 @@ fn over_for_good(s: &State, play: &Play, stage: &Stage, title: &str, why: String
     )
 }
 
-fn instruction(play: &Play, case: Case) -> El {
+fn instruction(play: &Play, case: Case, brush: Brush) -> El {
     let words = match case {
         Case::FingerDown => strings::PLAY_MEASURE_FINGER,
         Case::NoTouch => strings::PLAY_MEASURE_NO_TOUCH,
         Case::DrawnOver => strings::PLAY_MEASURE_OVER,
     };
-    plate(play, "instruction").child(text(words).font(type_::ROW).color(colour::words()))
+    plate(play, "instruction").child(text(words).font(brush.words()).color(colour::words()))
 }
 
 /// The three cases side by side, on one screen to capture.
@@ -448,14 +472,14 @@ fn figures(play: &Play, stage: &Stage, done: &[Figures]) -> El {
             .child(
                 text(name)
                     .grow(1.0)
-                    .font(type_::HINT)
+                    .font(stage.brush.words())
                     .color(colour::words_dim()),
             )
             .children(cells.into_iter().map(|cell| {
                 row()
                     .w(column)
                     .justify_end()
-                    .child(text(cell).font(type_::HINT).color(ink))
+                    .child(text(cell).font(stage.brush.words()).color(ink))
             }))
     };
     let heads = strings::PLAY_MEASURE_COLUMNS.map(str::to_owned).into();
@@ -469,7 +493,7 @@ fn figures(play: &Play, stage: &Stage, done: &[Figures]) -> El {
         },
     );
     let brush = stage.brush;
-    let side = (brush.grid.whole(whole), brush.grid.whole(HIGH));
+    let side = (brush.grid.dots(whole), brush.grid.dots(HIGH));
     plate(play, "figures")
         .w(whole + 32.0)
         .child(line(
@@ -483,7 +507,7 @@ fn figures(play: &Play, stage: &Stage, done: &[Figures]) -> El {
         .children(pass.map(|pass| {
             text(strings::play_measure_conditions(pass.hz, pass.real_times))
                 .py(10.0)
-                .font(type_::HINT)
+                .font(stage.brush.words())
                 .color(colour::words_dim())
                 .wrap()
         }))

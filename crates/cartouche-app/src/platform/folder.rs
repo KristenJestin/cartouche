@@ -64,8 +64,6 @@ enum How {
 struct Held {
     /// The new version, whole, waiting to be put in place.
     ready: Option<PathBuf>,
-    /// Where the files of the version that runs were moved.
-    moved: Option<PathBuf>,
 }
 
 /// The folder of a program that the app may replace.
@@ -75,6 +73,12 @@ pub(crate) struct Folder {
     pub start: PathBuf,
     how: How,
     held: Mutex<Held>,
+    /// Where the files of the version that runs were moved. Apart from `held`, which the unpacking
+    /// keeps: a game that starts asks for it.
+    moved: Mutex<Option<PathBuf>>,
+    /// The folder this program was started from: `install.sh` may put another in its place.
+    #[cfg(target_os = "linux")]
+    identity: Option<(u64, u64)>,
     /// Called after each file unpacked and each rename, for the tests to stop there.
     after: Box<dyn Fn() -> io::Result<()> + Send + Sync>,
 }
@@ -133,6 +137,9 @@ impl Folder {
             start,
             how,
             held: Mutex::default(),
+            moved: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            identity: identity(path),
             after: Box::new(|| Ok(())),
         }
     }
@@ -143,7 +150,8 @@ impl Folder {
 
     /// The emulators of the version that runs, once it is no longer in its place.
     pub fn emulators(&self) -> Option<PathBuf> {
-        Some(self.held().moved.as_ref()?.join(CORES))
+        let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(moved.as_ref()?.join(CORES))
     }
 
     /// Unpacks the archive beside the program, and checks that nothing is missing.
@@ -159,7 +167,12 @@ impl Folder {
                 let number = std::process::id() % 1_000_000;
                 self.path.with_file_name(format!("{NEW}.{number:06}"))
             }
-            How::EachEntry => self.path.join(NEW),
+            How::EachEntry => {
+                if is_half_swapped(&self.path) {
+                    put_back(&self.path)?;
+                }
+                self.path.join(NEW)
+            }
         };
         remove(&new)?;
         fs::create_dir(&new)?;
@@ -186,7 +199,7 @@ impl Folder {
         };
         match moved {
             Ok(moved) => {
-                held.moved = Some(moved);
+                *self.moved.lock().unwrap_or_else(PoisonError::into_inner) = Some(moved);
                 Ok(())
             }
             Err(error) => {
@@ -202,6 +215,9 @@ impl Folder {
     fn exchange(&self, new: &Path) -> io::Result<PathBuf> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
 
+        if self.identity.is_none() || identity(&self.path) != self.identity {
+            return Err(io::Error::other("another version was installed meanwhile"));
+        }
         renameat_with(CWD, new, CWD, &self.path, RenameFlags::EXCHANGE)?;
         // The new version is in place: from here on nothing is a failure.
         let _ = (self.after)();
@@ -288,8 +304,7 @@ pub(crate) fn settle(program: &Path) -> Program {
     let place = folder.join(program_name());
     let old_program = folder.join(old_program_name());
     let is_old = program == old_program;
-    let is_stopped = folder.join(OLD).is_dir() && !old_program.exists();
-    if is_stopped || (is_old && !place.exists()) {
+    if is_half_swapped(folder) || (is_old && !place.exists()) {
         if let Err(error) = put_back(folder) {
             eprintln!("the update that was stopped could not be undone: {error}");
         }
@@ -308,6 +323,12 @@ pub(crate) fn settle(program: &Path) -> Program {
         },
         path: program.to_owned(),
     }
+}
+
+/// Whether a swap did not reach its end (Windows): the program is the last to move, and the last
+/// removed.
+fn is_half_swapped(folder: &Path) -> bool {
+    folder.join(OLD).is_dir() && !folder.join(old_program_name()).exists()
 }
 
 /// Undoes a swap that did not reach its end. It may itself be stopped anywhere, and done again.
@@ -332,6 +353,11 @@ fn forget(folder: &Path) -> io::Result<bool> {
     let old_program = folder.join(old_program_name());
     if is_running(&old_program) {
         return Ok(false);
+    }
+    if is_half_swapped(folder) {
+        // These emulators are the only ones.
+        put_back(folder)?;
+        return Ok(true);
     }
     // In this order: its emulators without its program are a swap that did not reach its end.
     remove(&folder.join(OLD))?;
@@ -413,6 +439,14 @@ fn is_stale(path: &Path) -> bool {
         let age = SystemTime::now().duration_since(at);
         age.is_ok_and(|age| age > STALE)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn identity(folder: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let found = fs::symlink_metadata(folder).ok()?;
+    Some((found.dev(), found.ino()))
 }
 
 /// What was made in it is there after a power cut. Windows opens no folder, and needs none of it.

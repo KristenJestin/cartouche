@@ -354,6 +354,66 @@ fn a_swap_that_fails_puts_the_version_before_back() {
 }
 
 /// A panic stands for the end of the program: nothing after it runs.
+/// A swap failed on Windows, then so did putting things back: the emulators are only among the old.
+#[test]
+fn trying_again_after_a_swap_that_could_not_be_undone_loses_no_emulator() {
+    for clicks in [true, false] {
+        let computer = Computer::new(How::EachEntry, "0.1.0");
+        let folder = computer.folder().unwrap();
+        let old = computer.path().join(OLD);
+        fs::create_dir(&old).unwrap();
+        fs::rename(computer.path().join(CORES), old.join(CORES)).unwrap();
+        if clicks {
+            folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+            folder.swap().unwrap();
+            assert_eq!(computer.starts(), "0.2.0");
+        } else {
+            folder.forget_the_version_before();
+            assert_eq!(computer.starts(), "0.1.0");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_version_put_there_since_by_install_sh_is_not_replaced() {
+    let computer = Computer::new(How::Exchange, "0.1.0");
+    let folder = computer.folder().unwrap();
+    folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    // As install.sh does.
+    let other = Computer::new(How::Exchange, "0.3.0");
+    fs::rename(computer.path(), computer.root().join("before")).unwrap();
+    fs::rename(other.path(), computer.path()).unwrap();
+    assert!(folder.swap().is_err());
+    assert_eq!(computer.starts(), "0.3.0");
+    assert_eq!(computer.leftovers(), Vec::<OsString>::new());
+}
+
+#[test]
+fn a_game_does_not_wait_for_the_unpacking() {
+    let computer = Computer::new(How::EachEntry, "0.1.0");
+    let mut folder = computer.folder().unwrap();
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    let (unpacks, is_unpacking) = std::sync::mpsc::channel();
+    let waits = Mutex::new(waits);
+    folder.after = Box::new(move || {
+        let _ = unpacks.send(());
+        let _ = waits.lock().unwrap().recv();
+        Ok(())
+    });
+    let archive = computer.archive(&files("0.2.0"));
+    std::thread::scope(|scope| {
+        scope.spawn(|| folder.prepare(&archive).unwrap());
+        is_unpacking.recv().unwrap();
+        let (says, said) = std::sync::mpsc::channel();
+        let asked = &folder;
+        scope.spawn(move || says.send(asked.emulators()));
+        let answer = said.recv_timeout(Duration::from_secs(5));
+        drop(goes_on);
+        assert_eq!(answer, Ok(None));
+    });
+}
+
 #[test]
 fn stopped_anywhere_in_the_swap_a_whole_version_still_starts() {
     for &how in HOWS {

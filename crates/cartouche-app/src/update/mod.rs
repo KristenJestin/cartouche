@@ -371,7 +371,13 @@ impl Updates {
                 shown = percent;
                 self.set_step(Step::Downloading(release.version, percent));
             }
-        })
+        })?;
+        // Another copy of the app may have written there at the same time.
+        if releases::is_whole(release, &file) {
+            Ok(())
+        } else {
+            Err("the file changed once it was here".to_owned())
+        }
     }
 
     fn hand_over(&self) {

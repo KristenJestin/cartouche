@@ -3,6 +3,7 @@
 
 mod gamepad;
 mod moved;
+mod placing;
 mod saves;
 mod sharing;
 

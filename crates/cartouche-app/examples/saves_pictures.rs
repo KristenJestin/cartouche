@@ -163,6 +163,7 @@ fn main() {
     screen.click("reset-game");
     screen.draw("reset");
     screen.click("cancel-reset");
+    screen.back();
     screen.click("snapshot");
     screen.draw("snapshot-kept");
     screen.click("saves-in-game");

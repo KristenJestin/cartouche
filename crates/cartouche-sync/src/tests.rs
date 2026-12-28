@@ -884,6 +884,19 @@ fn the_newest_save_of_the_server_is_offered_when_it_is_later() {
     assert_eq!(newer(&device), None);
 }
 
+/// The file is written, and its entry is not yet: other saves are coming meanwhile.
+#[test]
+fn a_save_the_game_is_just_making_is_later_than_those_of_the_server() {
+    let (server, device) = (Server::default(), Device::new());
+    server.has("new.sav", 30, &save(3));
+    device.shares(&server);
+    device.plays(30, &save(3));
+    let sync = device.sync();
+    assert_eq!(sync.newer().unwrap(), None);
+    device.put("game.sav", 40, &save(4));
+    assert_eq!(sync.newer().unwrap(), None);
+}
+
 // The first use.
 
 /// Weeks of play elsewhere, and a game that wrote a save by itself when it was opened here.

@@ -26,6 +26,10 @@ use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 use crate::update::{Step, Updates, Version, Way};
 
+/// What is said at the top of the home, and the button of its last line.
+pub(crate) const BAND: &str = "band-lines";
+pub(crate) const INSTALL: &str = "update-install";
+
 /// What the parts of the screen need to know of the window.
 pub(crate) struct Window {
     pub layout: Layout,
@@ -221,7 +225,10 @@ fn page(
                     .pin(None, None, Some(24.0), Some(84.0))
                     .w(inside)
                     .items_end()
-                    .child(name(&next.title, inside, &[(42.0, 3), (32.0, 4)], true))
+                    .child(
+                        name(&next.title, inside, &[(31.0, 3), (25.0, 4)], window)
+                            .align(Align::End),
+                    )
                     .children(place.map(|place| {
                         text(place)
                             .mt(8.0)
@@ -266,8 +273,8 @@ fn words(
             name(
                 &game.title,
                 room,
-                &[(82.0, 2), (72.0, 2), (62.0, 3), (52.0, 3), (44.0, 4)],
-                false,
+                &[(62.0, 2), (56.0, 2), (50.0, 3), (44.0, 3), (37.0, 4)],
+                window,
             ),
             type_::LINE,
             (10.0, 18.0),
@@ -276,8 +283,8 @@ fn words(
             name(
                 &game.title,
                 (width * 0.35).min(room),
-                &[(74.0, 2), (60.0, 2), (48.0, 2), (40.0, 3), (34.0, 4)],
-                false,
+                &[(56.0, 2), (50.0, 2), (44.0, 2), (37.0, 3), (31.0, 4)],
+                window,
             ),
             type_::LINE,
             (8.0, 14.0),
@@ -287,13 +294,13 @@ fn words(
                 &game.title,
                 (width * 0.33).min(room),
                 &[
-                    (of(176.0), 2),
                     (of(150.0), 2),
-                    (of(120.0), 2),
-                    (of(100.0), 3),
-                    (of(80.0), 4),
+                    (of(131.0), 2),
+                    (of(112.0), 2),
+                    (of(93.0), 3),
+                    (of(75.0), 4),
                 ],
-                false,
+                window,
             ),
             type_::LINE_WIDE,
             (of(26.0), of(30.0)),
@@ -302,14 +309,19 @@ fn words(
             name(
                 &game.title,
                 (width * 0.24).min(room),
-                &[(of(120.0), 2), (of(100.0), 2), (of(80.0), 3)],
-                false,
+                &[(of(93.0), 2), (of(75.0), 2), (of(56.0), 3)],
+                window,
             ),
             type_::LINE,
             (of(16.0), of(20.0)),
         ),
         (_, true) => (
-            name(&game.title, room, &[(46.0, 1), (40.0, 1), (34.0, 2)], false),
+            name(
+                &game.title,
+                room,
+                &[(37.0, 1), (31.0, 1), (25.0, 2)],
+                window,
+            ),
             type_::LINE_SMALL,
             (0.0, 14.0),
         ),
@@ -697,13 +709,15 @@ fn progress(percent: u64, width: f32, palette: &Palette, window: &Window) -> El 
 
 /// The name of a game, as large as `sizes` allow in so many lines, which are made of about the same
 /// length. The last size is taken whatever the name.
-fn name(title: &str, width: f32, sizes: &[(f32, usize)], at_right: bool) -> El {
+fn name(title: &str, width: f32, sizes: &[(f32, usize)], window: &Window) -> El {
+    let scale = window.layout.scale;
     let lines = |size: f32, width: f32| {
-        let font = type_::name(size);
+        let font = type_::name(size, scale);
         let (_, height) = rune::text::measure(title, &[], font, Some(width));
         (height / font.line_height).round() as usize
     };
-    let longest = |size: f32| rune::text::measure(title, &[], type_::name(size), Some(0.0)).0;
+    let longest =
+        |size: f32| rune::text::measure(title, &[], type_::name(size, scale), Some(0.0)).0;
     let suits =
         |(size, most): &&(f32, usize)| longest(*size) <= width && lines(*size, width) <= *most;
     let (size, most) = *sizes.iter().find(suits).unwrap_or(&sizes[sizes.len() - 1]);
@@ -718,16 +732,11 @@ fn name(title: &str, width: f32, sizes: &[(f32, usize)], at_right: bool) -> El {
             wide = middle;
         }
     }
-    let name = text(title)
+    text(title)
         .w(wide.ceil())
-        .font(type_::name(size))
+        .font(type_::name(size, scale))
         .color(colour::words())
-        .max_lines(most);
-    if at_right {
-        name.align(Align::End)
-    } else {
-        name
-    }
+        .max_lines(most)
 }
 
 /// A box whose corners lack a pixel, larger than those of the screen.
@@ -921,7 +930,7 @@ impl Tiles {
                 text(&game.title)
                     .key("name")
                     .pin(Some(8.0), None, Some(4.0), Some(7.0))
-                    .font(type_::TILE)
+                    .font(type_::name(19.0, self.layout.scale))
                     .color(colour::words())
                     .max_lines(3),
             )
@@ -952,7 +961,7 @@ pub(crate) fn all(s: &State, window: &Window) -> El {
                 .grow(1.0)
                 .font(rune::tok::TextStyle {
                     line_height: 44.0,
-                    ..type_::name(38.0)
+                    ..type_::name(37.0, window.layout.scale)
                 })
                 .color(colour::words()),
         )
@@ -1075,9 +1084,9 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
     let room =
         (width - left - 22.0 - window.safe[1]).min(if window.is_wide() { 760.0 } else { 560.0 });
     let sizes: &[_] = match window.layout.shape {
-        Shape::Portrait => &[(82.0, 2), (62.0, 3)],
-        Shape::Landscape => &[(74.0, 1), (54.0, 2)],
-        Shape::Wide => &[(150.0, 2), (120.0, 2), (90.0, 3)],
+        Shape::Portrait => &[(62.0, 2), (50.0, 3)],
+        Shape::Landscape => &[(56.0, 1), (44.0, 2)],
+        Shape::Wide => &[(112.0, 2), (93.0, 2), (75.0, 3)],
     };
     // As the buttons of a game on the same window.
     let (line, high, side, font, large) = if window.is_wide() && width >= 1400.0 {
@@ -1104,7 +1113,7 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
         .key("words")
         .items_start()
         .pin(Some(left), None, None, Some(window.under()))
-        .child(name(said.title, room, sizes, false))
+        .child(name(said.title, room, sizes, window))
         .child(
             text(said.words)
                 .mt(10.0)
@@ -1225,7 +1234,7 @@ fn band(s: &State, window: &Window, palette: &Palette, width: f32) -> Option<El>
             )
             .child(
                 col()
-                    .key("band-lines")
+                    .key(BAND)
                     .absolute(window.left(), window.safe[0].max(6.0))
                     .w(room)
                     .children(lines.into_iter().map(|line| line.row)),
@@ -1369,7 +1378,7 @@ fn update_line(updates: &Updates, room: f32) -> Option<Line> {
     let (action, width) = action
         .map(|name| {
             let updates = updates.clone();
-            let (act, width) = act("update-install", name);
+            let (act, width) = act(INSTALL, name);
             let act =
                 act.on_press(
                     move |_: &mut State, tx: &mut Tx| match (&step, updates.way()) {
@@ -1449,7 +1458,7 @@ pub(crate) fn drop_here(window: &Window) -> El {
         .transition(motion::fade())
         .child(
             text(strings::DROP_HERE)
-                .font(type_::name(62.0))
+                .font(type_::name(50.0, window.layout.scale))
                 .color(colour::words()),
         )
 }

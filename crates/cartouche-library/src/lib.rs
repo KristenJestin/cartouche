@@ -21,6 +21,7 @@ mod rom;
 mod source;
 mod vault;
 
+pub use disk::write_atomic;
 pub use download::{Download, Progress};
 pub use error::Error;
 pub use files::Files;

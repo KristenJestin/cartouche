@@ -21,14 +21,16 @@ use crate::games::Games;
 use crate::invented;
 use crate::layout::{GRID_FROM, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
-use crate::looks::Looks;
+use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
+use crate::pages;
+use crate::palette::Palette;
 use crate::play::{self, Machine, Mode, Play, Start, Then};
 use crate::saves::Saves;
 use crate::sharing::Share;
 use crate::strings;
 use crate::theme::motion;
-use crate::update::Updates;
+use crate::update::{Step, Updates};
 
 /// The scrolling lists, by their name on the screen.
 pub(crate) const HOME: &str = "home";
@@ -341,13 +343,19 @@ impl State {
         if self.is_covered() {
             return;
         }
+        if let Screen::Play(play) = &self.screen
+            && matches!(play.mode, Mode::Placing)
+        {
+            tx.focus_when_shown(play.chosen_placement(), self.controls.by_pad);
+            return;
+        }
         // The keyboard goes where it is of use.
         let key = if runs {
             play::view::PLAY
         } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::AskingReset))
         {
             // A second press by mistake changes nothing.
-            play::view::CANCEL_RESET
+            play::menu::CANCEL_RESET
         } else if matches!(&self.screen, Screen::Play(play) if play.stopped().is_some()) {
             play::view::BACK_TO_GAMES
         } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Offered(_)))
@@ -355,8 +363,10 @@ impl State {
             play::view::TAKE
         } else if matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Looking)) {
             play::view::WITHOUT
+        } else if let Screen::Play(play) = &self.screen {
+            play.back_on
         } else {
-            play::view::RESUME
+            play::menu::RESUME
         };
         tx.focus_when_shown(key, self.controls.by_pad && !runs);
     }
@@ -484,7 +494,7 @@ impl State {
     /// Nothing is being read any more: what is on the screen will stay as it is.
     pub(crate) fn is_settled(&self) -> bool {
         // These wait for the player, and have no cover.
-        if matches!(self.screen, Screen::Add(_)) || self.unreadable().is_some() {
+        if matches!(self.screen, Screen::Add(_) | Screen::Play(_)) || self.unreadable().is_some() {
             return true;
         }
         if let Some(saves) = &self.saves {
@@ -567,16 +577,28 @@ impl State {
                 }
             }
             (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
+                let palette = self.palette_of(game);
                 let share = self.share_of(key);
                 self.open_game(file.clone(), share, tx);
                 self.played_key = key;
                 if let Screen::Play(play) = &mut self.screen {
                     play.set_title(&game.title);
+                    play.set_palette(palette);
                 }
             }
             // An invented game.
             _ => self.say(strings::NO_PLAY_YET, tx),
         }
+    }
+
+    /// The colours a game is shown with.
+    pub(crate) fn palette_of(&self, game: &Game) -> Palette {
+        let subject = Subject::of(game);
+        let known = self
+            .looks
+            .as_ref()
+            .and_then(|looks| looks.palette(&subject));
+        known.unwrap_or_else(|| subject.first_palette())
     }
 
     /// How the saves of a game of the library are shared.
@@ -633,14 +655,32 @@ impl State {
             return false;
         }
         let page = page_key(self.page);
+        // The line at the top is above the first button of every page.
+        let at_top = tx.focus_within(pages::BAND);
         match key.key {
             Key::Left => self.turn_page(-1, tx),
             Key::Right => self.turn_page(1, tx),
+            Key::Up if at_top || tx.focused() == Some("resume") => {
+                tx.focus_previous_in(pages::BAND, true);
+            }
             Key::Up => tx.focus_previous_in(page, true),
+            Key::Down if at_top && !self.is_last_of_band(tx) => {
+                tx.focus_next_in(pages::BAND, true);
+            }
             Key::Down => tx.focus_next_in(page, true),
             _ => return false,
         }
         true
+    }
+
+    /// Whether nothing is under the button of the line at the top that has the focus.
+    fn is_last_of_band(&self, tx: &Tx) -> bool {
+        let step = self.updates.as_ref().map(Updates::step);
+        let has_update = matches!(
+            step,
+            Some(Step::Offered(_) | Step::Ready(_) | Step::Failed(_))
+        );
+        !has_update || tx.focused() == Some(pages::INSTALL)
     }
 
     /// A button of a gamepad, by what it is on the console. Returns whether the home took it.

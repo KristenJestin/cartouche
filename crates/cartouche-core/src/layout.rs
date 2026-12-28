@@ -5,7 +5,7 @@
 //! layouts only changes the drawing.
 
 mod fingers;
-mod standard;
+mod ready;
 
 pub use fingers::{Fingers, Held, Tap};
 
@@ -109,6 +109,51 @@ impl Rect {
     }
 }
 
+/// The ready-made placements of the touch buttons. Each is for one console held one way: see
+/// [`Placement::ready`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Placement {
+    /// What a player who chose nothing gets.
+    #[default]
+    Standard,
+    /// The second screen larger, the main one less high.
+    Balanced,
+    /// The two screens at the same size.
+    SideBySide,
+    /// The game takes the whole height, its buttons what is left.
+    FullHeight,
+    /// The second screen almost as wide as the main one, for a game played by touch.
+    Stylus,
+    /// Everything right under the game, for a phone held by its middle.
+    Higher,
+}
+
+impl Placement {
+    /// Those the player can choose from, the standard one first.
+    pub fn ready(console: Console, hold: Hold) -> &'static [Placement] {
+        use Placement::*;
+        match (console, hold) {
+            (Console::Ds, Hold::Landscape) => &[Standard, Balanced, SideBySide],
+            (Console::Ds, Hold::Portrait) => &[Standard, Stylus],
+            (Console::Gba, Hold::Landscape) => &[Standard, FullHeight],
+            (Console::Gba, Hold::Portrait) => &[Standard, Higher],
+            (_, Hold::HandsOff) => &[Standard],
+        }
+    }
+
+    /// What a choice is written as.
+    pub fn id(self) -> &'static str {
+        match self {
+            Placement::Standard => "standard",
+            Placement::Balanced => "balanced",
+            Placement::SideBySide => "side-by-side",
+            Placement::FullHeight => "full-height",
+            Placement::Stylus => "stylus",
+            Placement::Higher => "higher",
+        }
+    }
+}
+
 /// A part on the canvas.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placed {
@@ -125,6 +170,9 @@ pub struct Layout {
     pub banner: Option<f32>,
     /// The size the places were drawn for, in points.
     pub canvas: (f32, f32),
+    /// What the canvas leaves empty at its left and at its right. A camera may be there: the canvas
+    /// goes under it, and nothing moves when the phone is turned the other way.
+    pub ends: f32,
     /// What comes last is above the others.
     pub parts: Vec<Placed>,
 }
@@ -133,12 +181,29 @@ pub struct Layout {
 const BANNER_MOST: f32 = 0.6;
 
 impl Layout {
-    /// The layout a player who changed nothing gets, in an area of this size.
-    pub fn standard(console: Console, hold: Hold, area: (f32, f32)) -> Layout {
-        standard::layout(console, hold, area)
+    /// A ready-made layout, in an area of about this size. One that is not for this console held
+    /// this way is the standard one.
+    pub fn ready(console: Console, hold: Hold, placement: Placement, area: (f32, f32)) -> Layout {
+        ready::layout(console, hold, placement, area)
     }
 
-    /// Puts the layout in `area`: the screen without what the camera and the system's bars cover.
+    /// What to [`Layout::fit`] in, in a window where the system covers the top, the right, the
+    /// bottom and the left.
+    pub fn area(&self, window: (f32, f32), covered: [f32; 4]) -> Rect {
+        let [top, right, bottom, left] = covered;
+        let height = (window.1 - top - bottom).max(1.0);
+        if self.ends == 0.0 {
+            return Rect::new(left, top, (window.0 - left - right).max(1.0), height);
+        }
+        let deep = left.max(right);
+        // As large as the whole glass allows, and what is between its ends beside the camera.
+        let between = (window.0 - 2.0 * deep) / (self.canvas.0 - 2.0 * self.ends);
+        let scale = self.scale((window.0, height)).min(between).max(0.0);
+        let more = (deep - self.ends * scale).max(0.0);
+        Rect::new(more, top, (window.0 - 2.0 * more).max(1.0), height)
+    }
+
+    /// Puts the layout in an area of the screen: see [`Layout::area`].
     pub fn fit(&self, area: Rect) -> Fitted {
         let mut parts = Vec::with_capacity(self.parts.len() + 1);
         let mut rest = area;

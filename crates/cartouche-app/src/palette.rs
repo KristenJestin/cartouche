@@ -34,6 +34,28 @@ pub struct LetterColours {
     pub lip: Rgb,
 }
 
+/// A button drawn in pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct KeyColours {
+    pub face: Rgb,
+    /// The line of light at its top, then what is seen of its side.
+    pub edge: Rgb,
+    pub lip: Rgb,
+    pub ink: Rgb,
+}
+
+/// The buttons over the ground of a game, from the one that is seen first to the one that is not
+/// looked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Keys {
+    pub light: KeyColours,
+    pub mid: KeyColours,
+    pub low: KeyColours,
+    pub dim: KeyColours,
+    /// The face of one that is held, and the dots around it.
+    pub held: Rgb,
+}
+
 /// WCAG's: 4.5 for words, 3 for a drawing.
 const WORDS: f32 = 4.5;
 /// Hues told apart in a cover, of 15 degrees each.
@@ -110,6 +132,41 @@ impl Palette {
             }),
             hue,
             strength,
+        }
+    }
+
+    pub fn keys(&self) -> Keys {
+        let k = 0.4 + 0.6 * self.strength;
+        let colour = |lightness, chroma: f32| oklch(lightness, chroma * k, self.hue);
+        let key = |face: Rgb, edge, lip| KeyColours {
+            face,
+            edge: colour(edge, 0.11),
+            lip: colour(lip, 0.07),
+            ink: TEXT,
+        };
+        let read = |from, chroma: f32| {
+            until(from, -0.01, chroma * k, self.hue, |face| {
+                contrast(face, TEXT) >= WORDS
+            })
+        };
+        Keys {
+            light: KeyColours {
+                face: self.ink,
+                edge: [255; 3],
+                lip: colour(0.67, 0.07),
+                ink: self.ground,
+            },
+            // Its one letter is large.
+            mid: key(
+                until(0.6, -0.01, 0.12 * k, self.hue, |face| {
+                    contrast(face, TEXT) >= 3.3
+                }),
+                0.77,
+                0.41,
+            ),
+            low: key(read(0.44, 0.115), 0.61, 0.28),
+            dim: key(read(0.31, 0.085), 0.51, 0.16),
+            held: colour(0.83, 0.08),
         }
     }
 
@@ -217,6 +274,20 @@ mod tests {
             let read = contrast(a, b);
             assert!(read >= least, "{name} of {of}: {read}");
         }
+        let keys = palette.keys();
+        for (name, key, least) in [
+            ("A", keys.light, 7.0),
+            ("B", keys.mid, 3.0),
+            ("L", keys.low, WORDS),
+            ("the menu", keys.dim, WORDS),
+        ] {
+            let read = contrast(key.face, key.ink);
+            assert!(read >= least, "{name} of {of}: {read}");
+            // It stands out by its light, and by its side.
+            assert!(contrast(key.edge, key.lip) >= 2.0, "{name} of {of}");
+        }
+        let read = contrast(keys.held, ground);
+        assert!(read >= WORDS, "a held button of {of}: {read}");
         let letter = palette.letter();
         for part in [letter.light, letter.shade, letter.edge] {
             assert!(contrast(part, letter.field) >= 2.0, "the letter of {of}");

@@ -384,6 +384,13 @@ impl Sync {
         let entries = self.entries();
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
         let current = current.as_ref().and_then(find);
+        if current.is_none() && self.timeline.has_save()? {
+            // The game is just making it: its entry comes, and all this is looked at again.
+            return Ok(News {
+                found: Vec::new(),
+                current: None,
+            });
+        }
         let last = entries.iter().rev().find(|entry| entry.from.is_none());
 
         let state = lock(&self.state);

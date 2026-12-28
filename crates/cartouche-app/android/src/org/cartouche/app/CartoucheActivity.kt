@@ -17,6 +17,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import dev.rune.RuneActivity
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -64,7 +65,8 @@ class CartoucheActivity : RuneActivity() {
 
 /** Hands a downloaded APK to Android's own installer, and shows its confirmation screen if it has one. */
 object Updates {
-    private const val STATUS = "org.cartouche.app.INSTALL_STATUS"
+    /** Another name at each launch: before Android 13 any app could send it, if it knew it. */
+    private val STATUS = "org.cartouche.app.INSTALL_STATUS." + UUID.randomUUID()
 
     /** The request to show notifications, and the file that remembers it was made. */
     const val NOTIFICATIONS = 60
@@ -73,7 +75,7 @@ object Updates {
     /** A session is at 0.8 once Android has the whole file, and at 0.9 once it installs it. */
     private const val ACCEPTED = 0.85f
 
-    /** How many seconds an installation may take before it is given up. */
+    /** How many seconds an installation may take before Android is asked to give it up. */
     private const val LOOKS = 60
 
     private lateinit var context: Context
@@ -119,12 +121,14 @@ object Updates {
             if (asked && id == current) {
                 val installer = context.packageManager.packageInstaller
                 val progress = installer.getSessionInfo(id)?.progress ?: 0f
-                if (progress > ACCEPTED && looks > 1) {
-                    look(id, looks - 1)
-                } else {
+                val accepted = progress > ACCEPTED
+                // Android 12 says so too of a screen the player left. An installation that really
+                // goes on does not hear this, and nothing may start before it ends: only a session
+                // that is gone is over. Later versions never say it too early.
+                if (!accepted || looks <= 1 && Build.VERSION.SDK_INT < 33) {
                     runCatching { installer.abandonSession(id) }
-                    over(failed = false)
                 }
+                if (accepted) look(id, maxOf(looks - 1, 1)) else over(failed = false)
             }
         }, 1000)
     }
@@ -231,7 +235,7 @@ object Updates {
     private val status = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             // An earlier try, abandoned.
-            if (intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != current) return
+            if (current == -1 || intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1) != current) return
             when (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)) {
                 PackageInstaller.STATUS_PENDING_USER_ACTION -> {
                     @Suppress("DEPRECATION")

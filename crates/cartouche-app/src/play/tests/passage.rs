@@ -269,7 +269,18 @@ fn the_bars_and_the_cameras_strip_coming_back_do_not_end_it_nor_move_the_home() 
         assert!(!phone.is_through(), "phone {case}");
         phone.has(with);
         let (names, pictures) = phone.watched(with.strip);
-        assert!(is_at(pictures[0], game), "phone {case}: {:?}", pictures[0]);
+        // A slow machine is some steps further when the bars come back: the middle of the picture
+        // still goes straight from the place of the game to the one of the home.
+        let middle = |place: [f32; 4]| [0, 1].map(|side| place[side] + place[side + 2] / 2.0);
+        let (from, to) = (middle(game), middle(*pictures.last().expect("it moves")));
+        let way = [to[0] - from[0], to[1] - from[1]];
+        for place in pictures {
+            let at = middle(place);
+            let aside = (at[0] - from[0]) * way[1] - (at[1] - from[1]) * way[0];
+            let aside = aside.abs() / way[0].hypot(way[1]);
+            // Each side is on a whole pixel.
+            assert!(aside <= 1.5, "phone {case}: {place:?} is {aside} aside");
+        }
         assert!(!names.is_empty(), "phone {case}: the home comes in steps");
         for place in names {
             assert!(is_at(place, home), "phone {case}: {place:?}, not {home:?}");

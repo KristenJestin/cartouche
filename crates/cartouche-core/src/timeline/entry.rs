@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -226,15 +226,17 @@ pub(super) fn encode(
     Ok(zip.finish().map_err(io::Error::other)?.into_inner())
 }
 
-type Zip = ZipArchive<File>;
-
-fn open(path: &Path) -> Result<Zip, String> {
+fn open(path: &Path) -> Result<ZipArchive<File>, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     ZipArchive::new(file).map_err(|e| e.to_string())
 }
 
 /// No more than `limit` bytes of `name`: a damaged file announces any size.
-fn read(zip: &mut Zip, name: &str, limit: u64) -> Result<Vec<u8>, String> {
+fn read<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     let file = zip.by_name(name).map_err(|e| format!("{name}: {e}"))?;
     let mut bytes = Vec::new();
     file.take(limit)
@@ -245,7 +247,15 @@ fn read(zip: &mut Zip, name: &str, limit: u64) -> Result<Vec<u8>, String> {
 
 /// Everything about the entry at `path` but its content, or why it cannot be read.
 pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
-    let header = read(&mut open(path)?, HEADER, 1 << 16)?;
+    describe(&mut open(path)?, path, order)
+}
+
+fn describe<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    path: &Path,
+    order: u64,
+) -> Result<Entry, String> {
+    let header = read(zip, HEADER, 1 << 16)?;
     let header = String::from_utf8(header).map_err(|_| "it does not say what it is")?;
     let mut lines = header.lines();
     if lines.next() != Some(FIRST_LINE) {
@@ -309,11 +319,28 @@ pub(super) fn decode(path: &Path, order: u64) -> Result<Entry, String> {
     })
 }
 
+/// The entry of another device in the bytes of its file: what it is, its content and its picture.
+pub(super) fn unpack(file: &[u8], largest: u64) -> Result<(Entry, Vec<u8>, Vec<Picture>), String> {
+    let mut zip = ZipArchive::new(Cursor::new(file)).map_err(|e| e.to_string())?;
+    let entry = describe(&mut zip, Path::new(""), 0)?;
+    if entry.size > largest {
+        return Err("it is larger than any snapshot".into());
+    }
+    let content = entry.content_in(&mut zip)?;
+    // Without its picture it is still the same moment.
+    let pictures = entry.picture_in(&mut zip).unwrap_or_default();
+    Ok((entry, content, pictures))
+}
+
 impl Entry {
     /// The save, or the emulator's bytes, checked.
     pub(super) fn content(&self) -> Result<Vec<u8>, String> {
+        self.content_in(&mut open(&self.path)?)
+    }
+
+    fn content_in<R: Read + Seek>(&self, zip: &mut ZipArchive<R>) -> Result<Vec<u8>, String> {
         let name = file_of(self.kind);
-        let bytes = read(&mut open(&self.path)?, name, self.size.saturating_add(1))?;
+        let bytes = read(zip, name, self.size.saturating_add(1))?;
         if bytes.len() as u64 != self.size || sha256(&bytes) != self.sha256 {
             return Err("its content is not what was written".into());
         }
@@ -330,12 +357,15 @@ impl Entry {
     }
 
     pub(super) fn picture(&self) -> Result<Vec<Picture>, String> {
-        let mut zip = open(&self.path)?;
+        self.picture_in(&mut open(&self.path)?)
+    }
+
+    fn picture_in<R: Read + Seek>(&self, zip: &mut ZipArchive<R>) -> Result<Vec<Picture>, String> {
         let screens = self.screens.iter().enumerate();
         screens
             .map(|(n, &(width, height))| {
                 let size = u64::from(width) * u64::from(height) * 4;
-                let rgba = read(&mut zip, &screen_file(n), size.saturating_add(1))?;
+                let rgba = read(zip, &screen_file(n), size.saturating_add(1))?;
                 if rgba.len() as u64 != size {
                     return Err("its picture is not whole".into());
                 }

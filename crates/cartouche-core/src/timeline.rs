@@ -34,6 +34,9 @@
 //!   ([`cartouche_emu::replace_save`]), which also drops the unsettled one that would otherwise
 //!   come back. It does so once the game is loaded and before it runs, so that a game that does not
 //!   start leaves its save as it was;
+//! - a snapshot made elsewhere brings a save this device may not play with yet: the timeline puts it
+//!   in place first, as for going back to that save. The game's own files are then never behind the
+//!   moment that is played;
 //! - `.kept-N` changes hands: the emulation makes one and forgets it, the timeline removes it once
 //!   an entry that reads back well holds the same bytes, and no game runs.
 //!
@@ -59,11 +62,13 @@ use crate::Error;
 use crate::error::size_in_words;
 
 mod entry;
+mod moment;
 #[cfg(test)]
 mod tests;
 mod thin;
 
 pub use entry::{Cause, Entry, EntryId, Kind, MadeBy};
+pub use moment::{Moment, Plays};
 
 const SAVE: &str = "game.sav";
 const ENTRIES: &str = "entries";
@@ -382,6 +387,10 @@ impl Timeline {
         Ok(timeline)
     }
 
+    pub fn system(&self) -> System {
+        self.0.system
+    }
+
     /// Where it was opened.
     pub fn folder(&self) -> &Path {
         &self.0.folder
@@ -413,12 +422,7 @@ impl Timeline {
     /// The entry with the save the game starts from. `None` when there is no save, or when it has
     /// no entry yet.
     pub fn current_save(&self) -> Result<Option<EntryId>, Error> {
-        let unsettled = read_save(&self.beside(UNSETTLED))?;
-        let save = match unsettled {
-            Some(save) => Some(save),
-            None => read_save(&self.save_path())?,
-        };
-        let Some((save, _)) = save else {
+        let Some(save) = self.game_save()? else {
             return Ok(None);
         };
         let sha256 = entry::sha256(&save);
@@ -433,7 +437,7 @@ impl Timeline {
     pub(crate) fn newest_left(&self) -> Option<EntryId> {
         let list = lock(&self.0.list);
         let mut entries = list.iter().rev().filter_map(Listed::entry);
-        let left = entries.find(|e| e.kind == Kind::Snapshot && e.cause == Cause::Leaving);
+        let left = entries.find(|e| e.cause == Cause::Leaving && e.from.is_none());
         left.map(|e| e.id.clone())
     }
 
@@ -770,6 +774,11 @@ impl Timeline {
         replace_save(&mut **lock(&self.0.disk), &self.save_path(), save)
     }
 
+    /// As if the game had never saved. What its file holds must have an entry.
+    pub(crate) fn remove_save(&self) -> io::Result<()> {
+        lock(&self.0.disk).remove(&self.save_path())
+    }
+
     fn went_back_to_unfinished(&self, save: &[u8]) -> bool {
         let known = std::fs::read_to_string(self.0.folder.join(UNFINISHED));
         let sha256 = entry::sha256(save);
@@ -828,6 +837,25 @@ impl Timeline {
                 lock(&self.0.list).retain(|listed| !is_it(listed));
             }
         }
+    }
+
+    /// Whether a game runs on it, or waits.
+    pub fn is_playing(&self) -> bool {
+        self.0.playing.load(Ordering::Acquire)
+    }
+
+    /// Whether the game has a save to start from, in the list or not.
+    pub fn has_save(&self) -> Result<bool, Error> {
+        Ok(self.game_save()?.is_some())
+    }
+
+    /// The save the game would start from.
+    pub(crate) fn game_save(&self) -> io::Result<Option<Vec<u8>>> {
+        let save = match read_save(&self.beside(UNSETTLED))? {
+            None => read_save(&self.save_path())?,
+            unsettled => unsettled,
+        };
+        Ok(save.map(|(save, _)| save))
     }
 
     /// Takes the game's save for a game that is about to run.

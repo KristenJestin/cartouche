@@ -189,6 +189,14 @@ fn write(
 
 type Launch = Box<dyn Fn(Beginning) -> Result<Player, cartouche_emu::Error> + Send + Sync>;
 
+/// Where the game restarts.
+enum To<'a> {
+    Newest,
+    Save(&'a EntryId, Vec<u8>),
+    /// Made elsewhere.
+    Moment(&'a EntryId, State),
+}
+
 /// Where the game is, as the timeline knows it.
 struct Present {
     /// What [`Live::moves`] was when the present moment was last in the timeline: a game that did
@@ -241,6 +249,45 @@ fn with_save(timeline: &Timeline, id: &EntryId, save: Vec<u8>) -> Beginning {
     }))
 }
 
+/// Starts the game from a snapshot. One made elsewhere may hold a newer save than the game's own files:
+/// it is put in place first, and what was there comes back if the game does not start. Everything the
+/// files hold must have an entry.
+fn launch_moment(timeline: &Timeline, launch: &Launch, moment: Moved) -> Result<Player, Error> {
+    let Moved { state, save } = moment;
+    let Some(save) = save else {
+        return Ok(launch(Beginning::Snapshot(state))?);
+    };
+    let before = timeline.game_save()?;
+    timeline.replace(&save)?;
+    launch(Beginning::Snapshot(state)).map_err(|e| {
+        let _ = match before {
+            Some(before) => timeline.replace(&before),
+            None => timeline.remove_save(),
+        };
+        e.into()
+    })
+}
+
+/// A snapshot to start from.
+struct Moved {
+    state: State,
+    /// The save to put in place with it. `None`: that of the game's files stays.
+    save: Option<Vec<u8>>,
+}
+
+impl Moved {
+    fn new(timeline: &Timeline, id: &EntryId, state: State) -> Result<Moved, Error> {
+        let save = if timeline.is_from_elsewhere(id) {
+            let held = timeline.save_within(&state.data).map(|(_, save)| save);
+            let there = timeline.game_save()?;
+            held.filter(|held| there.as_ref() != Some(held))
+        } else {
+            None
+        };
+        Ok(Moved { state, save })
+    }
+}
+
 fn pictures_of(timeline: &Timeline, id: &EntryId) -> Vec<Picture> {
     timeline.picture(id).unwrap_or_default()
 }
@@ -271,18 +318,24 @@ impl Session {
         // The game is about to write over its files: what has no entry yet gets one first.
         let (late, trouble) = timeline.adopt(None, &[]);
         let mut line = None;
-        let beginning = match from.zip(content) {
-            None => Beginning::Newest,
+        let mut moved = None;
+        let mut beginning = Beginning::Newest;
+        match from.zip(content) {
+            None => {}
             Some((id, Content::Save(save))) => match trouble {
                 Some(e) => return Err(e),
-                None => with_save(timeline, id, save),
+                None => beginning = with_save(timeline, id, save),
             },
             Some((id, Content::Snapshot(state))) => {
                 line = timeline.line_after(id);
-                Beginning::Snapshot(state)
+                let from = Moved::new(timeline, id, state)?;
+                if let (Some(e), Some(_)) = (trouble, &from.save) {
+                    return Err(e);
+                }
+                moved = Some(from);
             }
-        };
-        let loaded = from.filter(|_| matches!(beginning, Beginning::Snapshot(_)));
+        }
+        let loaded = from.filter(|_| moved.is_some());
         let is_left = loaded.is_some_and(|id| timeline.newest_left().as_ref() == Some(id));
 
         let live = Arc::new(Live::default());
@@ -307,7 +360,10 @@ impl Session {
                 Player::start_from(setup.clone(), beginning, recorder)
             })
         };
-        let player = launch(beginning)?;
+        let player = match moved {
+            Some(moment) => launch_moment(timeline, &launch, moment)?,
+            None => launch(beginning)?,
+        };
         let emulator = player.emulator().clone();
         let writer = {
             let (timeline, emulator) = (timeline.clone(), emulator.clone());
@@ -434,7 +490,8 @@ impl Session {
     /// where it was does it end: [`Error::Ended`].
     ///
     /// Going back to a snapshot leaves the game's save alone, until the game saves. Going back to
-    /// a save restarts the game with it.
+    /// a save restarts the game with it, and so does going to a snapshot made elsewhere that holds
+    /// another save than the game's.
     pub fn go_back(&self, id: &EntryId) -> Result<(), Error> {
         let mut turn = self.turn()?;
         // Read before anything else changes.
@@ -442,7 +499,14 @@ impl Session {
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
         turn.line = new_line();
         match content {
-            Content::Save(save) => self.restart(Some((id, save)), present)?,
+            Content::Save(save) => self.restart(To::Save(id, save), present)?,
+            Content::Snapshot(state) if self.brings_a_save(id, &state)? => {
+                self.restart(To::Moment(id, state), present)?;
+                *lock(&self.live.screens) = pictures_of(&self.timeline, id);
+                self.timeline.loaded(id);
+                self.drain();
+                self.timeline.chose(id);
+            }
             Content::Snapshot(state) => {
                 if let Err(e) = self.with_player(|player| player.load_state(state)) {
                     // The emulator may have loaded half of it.
@@ -470,7 +534,7 @@ impl Session {
         let mut turn = self.turn()?;
         let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
         turn.line = new_line();
-        self.restart(None, present)?;
+        self.restart(To::Newest, present)?;
         turn.left_at = None;
         self.timeline.thin();
         Ok(())
@@ -551,9 +615,19 @@ impl Session {
         Ok(state)
     }
 
-    /// Restarts the game from `save`, or from its newest one. If that cannot be, brings the game
-    /// back to `present`.
-    fn restart(&self, save: Option<(&EntryId, Vec<u8>)>, present: State) -> Result<(), Error> {
+    /// Whether going to this snapshot, made elsewhere, changes the save the game starts from.
+    fn brings_a_save(&self, id: &EntryId, state: &State) -> Result<bool, Error> {
+        if !self.timeline.is_from_elsewhere(id) {
+            return Ok(false);
+        }
+        self.drain();
+        Ok(Moved::new(&self.timeline, id, state.clone())?
+            .save
+            .is_some())
+    }
+
+    /// Restarts the game from there. If that cannot be, brings the game back to `present`.
+    fn restart(&self, to: To, present: State) -> Result<(), Error> {
         // Whatever was saved gets its entry while the game only waits: without space for it, the
         // game just goes on.
         let ready = self.with_player(Player::pause).and_then(|()| {
@@ -575,16 +649,17 @@ impl Session {
         let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
         // The pause wrote all there was to write.
         let _ = player.take().ok_or_else(stopped)?.stop();
-        let beginning = match save {
-            Some((id, save)) => with_save(&self.timeline, id, save),
-            None => Beginning::Newest,
-        };
         // They are of the moment that is left.
         let screens = std::mem::take(&mut *lock(&self.live.screens));
-        let (again, done) = match launch(beginning) {
+        let started = match to {
+            To::Newest => launch(Beginning::Newest).map_err(Error::from),
+            To::Save(id, save) => launch(with_save(&self.timeline, id, save)).map_err(Error::from),
+            To::Moment(id, state) => Moved::new(&self.timeline, id, state)
+                .and_then(|moment| launch_moment(&self.timeline, launch, moment)),
+        };
+        let (again, done) = match started {
             Ok(again) => (again, Ok(())),
             Err(e) => {
-                let e = Error::from(e);
                 *lock(&self.live.screens) = screens;
                 match launch(Beginning::Snapshot(present.clone())) {
                     Ok(again) => (again, Err(e)),

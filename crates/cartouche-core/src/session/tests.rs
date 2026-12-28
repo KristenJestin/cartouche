@@ -8,7 +8,7 @@ use std::sync::{MutexGuard, Weak};
 use cartouche_emu::{Disk, RealDisk, System};
 
 use super::*;
-use crate::{Kind, Listed, MadeBy};
+use crate::{Kind, Listed, MadeBy, Moment, Plays};
 
 /// There is one core at a time in the program, and `cargo test` runs the tests on several threads.
 fn one_at_a_time() -> MutexGuard<'static, ()> {
@@ -1388,4 +1388,156 @@ fn what_going_back_puts_aside_is_there_before_the_choice_is_noted() {
     // start from it.
     assert!(orders[0] <= after, "{orders:?} after {after}");
     session.leave().unwrap();
+}
+
+/// A game played on another device up to a snapshot, with this save: the file that is sent, and what
+/// plays there.
+fn from_elsewhere(save: &[u8], change: impl FnOnce(&mut State)) -> (Vec<u8>, Plays, u32) {
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    std::fs::create_dir_all(device.saves()).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save).unwrap();
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.pause().unwrap();
+    let id = forge(&session, |_, state| change(state));
+    let plays = Plays {
+        emulator: session.emulator.clone(),
+        game: cartouche_emu::identify(&device.place().game).unwrap().1,
+    };
+    let frame = moment(&timeline, &id).0;
+    (timeline.file_of(&id).unwrap(), plays, frame)
+}
+
+fn id(n: u8) -> EntryId {
+    EntryId::parse(&format!("{n:02x}").repeat(16)).unwrap()
+}
+
+/// The save, then the moment that holds it.
+fn receive(timeline: &Timeline, bytes: &[u8], file: Vec<u8>, plays: &Plays) -> EntryId {
+    let save = crate::Received {
+        id: id(1),
+        from: "a phone".into(),
+        time: SystemTime::now(),
+        save: bytes.to_vec(),
+    };
+    timeline.receive(save).unwrap();
+    let moment = Moment::read(file, System::Ds, plays).unwrap();
+    assert_eq!(timeline.save_of(&moment), Some(id(1)));
+    let (from, now) = ("a phone".to_owned(), SystemTime::now());
+    timeline.receive_moment(&moment, id(2), from, now).unwrap();
+    id(2)
+}
+
+#[test]
+fn a_moment_of_another_device_goes_on_there_with_its_save_in_place() {
+    let _one = one_at_a_time();
+    let (file, plays, frame) = from_elsewhere(&save(5), |_| ());
+    for older in [None, Some(save(3))] {
+        for is_running in [false, true] {
+            let folder = tempfile::tempdir().unwrap();
+            let device = Device::new(folder.path());
+            device.game(QUIET_GAME);
+            std::fs::create_dir_all(device.saves()).unwrap();
+            if let Some(older) = &older {
+                std::fs::write(device.saves().join("game.sav"), older).unwrap();
+            }
+            let timeline = device.open();
+            let there = receive(&timeline, &save(5), file.clone(), &plays);
+            let session = if is_running {
+                let session = device.start(&timeline, None).unwrap();
+                device.play();
+                session.go_back(&there).unwrap();
+                session
+            } else {
+                device.start(&timeline, Some(&there)).unwrap()
+            };
+            assert_eq!(device.game_save(), save(5));
+            assert_eq!(timeline.current_save().unwrap(), Some(id(1)));
+            assert!(device.log().contains(&format!("back to frame {frame}")));
+            device.play();
+            session.leave().unwrap();
+            // Nothing passes for a save the game made, and what was here is in the list.
+            assert_eq!(device.game_save(), save(5));
+            let made_here: Vec<_> = entries(&timeline)
+                .into_iter()
+                .filter(|e| e.kind == Kind::Save && e.from.is_none())
+                .map(|e| timeline.export(&e.id).unwrap())
+                .collect();
+            assert_eq!(made_here, older.clone().into_iter().collect::<Vec<_>>());
+            // Where the player left is a moment of this device, after the one that came.
+            let left = timeline.newest_left().unwrap();
+            assert_eq!(entries(&timeline)[0].id, left);
+            assert!(moment(&timeline, &left).0 > frame);
+            assert_eq!(moment(&timeline, &left).1, save(5));
+        }
+    }
+}
+
+#[test]
+fn a_moment_of_another_device_that_does_not_open_leaves_everything_as_it_was() {
+    let _one = one_at_a_time();
+    // One byte too many: only the emulator can tell.
+    let (file, plays, _) = from_elsewhere(&save(5), |state| state.data.push(0));
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    std::fs::create_dir_all(device.saves()).unwrap();
+    std::fs::write(device.saves().join("game.sav"), save(3)).unwrap();
+    let timeline = device.open();
+    let there = receive(&timeline, &save(5), file, &plays);
+    let refused = device.start(&timeline, Some(&there)).err().unwrap();
+    assert!(matches!(refused, Error::Game(cartouche_emu::Error::State)));
+    assert_eq!(device.game_save(), save(3));
+
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.go_back(&there).unwrap_err();
+    assert_eq!(device.game_save(), save(3));
+    device.play();
+    // The save that came with it is what is left to play from.
+    assert_eq!(timeline.save_with(&there), Some(id(1)));
+    session.go_back(&id(1)).unwrap();
+    assert_eq!(device.game_save(), save(5));
+}
+
+#[test]
+fn a_moment_that_does_not_open_leaves_no_save_where_there_was_none() {
+    let _one = one_at_a_time();
+    let (file, plays, _) = from_elsewhere(&save(5), |state| state.data.push(0));
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game(QUIET_GAME);
+    let timeline = device.open();
+    let there = receive(&timeline, &save(5), file, &plays);
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    session.go_back(&there).unwrap_err();
+    assert!(!timeline.has_save().unwrap());
+    device.play();
+    session.go_back(&id(1)).unwrap();
+    assert_eq!(device.game_save(), save(5));
+}
+
+#[test]
+fn a_moment_that_cannot_be_loaded_here_is_known_by_its_bytes() {
+    let _one = one_at_a_time();
+    let (file, plays, _) = from_elsewhere(&save(5), |_| ());
+    let read = |file: &[u8], plays: &Plays| Moment::read(file.to_vec(), System::Ds, plays);
+    assert!(read(&file, &plays).is_ok());
+    let mut other_game = plays.clone();
+    other_game.game = "0".repeat(64);
+    assert!(read(&file, &other_game).is_err());
+    let mut other_version = plays.clone();
+    other_version.emulator.version = "2.1".into();
+    assert!(read(&file, &other_version).is_err());
+    let mut damaged = file.clone();
+    let name = b"snapshot.state";
+    let content = damaged.windows(name.len()).position(|w| w == name);
+    damaged[content.unwrap() + name.len() + 1] ^= 0xff;
+    for bad in [&file[..file.len() / 2], b"", b"MELN", &damaged] {
+        assert!(read(bad, &plays).is_err());
+    }
 }

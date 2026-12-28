@@ -68,7 +68,7 @@ impl Phone {
         self.settle();
     }
 
-    fn after_a_game(window: (f32, f32)) -> Phone {
+    pub(super) fn after_a_game(window: (f32, f32)) -> Phone {
         let game = ("Comet Drift.gba", "save=512\nwrite=20-28");
         let mut phone = Phone::with(game, window, window != DESKTOP, true);
         phone.until("the home", |phone| phone.shows("resume"));

@@ -1086,7 +1086,7 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
     let sizes: &[_] = match window.layout.shape {
         Shape::Portrait => &[(62.0, 2), (50.0, 3)],
         Shape::Landscape => &[(56.0, 1), (44.0, 2)],
-        Shape::Wide => &[(131.0, 2), (93.0, 2), (75.0, 3)],
+        Shape::Wide => &[(112.0, 2), (93.0, 2), (75.0, 3)],
     };
     // As the buttons of a game on the same window.
     let (line, high, side, font, large) = if window.is_wide() && width >= 1400.0 {

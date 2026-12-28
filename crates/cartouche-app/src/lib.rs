@@ -3,13 +3,16 @@
 mod accounts;
 mod add;
 mod controls;
-pub mod covers;
 mod games;
 mod home;
 pub mod invented;
 pub mod layout;
 pub mod library;
+pub mod looks;
 mod measure;
+mod pages;
+pub mod palette;
+pub mod pixel;
 mod platform;
 pub mod play;
 mod saves;
@@ -82,6 +85,7 @@ fn started(
         state = state.with_machine(machine, game);
     }
     spec.with_state(state)
+        .on_key_capture(State::key_first)
         .on_visibility(State::seen)
         .on_focus(State::listens)
         .on_quit(State::quit)

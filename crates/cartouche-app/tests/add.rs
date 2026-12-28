@@ -6,7 +6,7 @@ use std::fs;
 use std::sync::Arc;
 
 use player::fake::Memory;
-use player::{DESKTOP, Device, PORTRAIT, Player, game_bytes, key_of};
+use player::{DESKTOP, Device, PORTRAIT, Player, game_bytes};
 use rune::FileHandle;
 
 fn opens(device: &Device) -> Player {
@@ -47,7 +47,7 @@ fn a_file_picked_on_the_device_is_on_the_home_and_still_there_at_the_next_launch
     picks(&mut player, vec![FileHandle::from_path(&file)]);
     player.until_said("1 game added.");
     player.until_said("Comet Drift");
-    assert!(player.shows(&format!("GBA/line/{}", key_of(&bytes))));
+    assert!(player.shows("resume"));
     drop(player);
 
     fs::remove_file(file).unwrap();
@@ -66,9 +66,7 @@ fn a_document_of_android_that_has_no_path_is_copied_and_its_copy_is_not_kept() {
     player.until_said("No game yet");
     picks(&mut player, vec![document]);
     player.until_said("1 game added.");
-    player.until("the game", |player| {
-        player.shows(&format!("DS/line/{}", key_of(&bytes)))
-    });
+    player.until("the game", |player| player.shows("resume"));
     assert!(!device.0.path().join("cache/adding").exists());
 }
 

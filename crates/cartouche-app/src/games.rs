@@ -150,7 +150,7 @@ impl Pages {
     }
 
     /// Makes a new list each time the last one is old, for as long as there is a home.
-    fn follow(&self, library: &kept::Library, waker: &Waker) {
+    fn follow(&self, library: &kept::Library, folders: Option<&Folders>, waker: &Waker) {
         let mut brought = HashMap::new();
         loop {
             let waits = |page: &mut Page| !page.is_old && !page.ended;
@@ -162,7 +162,7 @@ impl Pages {
             page.is_old = false;
             let stopped = page.stopped.clone();
             drop(page);
-            let new = shown(library, &stopped, &mut brought);
+            let new = shown(library, folders, &stopped, &mut brought);
             lock(&self.state).new = Some(new);
             waker();
             thread::sleep(BREATH);
@@ -174,10 +174,17 @@ impl Pages {
 /// zero until the server answers, and the home must not say that all is lost.
 fn shown(
     library: &kept::Library,
+    folders: Option<&Folders>,
     stopped: &HashSet<Key>,
     brought: &mut HashMap<Key, u64>,
 ) -> Library {
+    // Where its saves are: they hold the picture of its last moment.
+    let saves = |game: &kept::Game| {
+        game.last_played?;
+        crate::sharing::folder_of(game, folders?)
+    };
     let mut game = |game: kept::Game| Game {
+        picture: saves(&game),
         key: Some(game.key),
         title: game.title,
         console: match game.console {
@@ -186,7 +193,6 @@ fn shown(
         },
         cover: game.cover,
         last_played: game.last_played,
-        picture: None,
         place: match game.place {
             kept::Place::OnDevice { file, .. } => Place::OnDevice(Some(file)),
             kept::Place::Elsewhere {
@@ -259,7 +265,8 @@ impl Games {
             library.on_change(move || old.is_old());
             pages.is_old();
             let read = library.clone();
-            thread::spawn(move || pages.follow(&read, &waker));
+            let folders = games.state().folders.clone();
+            thread::spawn(move || pages.follow(&read, folders.as_ref(), &waker));
             let has_queue = games.change(|state| {
                 state.look.unreadable = None;
                 state.library = Some(library.clone());

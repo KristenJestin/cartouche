@@ -5,7 +5,7 @@ mod player;
 use std::sync::{Arc, Mutex};
 
 use player::fake::{FakeRomm, Memory, Player as Who, TOKEN};
-use player::{Device, PORTRAIT, game_bytes, key_of};
+use player::{Device, PORTRAIT, game_bytes};
 use rune::Key;
 
 static LOGGED: Mutex<String> = Mutex::new(String::new());
@@ -40,10 +40,10 @@ fn neither_the_token_nor_the_address_of_the_server_is_in_a_file_or_a_log() {
     player.press(Key::Enter);
     player.until_said("This connection is not private");
     player.click("go-on");
-    player.until_said("Comet Drift, not on this device");
-    player.click(&format!("GBA/line/{}", key_of(&bytes)));
+    player.until_said("Get this game, Comet Drift");
+    player.click("resume");
     player.until("the game", |player| {
-        !player.says("not on this device") && !player.says("downloading")
+        player.shows("resume") && player.has("Play, Comet Drift")
     });
 
     assert_eq!(log::max_level(), log::LevelFilter::Off);

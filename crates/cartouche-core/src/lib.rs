@@ -14,5 +14,6 @@ mod timeline;
 pub use error::Error;
 pub use session::{News, Place, Session};
 pub use timeline::{
-    Cause, Chosen, Entry, EntryId, Kind, Listed, MadeBy, Received, Timeline, newest_place,
+    Cause, Chosen, Entry, EntryId, Kind, Listed, MadeBy, Received, Timeline, last_picture,
+    newest_place,
 };

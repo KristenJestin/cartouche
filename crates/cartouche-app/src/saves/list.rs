@@ -61,6 +61,12 @@ pub(crate) fn moment(time: SystemTime) -> (String, String) {
     (strings::day(at, local(now), yesterday), strings::time(at))
 }
 
+/// When a game was left, as the home says it.
+pub(crate) fn when_left(time: SystemTime, now: SystemTime) -> String {
+    let yesterday = local(now - Duration::from_secs(24 * 3600));
+    strings::last_played(local(time), local(now), yesterday)
+}
+
 fn local(time: SystemTime) -> LocalTime {
     let millis = |distance: Duration| i64::try_from(distance.as_millis()).unwrap_or(i64::MAX);
     LocalTime::at(match time.duration_since(UNIX_EPOCH) {

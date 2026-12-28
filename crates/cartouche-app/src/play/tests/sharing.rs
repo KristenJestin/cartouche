@@ -86,7 +86,7 @@ impl Device {
     fn opens(&self, game: (&str, &str)) -> Phone {
         let vault = Some(self.vault.clone());
         let mut phone = Phone::launch(self.folder.clone(), game, PORTRAIT, true, vault);
-        phone.until("the home", |phone| phone.shows("GBA") || phone.shows("DS"));
+        phone.until("the home", |phone| phone.shows("resume"));
         phone.until("the server was asked", |phone| {
             phone.server() != crate::games::Server::Silent
         });
@@ -116,14 +116,7 @@ impl Phone {
 
     /// A tap on the game, whatever it does.
     fn opens_the_game(&mut self) {
-        let library = self.screen.state.library.clone().unwrap();
-        let game = &library.games()[0];
-        let console = match game.console {
-            crate::library::Console::Gba => "GBA",
-            crate::library::Console::Ds => "DS",
-        };
-        self.screen
-            .click(&format!("{console}/line/{}", game.key.unwrap()));
+        self.screen.click("resume");
         self.frame();
     }
 
@@ -164,8 +157,12 @@ impl Phone {
     fn home_is_up_to_date(&self) -> bool {
         let known = self.games().state().library.as_ref().unwrap().games();
         let shown = self.screen.state.library.as_ref().unwrap();
-        let shown = shown.games().iter().map(|g| (g.key, g.last_played));
-        shown.eq(known.iter().map(|g| (Some(g.key), g.last_played)))
+        // The home has them in its own order.
+        shown.games().len() == known.len()
+            && known.iter().all(|known| {
+                let mut shown = shown.games().iter();
+                shown.any(|g| (g.key, g.last_played) == (Some(known.key), known.last_played))
+            })
     }
 
     fn timeline_here(&self) -> Timeline {
@@ -458,7 +455,8 @@ fn leaving_before_the_game_starts_goes_back_to_the_home_and_answers_nothing() {
     phone.is_offered();
     phone.back();
     phone.until("the home", |phone| phone.play().is_none());
-    assert!(!phone.shows("resume"), "it was not played");
+    let library = phone.screen.state.library.clone().unwrap();
+    assert_eq!(library.games()[0].last_played, None, "it was not played");
     phone.opens_the_game();
     phone.is_offered();
 }

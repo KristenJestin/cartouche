@@ -12,15 +12,23 @@ use crate::update::Version;
 pub const APP_NAME: &str = "Cartouche";
 
 pub const RESUME: &str = "Resume";
+pub const PLAY: &str = "Play";
+pub const GET_GAME: &str = "Get this game";
+pub const GET_REST: &str = "Get the rest";
+pub const STOP: &str = "Stop";
+pub const NEVER_PLAYED: &str = "Never played";
+pub const ON_YOUR_SERVER: &str = "On your server";
+pub const ALL_GAMES: &str = "All games";
+/// Beside "All games", where there is only room for a word.
+pub const ADD: &str = "Add";
+pub const NEXT_GAME: &str = "Next game";
+pub const PREVIOUS_GAME: &str = "Previous game";
 pub const EARLIER_SAVES: &str = "Earlier saves";
 pub const SEARCH: &str = "Search";
 pub const SEARCH_HINT: &str = "Search your games";
-pub const CLOSE_SEARCH: &str = "Close the search";
 pub const ADD_GAME: &str = "Add a game";
 
 pub const DS: &str = "DS";
-pub const GBA: &str = "Game Boy Advance";
-/// The short name, where a line also says something else.
 pub const GBA_SHORT: &str = "GBA";
 
 pub const EMPTY_TITLE: &str = "No game yet";
@@ -68,7 +76,8 @@ pub const NEW_CODE: &str = "Get a new code";
 pub const CLOSED_MEANWHILE: &str = "The app was closed meanwhile. Continue to get a new code.";
 pub const SIGNED_IN: &str = "You are signed in.";
 
-pub const OFFLINE: &str = "Your server cannot be reached.";
+pub const OFFLINE: &str = "Server away";
+pub const RETRY: &str = "Retry";
 pub const SIGNED_OUT: &str = "Your server asks you to sign in again.";
 pub const SIGN_IN: &str = "Sign in";
 pub const NOT_KEPT: &str = "Signed in until you close Cartouche: nothing safe here to keep it.";
@@ -271,34 +280,43 @@ pub fn keyboard_key(code: &str) -> String {
     words + arrow
 }
 
-pub fn games(count: usize) -> String {
-    match count {
-        1 => "1 game".into(),
-        n => format!("{n} games"),
-    }
-}
-
 pub fn no_match(query: &str) -> String {
     format!("No game called “{query}”")
 }
 
-/// "DS · stopped 2 h ago", under the title of the last game.
-pub fn stopped(console: &str, seconds_ago: u64) -> String {
-    format!("{console} · stopped {}", ago(seconds_ago))
+/// When a game was left: "Last night, 22:44".
+pub fn last_played(at: LocalTime, today: LocalTime, yesterday: LocalTime) -> String {
+    let date = |of: LocalTime| (of.year, of.month, of.day);
+    let time = time(at);
+    if date(at) == date(yesterday) && at.hour >= 18 {
+        format!("Last night, {time}")
+    } else {
+        format!("{}, {time}", day(at, today, yesterday))
+    }
 }
 
-fn ago(seconds: u64) -> String {
-    const MINUTE: u64 = 60;
-    const HOUR: u64 = 60 * MINUTE;
-    const DAY: u64 = 24 * HOUR;
-    match seconds {
-        s if s < MINUTE => "just now".into(),
-        s if s < HOUR => format!("{} min ago", s / MINUTE),
-        s if s < DAY => format!("{} h ago", s / HOUR),
-        s if s < 2 * DAY => "yesterday".into(),
-        s if s < 60 * DAY => format!("{} days ago", s / DAY),
-        s => format!("{} months ago", s / (30 * DAY)),
-    }
+/// Of a game that is only on the player's server.
+pub fn not_here_yet(size: u64) -> String {
+    let here = if cfg!(target_os = "android") {
+        "phone"
+    } else {
+        "computer"
+    };
+    let size = megabytes(size);
+    format!("On your server, not on this {here} yet. {size} to get.")
+}
+
+pub fn coming_down(percent: u64) -> String {
+    format!("Coming down, {percent}%")
+}
+
+pub fn partly_here(percent: u64) -> String {
+    format!("{percent}% is here, the rest is on your server.")
+}
+
+/// How many games are under the last one.
+pub fn others(count: usize) -> String {
+    format!("{count} more, last played first")
 }
 
 /// A reason given by the core or by the system, as a sentence.
@@ -653,10 +671,12 @@ mod tests {
     }
 
     #[test]
-    fn the_last_game_says_how_long_ago_it_stopped() {
-        assert_eq!(stopped(DS, 5), "DS · stopped just now");
-        assert_eq!(stopped(DS, 2 * 3600 + 5), "DS · stopped 2 h ago");
-        assert_eq!(stopped(GBA_SHORT, 30 * 3600), "GBA · stopped yesterday");
-        assert_eq!(stopped(GBA_SHORT, 5 * 86400), "GBA · stopped 5 days ago");
+    fn a_game_says_when_it_was_left() {
+        let at = |hours: i64| LocalTime::at_offset(hours * 3_600_000, 0);
+        let said = |hours| last_played(at(hours), at(50 * 24 + 12), at(49 * 24 + 12));
+        assert_eq!(said(50 * 24 + 9), "Today, 09:00");
+        assert_eq!(said(49 * 24 + 22), "Last night, 22:00");
+        assert_eq!(said(49 * 24 + 9), "Yesterday, 09:00");
+        assert_eq!(said(40 * 24 + 9), "10 February, 09:00");
     }
 }

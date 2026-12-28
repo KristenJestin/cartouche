@@ -19,7 +19,11 @@ rune::android_main!(crate::run);
 static UPDATES: OnceLock<Option<Updates>> = OnceLock::new();
 
 /// None in a build that is not a published version.
-pub(crate) fn updates() -> Option<Updates> {
+pub(crate) fn updates(_: &Path, _: &Path) -> Option<Updates> {
+    known()
+}
+
+fn known() -> Option<Updates> {
     UPDATES.get().cloned().flatten()
 }
 
@@ -103,7 +107,7 @@ extern "system" fn Java_org_cartouche_app_Updates_nativeNotInstalled(
     _: JObject<'_>,
     failed: jboolean,
 ) {
-    if let Some(updates) = updates() {
+    if let Some(updates) = known() {
         updates.not_installed(failed != 0);
     }
 }

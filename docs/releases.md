@@ -80,9 +80,9 @@ for both processors (`target/apk`): the emulator is x86_64.
 ## On a computer
 
 One archive per system: unpack it where you like and start `cartouche` from its folder. The `cores`
-folder must stay beside the program. No build updates by itself: a new version is a new archive.
+folder must stay beside the program.
 
-On Linux, `install.sh` does it (README). It takes the Linux archive of a release, checks it against
+On Linux, `install.sh` installs a version, and updates it when run again (README). It takes the Linux archive of a release, checks it against
 the SHA-256 GitHub gives for that file, and replaces `~/.local/lib/cartouche` as a whole. The Linux
 archive carries the menu entry and the icon (`share/`, from `assets/linux`); for a release made
 before it did, the script takes them from `dev`. The macOS archive carries `cartouche.icns`, and the
@@ -99,6 +99,31 @@ server.
 The Windows and macOS builds are not signed, which is why both systems warn. On macOS, before the first
 launch, in a terminal: `xattr -dr com.apple.quarantine <the unpacked folder>`. Without it macOS refuses
 the program, then each emulator, one after the other.
+
+### The app updates itself there too
+
+It looks for a newer version as on Android, with the same line and the same "Get the betas". A build
+is told its version by `tools/desktop-archive.sh`; any other says nothing.
+
+- **"Update"** where the app may replace its folder: on Linux the one `install.sh` made, on Windows an
+  unpacked archive to which nothing was added. The archive is downloaded, compared with the size and
+  the SHA-256 GitHub gives, unpacked beside the program and checked (the program, both emulators), then
+  put in place as a whole, never during a game. "Restart" closes and opens the app; without it the next
+  launch is the new version.
+- **"Open its page"** everywhere else: macOS, whose system stops each new program that is not signed,
+  and any folder that cannot be written, that a package or a build made, or that holds something else.
+
+The version before is kept until the new one has shown its first image. Stopped in the middle:
+
+- **Linux**: the two folders are exchanged in one call of the system (`renameat2`), so there is always a
+  whole version in place. A file system that cannot do it (some network ones) refuses and nothing
+  changes: `install.sh` updates there. The app does not touch the menu entry and the icon.
+- **Windows**: each entry of the folder is renamed, `cartouche.exe` last. Stopped before, the version
+  that was there puts its emulators back when it starts. Stopped between the last two renames there is
+  no `cartouche.exe` but a `cartouche.old.exe` beside it: started, it takes its place back.
+
+A new file at the top of an archive has to be known by the app (`OURS` in
+`crates/cartouche-app/src/platform/folder.rs`), or the version that has it does not update itself.
 
 ## Licences
 

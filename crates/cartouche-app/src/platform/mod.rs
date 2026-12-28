@@ -9,6 +9,8 @@ mod around;
 #[cfg(not(target_os = "android"))]
 mod desktop;
 #[cfg(not(target_os = "android"))]
+mod folder;
+#[cfg(not(target_os = "android"))]
 mod gilrs;
 #[cfg(not(target_os = "android"))]
 mod icon;
@@ -24,7 +26,9 @@ pub(crate) use android::{GameThread, HAS_TOUCH, cores, game_to_open, speakers, u
 #[cfg(target_os = "android")]
 pub(crate) use around::{called, playing};
 #[cfg(not(target_os = "android"))]
-pub(crate) use desktop::{GameThread, HAS_TOUCH, called, cores, game_to_open, playing, speakers};
+pub(crate) use desktop::{
+    GameThread, HAS_TOUCH, called, cores, game_to_open, playing, speakers, updates,
+};
 #[cfg(not(target_os = "android"))]
 pub(crate) use gilrs::gamepads;
 #[cfg(not(target_os = "android"))]
@@ -36,9 +40,3 @@ pub(crate) use pads::gamepads;
 /// Android takes it from the APK.
 #[cfg(target_os = "android")]
 pub(crate) fn window_icon() {}
-
-/// On a computer a new version is downloaded by hand.
-#[cfg(not(target_os = "android"))]
-pub(crate) fn updates() -> Option<crate::update::Updates> {
-    None
-}

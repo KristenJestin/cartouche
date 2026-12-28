@@ -83,6 +83,8 @@ for core in mgba melondsds; do echo "$CORE_OF" >cores/linux-x86_64/lib${core}_li
 SH
 cat >"$tree/fakebin/cargo" <<'SH'
 #!/bin/sh
+# The program is told its version, or it would look for no newer one.
+[ "$CARTOUCHE_VERSION" = "$CORE_OF" ] || exit 1
 mkdir -p "$CARGO_TARGET_DIR/release"
 # Starting it leaves a trace: the installer must never start it.
 printf '#!/bin/sh\n# %s\ntouch "${STARTED:-/dev/null}"\n' "$CORE_OF" >"$CARGO_TARGET_DIR/release/cartouche"
@@ -189,7 +191,8 @@ a_first_install_puts_every_file_in_its_place() {
     "$(grep '^Exec=' "$prefix/share/applications/org.cartouche.app.desktop")"
   check "the icon" cmp -s "$root/assets/linux/org.cartouche.app.svg" \
     "$prefix/share/icons/hicolor/scalable/apps/org.cartouche.app.svg"
-  check "nothing else in the folder" test ! -e "$lib/share"
+  # The app updates itself only in a folder that holds these and nothing else.
+  expect "nothing else in the folder" "cartouche cores licenses" "$(ls -A "$lib" | xargs)"
   check "nothing half made" test -z "$(find "$prefix" -mindepth 1 -name '.*')"
   expect_in "it says the version" "Cartouche 0.1.0-beta.1 is installed" "$out"
   expect_in "it says about the PATH" "$prefix/bin is not in your PATH" "$out"

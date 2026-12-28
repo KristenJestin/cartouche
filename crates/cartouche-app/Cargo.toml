@@ -43,9 +43,18 @@ libc = "0.2"
 # The gamepads of a computer, which Rune does not read: evdev, Windows.Gaming.Input and IOKit, with
 # SDL's list of where the buttons of each model are.
 gilrs = "0.11"
+# The archive of a new version: tar on Linux, zip on Windows.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Two folders exchanged in one call of the system.
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+libloading = "0.9"
 log = "0.4"
 # Of the fake server, which is the one of cartouche-romm's own tests.
 md-5 = "0.10"

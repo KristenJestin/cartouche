@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ureq::Agent;
+use ureq::http::Uri;
 use ureq::tls::TlsConfig;
+use ureq::{Agent, ResponseExt};
 
 use super::Version;
 
-/// A version to install: its APK, and the sum GitHub gives for it.
+/// A version to install: its file for this system, and the sum GitHub gives for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub version: Version,
@@ -39,20 +40,26 @@ struct Asset {
 }
 
 /// The highest version above `installed` in GitHub's list, the betas only when they are wanted.
-/// What is not a version, or has no APK with its sum, is passed over.
-pub fn newest(installed: Version, betas: bool, list: &str) -> Result<Option<Release>, String> {
+/// What is not a version, or has no file for this system (the one whose name ends with `suffix`)
+/// with its sum, is passed over.
+pub fn newest(
+    installed: Version,
+    betas: bool,
+    suffix: &str,
+    list: &str,
+) -> Result<Option<Release>, String> {
     let list: Vec<Listed> = serde_json::from_str(list).map_err(|error| error.to_string())?;
     let releases = list.into_iter().filter(|listed| !listed.draft);
     Ok(releases
         .filter_map(|listed| {
             let version: Version = listed.tag_name.strip_prefix('v')?.parse().ok()?;
-            let name = format!("cartouche-{version}.apk");
-            let apk = listed.assets.into_iter().find(|asset| asset.name == name)?;
+            let name = format!("cartouche-{version}{suffix}");
+            let file = listed.assets.into_iter().find(|asset| asset.name == name)?;
             Some(Release {
                 version,
-                url: apk.browser_download_url,
-                size: apk.size,
-                sha256: apk.digest?.strip_prefix("sha256:")?.to_owned(),
+                url: file.browser_download_url,
+                size: file.size,
+                sha256: file.digest?.strip_prefix("sha256:")?.to_owned(),
             })
         })
         .filter(|release| release.version > installed && (betas || !release.version.is_beta()))
@@ -86,7 +93,7 @@ pub fn list(agent: &Agent, address: &str) -> Result<String, String> {
     body.map_err(|error| error.to_string())
 }
 
-/// Whether `file` is the release's APK, whole and unchanged.
+/// Whether `file` is the release's, whole and unchanged.
 pub fn is_whole(release: &Release, file: &Path) -> bool {
     let sum = || -> io::Result<String> {
         let mut sum = Sha256::new();
@@ -96,7 +103,16 @@ pub fn is_whole(release: &Release, file: &Path) -> bool {
     sum().is_ok_and(|sum| sum == release.sha256)
 }
 
-/// Downloads the release's APK. `file` only ever holds the whole one: what is cut, too long or
+/// Where the files of our releases are.
+const FILES: &str = "https://github.com/KristenJestin/cartouche/releases/download/";
+
+/// Whether GitHub itself sent the answer: it keeps the files of the releases on another name.
+fn is_github(address: &Uri) -> bool {
+    let host = address.host().unwrap_or_default();
+    host == "github.com" || host.ends_with(".githubusercontent.com")
+}
+
+/// Downloads the release's file. `file` only ever holds the whole one: what is cut, too long or
 /// changed on the way is thrown away. `progress` is given percentages.
 pub fn download(
     agent: &Agent,
@@ -104,13 +120,18 @@ pub fn download(
     file: &Path,
     mut progress: impl FnMut(u8),
 ) -> Result<(), String> {
+    // The address may come from the file that remembers the offer, which anyone can write.
+    let checks = agent.config().https_only();
+    if checks && !release.url.starts_with(FILES) {
+        return Err("this address is not one of our releases".to_owned());
+    }
     let get = agent.get(&release.url).call();
+    let answer = get.map_err(|error| error.to_string())?;
+    if checks && !is_github(answer.get_uri()) {
+        return Err("GitHub led somewhere else".to_owned());
+    }
     // One byte more than expected is enough to know that it is another file.
-    let mut body = get
-        .map_err(|error| error.to_string())?
-        .into_body()
-        .into_reader()
-        .take(release.size + 1);
+    let mut body = answer.into_body().into_reader().take(release.size + 1);
     let part = file.with_extension("part");
     let mut save = || -> io::Result<String> {
         let mut out = File::create(&part)?;
@@ -144,4 +165,41 @@ pub fn download(
 
 fn hexadecimal(sum: Sha256) -> String {
     format!("{:x}", sum.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_comes_from_github_only() {
+        let from = |address: &str| is_github(&address.parse().unwrap());
+        assert!(from("https://github.com/a/b"));
+        assert!(from("https://release-assets.githubusercontent.com/a?b=c"));
+        assert!(!from("https://github.com.example.org/a"));
+        assert!(!from("https://notgithubusercontent.com/a"));
+        assert!(!from("https://example.org/github.com"));
+    }
+
+    #[test]
+    fn an_offer_written_by_someone_else_is_not_downloaded() {
+        let folder = tempfile::tempdir().unwrap();
+        let agent = agent(crate::update::RELEASES);
+        for url in [
+            "https://github.com/somebody/cartouche/releases/download/v9.0.0/x",
+            "http://127.0.0.1:9/x",
+        ] {
+            let release = Release {
+                version: "9.0.0".parse().unwrap(),
+                url: url.to_owned(),
+                size: 1,
+                sha256: String::new(),
+            };
+            let error = download(&agent, &release, &folder.path().join("x"), |_| {});
+            assert_eq!(
+                error,
+                Err("this address is not one of our releases".to_owned())
+            );
+        }
+    }
 }

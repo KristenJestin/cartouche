@@ -15,11 +15,12 @@ Work in progress: see the issues. Agents read `AGENTS.md`.
 ## Installing
 
 The [releases](https://github.com/KristenJestin/cartouche/releases) have an APK for arm64 phones with Android 9 or newer,
-which then updates itself, and an archive for Linux, Windows and macOS. `docs/releases.md` says what
+and an archive for Linux, Windows and macOS. The app says when a newer version is out and updates
+itself, except on macOS, where it opens the page of the version. `docs/releases.md` says what
 each system needs and how a version is made.
 
 On Linux (x86_64), one command installs Cartouche for your user, without root, with its entry in the
-applications menu; run it again to update:
+applications menu; run again, it updates too:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/KristenJestin/cartouche/dev/install.sh | sh

@@ -499,11 +499,18 @@ pub fn percent_of(count: u32, percent: f64) -> String {
 
 pub const GET_THE_BETAS: &str = "Get the betas";
 pub const UPDATE_INSTALL: &str = "Install";
+pub const UPDATE: &str = "Update";
+pub const UPDATE_PAGE: &str = "Open its page";
+pub const UPDATE_RESTART: &str = "Restart";
 pub const UPDATE_RETRY: &str = "Try again";
 pub const UPDATE_FAILED: &str = "The update did not install.";
 
 pub fn update_offered(version: Version) -> String {
     format!("Cartouche {version} is out.")
+}
+
+pub fn update_ready(version: Version) -> String {
+    format!("Cartouche {version} is ready.")
 }
 
 pub fn update_downloading(percent: u8) -> String {

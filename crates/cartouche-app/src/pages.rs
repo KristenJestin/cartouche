@@ -24,7 +24,7 @@ use crate::pixel::Frame;
 use crate::saves;
 use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
-use crate::update::{Step, Updates};
+use crate::update::{Step, Updates, Version, Way};
 
 /// What is said at the top of the home, and the button of its last line.
 pub(crate) const BAND: &str = "band-lines";
@@ -1353,14 +1353,23 @@ fn server_line(s: &State, room: f32) -> Option<Line> {
 
 /// What the player is told of a newer version, if there is one, with what they can do about it.
 fn update_line(updates: &Updates, room: f32) -> Option<Line> {
-    let (words, action) = match updates.step() {
+    let step = updates.step();
+    let (words, action) = match step {
         Step::UpToDate => return None,
         Step::Offered(version) => (
             strings::update_offered(version),
-            Some(strings::UPDATE_INSTALL),
+            Some(match updates.way() {
+                Way::System => strings::UPDATE_INSTALL,
+                Way::Itself => strings::UPDATE,
+                Way::Page => strings::UPDATE_PAGE,
+            }),
         ),
         Step::Downloading(_, percent) => (strings::update_downloading(percent), None),
         Step::Installing(version) => (strings::update_installing(version), None),
+        Step::Ready(version) => (
+            strings::update_ready(version),
+            Some(strings::UPDATE_RESTART),
+        ),
         Step::Failed(_) => (
             strings::UPDATE_FAILED.to_owned(),
             Some(strings::UPDATE_RETRY),
@@ -1370,7 +1379,19 @@ fn update_line(updates: &Updates, room: f32) -> Option<Line> {
         .map(|name| {
             let updates = updates.clone();
             let (act, width) = act(INSTALL, name);
-            (act.on_press(move |_: &mut State| updates.install()), width)
+            let act =
+                act.on_press(
+                    move |_: &mut State, tx: &mut Tx| match (&step, updates.way()) {
+                        (Step::Offered(version), Way::Page) => open_page(*version, tx),
+                        (Step::Ready(_), _) => {
+                            if updates.restart() {
+                                tx.quit();
+                            }
+                        }
+                        _ => updates.install(),
+                    },
+                );
+            (act, width)
         })
         .unzip();
     let said = vec![("update-words", words, colour::words())];
@@ -1382,6 +1403,17 @@ fn update_line(updates: &Updates, room: f32) -> Option<Line> {
         room,
         width.unwrap_or_default(),
     ))
+}
+
+fn open_page(version: Version, tx: &mut Tx) {
+    let page = Updates::page(version);
+    let unopened = strings::no_browser(&page);
+    let asked = tx.open_url_then(&page, |s: &mut State, opened, tx| {
+        if opened.is_err() {
+            s.say(unopened, tx);
+        }
+    });
+    debug_assert!(asked.is_ok(), "the address is ours");
 }
 
 /// A line at the top, for a moment, where no button is.

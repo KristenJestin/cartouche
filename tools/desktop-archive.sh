@@ -13,7 +13,8 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "Cartouche has no build for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
-cargo build --release --locked -p cartouche-app --bin cartouche
+# The version it says it is, and looks for newer ones from.
+CARTOUCHE_VERSION=$version cargo build --release --locked -p cartouche-app --bin cartouche
 tools/fetch-cores.sh "$system"
 
 name=cartouche-$version-$system
@@ -30,6 +31,8 @@ if [ "$system" = linux-x86_64 ]; then
   cp assets/linux/org.cartouche.app.desktop "$stage/share/applications/"
   cp assets/linux/org.cartouche.app.svg "$stage/share/icons/hicolor/scalable/apps/"
 fi
+# What is at the top of the archive: the app updates itself only where it finds its program, `cores`
+# and `licenses` and nothing else (`OURS` in crates/cartouche-app/src/platform/folder.rs).
 # Beside the program until there is a real package. Windows has its icon inside the program.
 if [ "$system" = macos-arm64 ]; then cp assets/icon/cartouche.icns "$stage/"; fi
 if [ "$system" = windows-x86_64 ]; then

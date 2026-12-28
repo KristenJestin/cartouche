@@ -44,7 +44,7 @@ pub fn app(source: Source) -> App<State> {
     app_with(source, None)
 }
 
-/// The same, which says when a newer version is out. Not on a computer, nor in a local build.
+/// The same, which says when a newer version is out. Not in a local build.
 pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
     started(source, updates, None)
 }
@@ -117,12 +117,12 @@ pub fn run() {
     let machine = Machine {
         folders: Folders {
             cores: platform::cores(),
-            data,
+            data: data.clone(),
         },
         speakers: Some(platform::speakers()),
         touch_buttons: platform::HAS_TOUCH,
     };
-    let updates = platform::updates();
+    let updates = platform::updates(&data, &folder(AppDirs::cache));
     if let Some(updates) = &updates {
         updates.start();
     }

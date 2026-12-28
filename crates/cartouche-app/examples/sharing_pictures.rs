@@ -79,11 +79,14 @@ impl Screen {
 
 /// What another app keeps of this moment: the bytes of the emulator, with the game's save in them.
 fn moment(save: &[u8]) -> Vec<u8> {
+    // A smaller one is known from the list alone not to load.
+    let size: u32 = 17 << 20;
     let mut state = b"MELN".to_vec();
     state.extend([14, 0, 0, 0]);
-    state.extend((save.len() as u32 + 16).to_le_bytes());
+    state.extend(size.to_le_bytes());
     state.extend([0; 4]);
     state.extend(save);
+    state.resize(size as usize, 0);
     state
 }
 
@@ -124,7 +127,7 @@ fn main() {
     let server = FakeRomm::start();
     server.has(7, NAME, SCRIPT.as_bytes());
     let device = tempfile::tempdir().unwrap();
-    let key = install(device.path()).games()[0].key;
+    drop(install(device.path()));
     let data = device.path().join("data");
     let launch = || {
         let machine = Machine {
@@ -147,12 +150,7 @@ fn main() {
         }
     };
     let mut screen = launch();
-    let cover = if number(width) >= 900.0 {
-        key.to_string()
-    } else {
-        format!("DS/line/{key}")
-    };
-    screen.until(&cover);
+    screen.until("resume");
 
     // The first time, with a server that takes its time.
     let is_open = Arc::new(AtomicBool::new(false));
@@ -164,7 +162,7 @@ fn main() {
         }
         None
     });
-    screen.click(&cover);
+    screen.click("resume");
     screen.until("start-without");
     screen.draw("looking");
     is_open.store(true, Ordering::SeqCst);
@@ -173,9 +171,9 @@ fn main() {
     drop(screen);
     server.has_state(3, 7, "Mist Lanterns.state", &moment(&[1; 8192]));
     let mut screen = launch();
-    screen.until(&cover);
+    screen.until("resume");
     screen.rest(1500);
-    screen.click(&cover);
+    screen.click("resume");
     screen.until("opens-on-moment");
     screen.draw("first-offer-moment");
     server.state().states.clear();
@@ -184,9 +182,9 @@ fn main() {
     server.has_save(9, 7, "Mist Lanterns 9.sav", b"PK\x03\x04 not a zip");
     server.state().saves.last_mut().unwrap().0["updated_at"] = "2026-01-05T03:04:05+00:00".into();
     let mut screen = launch();
-    screen.until(&cover);
+    screen.until("resume");
     screen.rest(1500);
-    screen.click(&cover);
+    screen.click("resume");
     screen.until("unread-save");
     screen.draw("first-offer-unread");
     // What the game saves from here on cannot leave.

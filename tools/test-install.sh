@@ -70,9 +70,10 @@ url=http://127.0.0.1:$(cat "$work/port")
 
 # A copy of what desktop-archive.sh reads, where fetching the emulators and building are faked.
 tree=$work/tree
-mkdir -p "$tree/tools" "$tree/fakebin"
+mkdir -p "$tree/tools" "$tree/fakebin" "$tree/crates/cartouche-app"
 cp "$root/tools/desktop-archive.sh" "$root/tools/licences.sh" "$root/tools/cores.txt" "$tree/tools/"
 cp -R "$root/licenses" "$root/LICENSE" "$root/assets" "$tree/"
+cp -R "$root/crates/cartouche-app/fonts" "$tree/crates/cartouche-app/"
 cat >"$tree/tools/fetch-cores.sh" <<'SH'
 #!/bin/sh
 mkdir -p cores/linux-x86_64

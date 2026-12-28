@@ -35,7 +35,7 @@ impl Phone {
 
     fn at_home((name, script): (&str, &str), window: (f32, f32)) -> Phone {
         let mut phone = Phone::with((name, script), window, true, true);
-        phone.until("the home", |phone| phone.shows("GBA"));
+        phone.until("the home", |phone| phone.shows("resume"));
         phone
     }
 
@@ -54,9 +54,7 @@ impl Phone {
     }
 
     fn play_from_home(&mut self) {
-        let library = self.screen.state.library.clone().unwrap();
-        let key = library.games()[0].key.unwrap();
-        self.screen.click(&format!("GBA/line/{key}"));
+        self.screen.click("resume");
         self.runs();
     }
 

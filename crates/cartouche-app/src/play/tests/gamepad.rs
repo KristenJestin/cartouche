@@ -154,11 +154,9 @@ fn a_gamepad_that_leaves_in_game_pauses_it_and_the_touch_buttons_come_back() {
 #[test]
 fn a_gamepad_there_before_the_game_hides_the_touch_buttons_from_the_start() {
     let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
-    phone.until("the home", |phone| phone.shows("GBA"));
+    phone.until("the home", |phone| phone.shows("resume"));
     phone.plug();
-    let library = phone.screen.state.library.clone().unwrap();
-    let key = library.games()[0].key.unwrap();
-    phone.screen.click(&format!("GBA/line/{key}"));
+    phone.screen.click("resume");
     phone.until("the game runs", |phone| phone.shows("top-screen"));
     assert!(!phone.shows("a"));
 }
@@ -370,16 +368,22 @@ fn the_right_stick_is_a_stylus_and_so_is_the_finger() {
 #[test]
 fn the_gamepad_goes_around_the_home_and_starts_a_game() {
     let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
-    phone.until("the home", |phone| phone.shows("GBA"));
+    phone.until("the home", |phone| phone.shows("resume"));
     phone.plug();
-    phone.hit(Control::Dpad(Way::Down));
-    assert_ne!(phone.focus(), "", "something has the focus");
-    for _ in 0..6 {
+    assert_eq!(phone.focus(), "resume", "one press plays");
+    let mut seen = Vec::new();
+    for _ in 0..4 {
         phone.axis(Axis::LeftY, 1.0);
         phone.axis(Axis::LeftY, 0.0);
         phone.settle();
+        seen.push(phone.focus());
+    }
+    assert_eq!(seen, ["saves", "all-games", "add", "change-keys"]);
+    for _ in 0..4 {
+        phone.hit(Control::Dpad(Way::Up));
     }
     let on = phone.focus();
+    assert_eq!(on, "resume");
     phone.hit(Control::East);
     assert!(phone.play().is_some(), "from {on}");
     phone.until("the game is there", |phone| phone.shows("top-screen"));
@@ -526,7 +530,7 @@ fn the_keys_of_the_keyboard_change_too() {
 fn the_screen_of_the_keys_opens_from_the_home() {
     for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
         let mut phone = Phone::with(("Comet Drift.gba", GBA.1), window, true, true);
-        phone.until("the home", |phone| phone.shows("home-screen"));
+        phone.until("the home", |phone| phone.shows("change-keys"));
         phone.screen.click("change-keys");
         phone.settle();
         assert!(phone.shows("keys-screen") && phone.place("home-screen")[2] == 0.0);
@@ -664,4 +668,83 @@ fn keys_changed_before_the_update_stay_as_they_are() {
     phone.plug_in(xbox);
     phone.pad(Control::East, true);
     phone.holds(&[A]);
+}
+
+/// A home of `count` invented games, which are not played.
+fn home_of(count: usize, window: (f32, f32)) -> Phone {
+    use crate::library::{Console, Game, Library, Place};
+    let mut phone = Phone::with(("Comet Drift.gba", GBA.1), window, true, true);
+    phone.until("the home", |phone| phone.shows("resume"));
+    phone.app.update(move |state, _| {
+        let game = |i: usize| Game {
+            key: None,
+            title: format!("Game {}", i + 1),
+            console: Console::Gba,
+            cover: None,
+            last_played: None,
+            picture: None,
+            place: Place::OnDevice(None),
+        };
+        let library = Library::new((0..count).map(game).collect());
+        state.library = Some(std::rc::Rc::new(library));
+    });
+    phone.settle();
+    phone.plug();
+    phone
+}
+
+#[test]
+fn the_gamepad_changes_the_game_and_opens_what_the_home_has() {
+    for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
+        let mut phone = home_of(3, window);
+        let page = |phone: &Phone| phone.screen.state.page();
+        phone.hit(Control::Dpad(Way::Right));
+        assert_eq!((page(&phone), phone.focus()), (1, "resume".into()));
+        phone.hit(Control::R1);
+        assert_eq!(page(&phone), 2);
+        phone.hit(Control::R1);
+        assert_eq!(page(&phone), 2, "there is none after the last one");
+        phone.hit(Control::L1);
+        phone.hit(Control::Dpad(Way::Left));
+        assert_eq!(page(&phone), 0);
+        // The console's X is at the top, its Y at the left.
+        phone.hit(Control::North);
+        assert!(phone.shows("notice"), "the saves");
+        phone.hit(Control::West);
+        assert!(phone.shows("search-screen"));
+        phone.hit(Control::South);
+        assert!(!phone.shows("search-screen"));
+        phone.hit(Control::East);
+        assert!(phone.shows("notice"), "the game");
+    }
+}
+
+#[test]
+fn the_gamepad_goes_from_the_last_game_into_the_grid_and_back() {
+    for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
+        let mut phone = home_of(30, window);
+        assert_eq!(phone.focus(), "resume");
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            phone.hit(Control::Dpad(Way::Down));
+            seen.push(phone.focus());
+            if phone.focus().parse::<usize>().is_ok_and(|rank| rank > 9) {
+                break;
+            }
+        }
+        let rank = phone.focus().parse::<usize>();
+        assert!(rank.is_ok_and(|rank| rank > 9), "{window:?}: {seen:?}");
+        for _ in 0..12 {
+            phone.hit(Control::Dpad(Way::Up));
+            seen.push(phone.focus());
+        }
+        assert!(
+            phone.focus().parse::<usize>().is_err(),
+            "{window:?}: {seen:?}"
+        );
+        assert!(
+            phone.place("resume")[1] > 40.0,
+            "{window:?}: its name is seen too"
+        );
+    }
 }

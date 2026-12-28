@@ -134,7 +134,6 @@ fn main() {
     let library = data.join("library");
     let kept = Library::open(&library).unwrap();
     kept.add(&Files::new([game])).unwrap();
-    let key = kept.games()[0].key;
     drop(kept);
     let machine = Machine {
         folders: Folders {
@@ -154,12 +153,7 @@ fn main() {
         folder,
     };
 
-    let cover = if number(width) >= 900.0 {
-        key.to_string()
-    } else {
-        format!("DS/line/{key}")
-    };
-    screen.click(&cover);
+    screen.click("resume");
     screen.until("the game", |screen| screen.shows("top-screen"));
     screen.back();
     screen.draw("menu");

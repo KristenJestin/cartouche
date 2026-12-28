@@ -15,11 +15,6 @@ pub(crate) fn row_key(action: Action) -> String {
     format!("key-{}", action.name())
 }
 
-pub(crate) fn change_keys() -> El {
-    icon_button(super::CHANGE_KEYS, strings::CHANGE_KEYS, &icons::KEYS)
-        .on_press(|s: &mut State, tx: &mut Tx| s.open_keys(tx))
-}
-
 /// `width`: of the window, without what the system covers.
 pub(crate) fn keys(s: &State, screen: &KeysScreen, width: f32, bottom: f32) -> El {
     let controls = &s.controls;

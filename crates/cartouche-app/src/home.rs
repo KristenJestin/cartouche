@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use cartouche_core::layout::Button;
 use cartouche_input::Store;
 use cartouche_library::Error;
 use rune::{
@@ -16,11 +17,11 @@ use rune::{
 
 use crate::add::Add;
 use crate::controls::Controls;
-use crate::covers::Covers;
 use crate::games::Games;
 use crate::invented;
-use crate::layout::{Grid, GridPlace, Layout, Place};
+use crate::layout::{GRID_FROM, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
+use crate::looks::Looks;
 use crate::measure::{self, Pass, Recorder};
 use crate::play::{self, Machine, Mode, Play, Start, Then};
 use crate::saves::Saves;
@@ -31,9 +32,16 @@ use crate::update::Updates;
 
 /// The scrolling lists, by their name on the screen.
 pub(crate) const HOME: &str = "home";
+pub(crate) const PAGES: &str = "pages";
 pub(crate) const RESULTS: &str = "results";
 pub(crate) const MEASURED: &str = "measured";
+pub(crate) const CLOSE_ALL: &str = "close-search";
 pub(crate) const SEARCH_FIELD: &str = "search-field";
+
+/// What names a page: see [`State::page_stopped`].
+pub(crate) fn page_key(page: usize) -> String {
+    format!("page-{page}")
+}
 
 /// Where the games come from.
 #[derive(Clone)]
@@ -93,13 +101,17 @@ pub struct State {
     arriving: Arriving,
     /// `None` when they are invented.
     pub(crate) games: Option<Games>,
-    pub(crate) covers: Option<Rc<Covers>>,
+    pub(crate) looks: Option<Rc<Looks>>,
     pub(crate) screen: Screen,
 
     /// The layout the view last used. The view only has `&State`.
-    pub(crate) layout: Cell<Option<(Layout, Grid)>>,
-    placed: Placed<Place>,
-    placed_results: Placed<GridPlace>,
+    pub(crate) layout: Cell<Option<Layout>>,
+    /// The game shown, by its rank, while there are few of them.
+    page: usize,
+    /// How wide the pages were the last time one was shown.
+    pages: f32,
+    placed: Placed,
+    placed_results: Placed,
 
     pub(crate) query: TextEdit,
     pub(crate) found: Rc<Vec<usize>>,
@@ -115,7 +127,7 @@ pub struct State {
     /// None where the app does not update itself: on a computer, or in a local build.
     pub(crate) updates: Option<Updates>,
 
-    /// How many times in a row the app's name was pressed, and when it last was.
+    /// How many times in a row the name of a game was pressed, and when it last was.
     name_presses: (u32, f64),
     /// How far the measured list scrolls, once it is laid out.
     pub(crate) measured_end: f32,
@@ -138,26 +150,26 @@ pub struct State {
 
 /// A place in a list, and the layout the list is at that place in.
 #[derive(Default)]
-struct Placed<P> {
-    place: P,
-    layout: Option<(Layout, Grid)>,
+struct Placed {
+    place: Place,
+    layout: Option<Layout>,
     /// The list is being put at `place`: what it says next is not the player's scroll, and may
     /// be short of it when the list ends before.
     putting: bool,
 }
 
-impl<P: Copy> Placed<P> {
+impl Placed {
     /// The list moved, or its window changed. The place follows the player's scroll, and the
-    /// list goes back to the place after a rotation.
-    fn scrolled(&mut self, layout: (Layout, Grid), read: impl FnOnce() -> P, put: impl FnOnce(P)) {
+    /// list goes back to the place after a rotation. `head`: what is above the grid.
+    fn scrolled(&mut self, layout: Layout, head: f32, y: f32, put: impl FnOnce(f32)) {
         if self.layout.is_some_and(|before| before != layout) {
             self.layout = Some(layout);
             self.putting = true;
-            put(self.place);
+            put(self.place.y(layout.grid, head));
         } else {
             self.layout = Some(layout);
             if !std::mem::take(&mut self.putting) {
-                self.place = read();
+                self.place = Place::at(y, layout.grid, head);
             }
         }
     }
@@ -185,9 +197,11 @@ impl State {
             waker: None,
             library,
             arriving: Arriving::default(),
-            covers: None,
+            looks: None,
             screen: Screen::Home,
             layout: Cell::new(None),
+            page: 0,
+            pages: 0.0,
             placed: Placed::default(),
             placed_results: Placed::default(),
             query: TextEdit::new(""),
@@ -345,6 +359,10 @@ impl State {
             self.was_played();
             self.saves = None;
             self.end_game(tx);
+            // The game just left is the last one played.
+            self.page = 0;
+            tx.scroll_to_instant(PAGES, 0.0, 0.0);
+            tx.scroll_to_y(HOME, 0.0);
             if self.controls.pads.any() {
                 tx.focus_when_shown("resume", self.controls.by_pad);
             }
@@ -435,7 +453,7 @@ impl State {
     }
 
     pub(crate) fn setup(&mut self, waker: Waker) {
-        self.covers = Some(Rc::new(Covers::new(waker.clone())));
+        self.looks = Some(Rc::new(Looks::new(waker.clone())));
         self.waker = Some(waker.clone());
         if let Some(updates) = &self.updates {
             updates.set_waker(waker.clone());
@@ -464,11 +482,7 @@ impl State {
         if let Some(saves) = &self.saves {
             return saves.is_settled();
         }
-        self.library.is_some()
-            && self
-                .covers
-                .as_ref()
-                .is_some_and(|covers| covers.is_settled())
+        self.library.is_some() && self.looks.as_ref().is_some_and(|looks| looks.is_settled())
     }
 
     /// Why the games of the device could not be read.
@@ -484,18 +498,13 @@ impl State {
             self.search();
             changed = true;
         }
+        self.keep_page(tx);
         // What the games become waits for the end of the one being played: nothing builds the view
         // meanwhile.
         if !matches!(self.screen, Screen::Play(_)) {
             changed |= self.poll_games(tx);
             changed |= self.poll_add(tx);
-        }
-        if let Some(covers) = &self.covers {
-            let progress = covers.advance(now);
-            changed |= progress.arrived;
-            if progress.hurry {
-                tx.wake_after(Duration::ZERO);
-            }
+            changed |= self.poll_looks(now, tx);
         }
         if self.notice.is_some() && now >= self.notice_until {
             self.notice = None;
@@ -513,16 +522,24 @@ impl State {
         changed | self.poll_measure(now, tx)
     }
 
+    fn poll_looks(&self, now: f64, tx: &mut Tx) -> bool {
+        let Some(looks) = &self.looks else {
+            return false;
+        };
+        let progress = looks.advance(now);
+        if progress.hurry {
+            tx.wake_after(Duration::ZERO);
+        }
+        progress.arrived
+    }
+
     fn poll_games(&mut self, tx: &mut Tx) -> bool {
         let Some(games) = self.games.clone() else {
             return false;
         };
         let mut changed = games.take_changed();
         if let Some(library) = games.take_library() {
-            self.library = Some(Rc::new(library));
-            if matches!(self.screen, Screen::Search) {
-                self.search();
-            }
+            self.turn_library(library, tx);
             changed = true;
         }
         if let Some(why) = games.take_failed().last() {
@@ -575,30 +592,163 @@ impl State {
         tx.wake_at(self.notice_until);
     }
 
+    /// A key that nothing on the screen took.
     pub(crate) fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.is_covered() {
+        if self.is_covered() || !matches!(self.screen, Screen::Home) {
             return false;
         }
-        match (&key.key, &self.screen) {
-            (Key::Text(text), Screen::Home) if text == "/" => {
-                self.open_search(tx);
-                true
+        match &key.key {
+            Key::Command('f') => self.open_search(tx),
+            Key::Enter if tx.focused().is_none() => {
+                if let Some(game) = self.shown().cloned() {
+                    self.press_game(&game, tx);
+                }
             }
-            (Key::Command('f'), Screen::Home) => {
-                self.open_search(tx);
-                true
-            }
-            _ => false,
+            Key::Text(text) => match text.to_lowercase().as_str() {
+                "/" => self.open_search(tx),
+                "s" => self.open_saves_shown(tx),
+                "g" => self.open_all(tx),
+                "+" | "=" => self.open_add(tx),
+                "k" => self.open_keys(tx),
+                _ => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Before anything on the screen: the arrows, which are also a gamepad's directions, go from
+    /// game to game, and along the buttons of the one that is shown.
+    pub(crate) fn key_first(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        let shows_pages = matches!(self.screen, Screen::Home) && !self.is_covered();
+        if !shows_pages || self.has_grid() || self.shown().is_none() {
+            return false;
+        }
+        let page = page_key(self.page);
+        match key.key {
+            Key::Left => self.turn_page(-1, tx),
+            Key::Right => self.turn_page(1, tx),
+            Key::Up => tx.focus_previous_in(page, true),
+            Key::Down => tx.focus_next_in(page, true),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A button of a gamepad, by what it is on the console. Returns whether the home took it.
+    pub(crate) fn home_button(&mut self, button: Button, tx: &mut Tx) -> bool {
+        if self.is_covered() || !matches!(self.screen, Screen::Home) || self.shown().is_none() {
+            return false;
+        }
+        match button {
+            Button::X => self.open_saves_shown(tx),
+            Button::Y => self.open_all(tx),
+            Button::L if !self.has_grid() => self.turn_page(-1, tx),
+            Button::R if !self.has_grid() => self.turn_page(1, tx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Enough games for a grid under the last one.
+    pub(crate) fn has_grid(&self) -> bool {
+        let games = self.library.as_ref().map(|library| library.games().len());
+        games.unwrap_or_default() >= GRID_FROM
+    }
+
+    /// The rank of the game that is shown large.
+    pub(crate) fn page(&self) -> usize {
+        if self.has_grid() { 0 } else { self.page }
+    }
+
+    fn shown(&self) -> Option<&Game> {
+        self.library.as_ref()?.games().get(self.page())
+    }
+
+    fn open_saves_shown(&mut self, tx: &mut Tx) {
+        if let Some(game) = self.shown().cloned() {
+            self.open_saves_of(&game, tx);
         }
     }
 
+    /// The game `by` further, if there is one.
+    pub(crate) fn turn_page(&mut self, by: isize, tx: &mut Tx) {
+        let count = self
+            .library
+            .as_ref()
+            .map_or(0, |library| library.games().len());
+        let Some(page) = self
+            .page
+            .checked_add_signed(by)
+            .filter(|page| *page < count)
+        else {
+            return;
+        };
+        self.page = page;
+        tx.scroll_to(PAGES, page as f32 * self.pages, 0.0);
+        if tx.focused().is_some() || self.controls.by_pad {
+            tx.focus_when_shown("resume", tx.by_keys() || self.controls.by_pad);
+        }
+    }
+
+    /// The pages stopped on this one, after a swipe.
+    pub(crate) fn page_stopped(&mut self, key: Option<&str>) {
+        let page = key.and_then(|key| key.strip_prefix("page-")?.parse().ok());
+        if let Some(page) = page {
+            self.page = page;
+        }
+    }
+
+    /// The window changed: the same game stays.
+    fn keep_page(&mut self, tx: &mut Tx) {
+        let Some(layout) = self.layout.get() else {
+            return;
+        };
+        if self.pages != layout.window.0 {
+            self.pages = layout.window.0;
+            tx.scroll_to_instant(PAGES, self.page as f32 * self.pages, 0.0);
+        }
+    }
+
+    /// Other games, or in another order: the one that is shown stays, unless it is the last one
+    /// played, whose place is the first.
+    fn turn_library(&mut self, library: Library, tx: &mut Tx) {
+        let shown = self.shown().map(|game| (game.key, game.title.clone()));
+        let page = if self.page == 0 {
+            0
+        } else {
+            let is_it = |game: &Game| Some((game.key, game.title.clone())) == shown;
+            library.games().iter().position(is_it).unwrap_or(0)
+        };
+        self.library = Some(Rc::new(library));
+        if page != self.page {
+            self.page = page;
+            tx.scroll_to_instant(PAGES, page as f32 * self.pages, 0.0);
+        }
+        if matches!(self.screen, Screen::Search) {
+            self.search();
+        }
+    }
+
+    /// The games, with the keyboard in the field.
     pub(crate) fn open_search(&mut self, tx: &mut Tx) {
+        self.show_all();
+        tx.focus_when_shown(SEARCH_FIELD, false);
+    }
+
+    /// The games, without a phone's keyboard over them.
+    pub(crate) fn open_all(&mut self, tx: &mut Tx) {
+        self.show_all();
+        tx.focus_when_shown(CLOSE_ALL, tx.by_keys() || self.controls.by_pad);
+    }
+
+    fn show_all(&mut self) {
         self.query = TextEdit::new("");
         self.searched.clear();
         self.placed_results = Placed::default();
         self.search();
+        self.notice = None;
         self.screen = Screen::Search;
-        tx.focus_when_shown(SEARCH_FIELD, false);
     }
 
     fn search(&mut self) {
@@ -607,35 +757,29 @@ impl State {
         }
     }
 
-    pub(crate) fn close(&mut self) {
+    pub(crate) fn close(&mut self, tx: &mut Tx) {
         self.recorder.borrow_mut().stop();
         self.screen = Screen::Home;
+        if self.controls.by_pad {
+            // Its next press does something.
+            tx.focus_when_shown("resume", true);
+        }
     }
 
     pub(crate) fn home_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
         tx.live_only();
-        let (Some((layout, grid)), Some(library)) = (self.layout.get(), &self.library) else {
-            return;
-        };
-        let shelves: Vec<usize> = library.shelves().iter().map(|(_, on)| on.len()).collect();
-        let has_card = library.last_played().is_some();
-        self.placed.scrolled(
-            (layout, grid),
-            || Place::at(at.offset[1], &layout, has_card, &shelves),
-            |place| tx.scroll_to_y(HOME, place.y(&layout, has_card, &shelves)),
-        );
+        if let Some(layout) = self.layout.get() {
+            let put = |y| tx.scroll_to_y(HOME, y);
+            self.placed.scrolled(layout, layout.head, at.offset[1], put);
+        }
     }
 
     pub(crate) fn results_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
         tx.live_only();
-        let Some((layout, grid)) = self.layout.get() else {
-            return;
-        };
-        self.placed_results.scrolled(
-            (layout, grid),
-            || GridPlace::at(at.offset[1], grid),
-            |place| tx.scroll_to_y(RESULTS, place.y(grid)),
-        );
+        if let Some(layout) = self.layout.get() {
+            let put = |y| tx.scroll_to_y(RESULTS, y);
+            self.placed_results.scrolled(layout, 0.0, at.offset[1], put);
+        }
     }
 
     /// Five presses in a row, and not a long one: in a real window Rune did not report those.
@@ -667,8 +811,8 @@ impl State {
     }
 
     pub(crate) fn run_measure(&mut self, tx: &mut Tx) {
-        if let Some(covers) = &self.covers {
-            covers.clear();
+        if let Some(looks) = &self.looks {
+            looks.clear();
         }
         self.measured_end = 0.0;
         self.screen = Screen::Measure(Measure::Running {

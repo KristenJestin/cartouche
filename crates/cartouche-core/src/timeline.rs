@@ -300,6 +300,33 @@ pub fn newest_place(folder: &Path) -> io::Result<u64> {
     Ok(newest)
 }
 
+/// The last picture the game left in the timeline kept in `folder`, open or not: of its main screen,
+/// which is the top one of a DS. `None` when there is none that can be read.
+pub fn last_picture(folder: &Path) -> io::Result<Option<Picture>> {
+    let found = match std::fs::read_dir(folder.join(ENTRIES)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        entries => entries?,
+    };
+    let mut entries = Vec::new();
+    for found in found {
+        let path = found?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // Unlike `read_entries` this leaves a write that goes on alone: someone else is at it.
+        if name.ends_with(PART) || name.starts_with('.') {
+            continue;
+        }
+        if let Some(order) = name.split_once('-').and_then(|(n, _)| n.parse().ok()) {
+            entries.push((order, path));
+        }
+    }
+    entries.sort_unstable_by_key(|(order, _): &(u64, _)| std::cmp::Reverse(*order));
+    // A save made elsewhere, or found on the disk, has no picture: one before it does.
+    Ok(entries.into_iter().find_map(|(order, path)| {
+        let screens = entry::decode(&path, order).ok()?.picture().ok()?;
+        screens.into_iter().next()
+    }))
+}
+
 /// `None` when there is no such file, or an empty one.
 fn read_save(path: &Path) -> io::Result<Option<(Vec<u8>, SystemTime)>> {
     match std::fs::read(path) {

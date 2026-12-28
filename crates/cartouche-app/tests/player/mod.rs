@@ -161,6 +161,11 @@ impl Player {
         self.0.find(key).is_some()
     }
 
+    /// Now, and not among what was said since the launch.
+    pub fn has(&self, button: &str) -> bool {
+        self.0.find_by_role("button", button).is_ok()
+    }
+
     pub fn click(&mut self, key: &str) {
         assert!(self.shows(key), "{key} is not on the screen");
         self.0.click(key);

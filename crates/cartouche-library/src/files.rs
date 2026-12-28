@@ -39,6 +39,7 @@ fn look(path: &Path, name: &str) -> Result<Listed, Error> {
         size,
         sha1: Some(rom.sha1),
         cover: None,
+        logo: None,
     })
 }
 

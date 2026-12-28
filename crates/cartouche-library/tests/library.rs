@@ -43,6 +43,8 @@ struct Fake {
     /// Where each request for a game started.
     asked: Mutex<Vec<u64>>,
     covers_asked: AtomicUsize,
+    logos: Mutex<HashMap<Key, Result<Vec<u8>, Error>>>,
+    logos_asked: AtomicUsize,
     no_ranges: bool,
     /// Reached by a game's first read, then left: the test acts between the two.
     gate: Option<Arc<Barrier>>,
@@ -85,6 +87,7 @@ impl Fake {
             size: bytes.len() as u64,
             sha1,
             cover: None,
+            logo: None,
         });
         self.files.lock().unwrap().insert(key, bytes.to_vec());
         key
@@ -144,6 +147,12 @@ impl Source for Fake {
         }
         let covers = self.covers.lock().unwrap();
         covers.get(game).cloned().ok_or(Error::NotFound)
+    }
+
+    fn logo(&self, game: &Key) -> Result<Vec<u8>, Error> {
+        self.logos_asked.fetch_add(1, Ordering::Relaxed);
+        let logos = self.logos.lock().unwrap();
+        logos.get(game).cloned().unwrap_or(Err(Error::NotFound))
     }
 
     fn saves(&self, _: &Key) -> Result<Vec<Save>, Error> {
@@ -825,4 +834,196 @@ fn a_source_that_is_gone_is_not_asked_for_every_cover() {
     // Only those three were bad: the next refresh starts with the others.
     library.refresh(&source).unwrap();
     assert_eq!(with_cover(&library), 6);
+}
+
+// Logos.
+
+/// A PNG made here: `pixel` says the red, green, blue and alpha of each place.
+fn png(width: u32, height: u32, interlaced: bool, pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().unwrap();
+    assert!(
+        !interlaced,
+        "the encoder cannot write it: see interlaced_png"
+    );
+    let mut stream = writer.stream_writer().unwrap();
+    let mut row = Vec::new();
+    for y in 0..height {
+        row.clear();
+        row.extend((0..width).flat_map(|x| pixel(x, y)));
+        stream.write_all(&row).unwrap();
+    }
+    stream.finish().unwrap();
+    writer.finish().unwrap();
+    file
+}
+
+fn pixels(file: &Path) -> (u32, u32, Vec<[u8; 4]>) {
+    let decoder = png::Decoder::new(Cursor::new(fs::read(file).unwrap()));
+    let mut reader = decoder.read_info().unwrap();
+    let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut bytes).unwrap();
+    assert_eq!(frame.color_type, png::ColorType::Rgba);
+    let (pixels, _) = bytes.as_chunks::<4>();
+    (frame.width, frame.height, pixels.to_vec())
+}
+
+const RED: [u8; 4] = [255, 0, 0, 255];
+/// Transparent, with a colour that must not show in what is around it.
+const CLEAR: [u8; 4] = [0, 255, 0, 0];
+
+fn logo() -> Vec<u8> {
+    png(4, 2, false, |x, _| if x < 2 { RED } else { CLEAR })
+}
+
+/// A game whose logo the source gives as `bytes`, under this version.
+fn has_logo(source: &Fake, bytes: Result<Vec<u8>, Error>, version: &str) -> Key {
+    let key = source.has("Comet Drift", &game_bytes(1));
+    gives_logo(source, key, bytes, version);
+    key
+}
+
+fn gives_logo(source: &Fake, key: Key, bytes: Result<Vec<u8>, Error>, version: &str) {
+    let mut listing = source.listing.lock().unwrap();
+    let game = listing.games.iter_mut().find(|game| game.key == key);
+    game.unwrap().logo = Some(Key::of_place(&["logo", version]));
+    source.logos.lock().unwrap().insert(key, bytes);
+}
+
+fn asked(source: &Fake) -> usize {
+    source.logos_asked.load(Ordering::Relaxed)
+}
+
+#[test]
+fn a_source_made_for_the_test_gives_a_logo_that_stays_without_network() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Fake::default();
+    has_logo(&source, Ok(logo()), "1");
+    let library = Library::open(folder.path()).unwrap();
+    library.refresh(&source).unwrap();
+    let kept = only(&library).logo.unwrap();
+    assert_eq!(pixels(&kept), pixels_of_logo());
+
+    library.refresh(&source).unwrap();
+    assert_eq!(asked(&source), 1, "fetched once");
+    *source.offline.lock().unwrap() = true;
+    assert_eq!(library.refresh(&source).unwrap_err(), Error::Offline);
+    let library = Library::open(folder.path()).unwrap();
+    assert_eq!(only(&library).logo.unwrap(), kept);
+    assert_eq!(pixels(&kept), pixels_of_logo());
+}
+
+fn pixels_of_logo() -> (u32, u32, Vec<[u8; 4]>) {
+    // A transparent pixel has no colour of its own.
+    let row = [RED, RED, [0; 4], [0; 4]];
+    (4, 2, [row, row].concat())
+}
+
+#[test]
+fn a_game_without_a_logo_is_never_asked_for_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Fake::default();
+    source.has("Comet Drift", &game_bytes(1));
+    let library = Library::open(folder.path()).unwrap();
+    library.refresh(&source).unwrap();
+    library.refresh(&source).unwrap();
+    assert_eq!((only(&library).logo, asked(&source)), (None, 0));
+}
+
+#[test]
+fn a_huge_logo_is_reduced_and_keeps_its_transparency() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Fake::default();
+    let wide = png(7050, 3822, false, |x, _| if x < 3525 { RED } else { CLEAR });
+    has_logo(&source, Ok(wide), "1");
+    let library = Library::open(folder.path()).unwrap();
+    library.refresh(&source).unwrap();
+    let (width, height, pixels) = pixels(&only(&library).logo.unwrap());
+    assert_eq!((width, height), (1024, 555));
+    for row in pixels.chunks(1024) {
+        assert_eq!((row[0], row[511]), (RED, RED));
+        assert_eq!((row[512], row[1023]), ([0; 4], [0; 4]));
+    }
+}
+
+#[test]
+fn a_logo_that_is_no_picture_or_too_large_is_refused_and_the_game_stays() {
+    // Says it is 30000 pixels each way, and holds none of them.
+    let mut lies = Vec::new();
+    let encoder = png::Encoder::new(&mut lies, 30_000, 30_000);
+    drop(encoder.write_header().unwrap());
+    let whole = png(64, 64, false, |x, y| [x as u8, y as u8, 7, 200]);
+    for bytes in [
+        b"<html>not a picture</html>".to_vec(),
+        PNG.to_vec(),
+        whole[..whole.len() / 2].to_vec(),
+        lies,
+        vec![0; (16 << 20) + 1],
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let source = Fake::default();
+        has_logo(&source, Ok(bytes), "1");
+        let library = Library::open(folder.path()).unwrap();
+        assert_eq!(library.refresh(&source).unwrap().covers, Ok(()));
+        assert_eq!(only(&library).logo, None);
+        assert_eq!(count(&folder.path().join("logos")), 0);
+        // Not fetched again, even after a restart.
+        let library = Library::open(folder.path()).unwrap();
+        library.refresh(&source).unwrap();
+        assert_eq!(asked(&source), 1);
+        assert_eq!(only(&library).title, "Comet Drift");
+    }
+}
+
+#[test]
+fn a_logo_is_taken_again_when_it_changes_and_forgotten_with_the_game() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Fake::default();
+    let key = has_logo(&source, Ok(logo()), "1");
+    let library = Library::open(folder.path()).unwrap();
+    library.refresh(&source).unwrap();
+    let first = only(&library).logo.unwrap();
+
+    // One that cannot be had leaves the last one.
+    gives_logo(&source, key, Err(Error::Unavailable), "2");
+    assert_eq!(library.refresh(&source).unwrap().covers, Ok(()));
+    assert_eq!(only(&library).logo.unwrap(), first);
+    gives_logo(&source, key, Ok(logo()), "2");
+    library.refresh(&source).unwrap();
+    assert_ne!(only(&library).logo.unwrap(), first);
+    assert_eq!(asked(&source), 3);
+
+    source.listing.lock().unwrap().games.clear();
+    library.refresh(&source).unwrap();
+    Library::open(folder.path()).unwrap();
+    assert_eq!(count(&folder.path().join("logos")), 0);
+}
+
+#[test]
+fn a_library_written_without_logos_is_read_and_gets_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = Fake::default();
+    has_logo(&source, Ok(logo()), "1");
+    let library = Library::open(folder.path()).unwrap();
+    library.refresh(&source).unwrap();
+    // As the app wrote it before.
+    let index = folder.path().join("library.json");
+    let mut written: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+    let game = written["games"][0].as_object_mut().unwrap();
+    game.remove("logo");
+    game.remove("no_logo");
+    game["listed"].as_object_mut().unwrap().remove("logo");
+    fs::write(&index, written.to_string()).unwrap();
+    fs::remove_dir_all(folder.path().join("logos")).unwrap();
+
+    let library = Library::open(folder.path()).unwrap();
+    assert_eq!(only(&library).logo, None);
+    library.refresh(&source).unwrap();
+    assert!(only(&library).logo.is_some());
+    assert!(!folder.path().join("library.broken").exists());
 }

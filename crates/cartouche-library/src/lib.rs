@@ -17,6 +17,7 @@ mod error;
 mod files;
 mod key;
 mod library;
+mod picture;
 mod rom;
 mod source;
 mod vault;

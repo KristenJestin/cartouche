@@ -71,12 +71,38 @@ pub struct Rom {
     pub fs_name: String,
     pub fs_name_no_ext: String,
     pub path_cover_large: Option<String>,
+    /// The regions its file name says, such as `Europe`.
+    #[serde(default)]
+    pub regions: Vec<String>,
+    pub updated_at: Option<String>,
+    /// What two of the providers found. `{}` when one found nothing.
+    pub launchbox_metadata: Option<Launchbox>,
+    pub ss_metadata: Option<ScreenScraper>,
     #[serde(default)]
     pub missing_from_fs: bool,
     #[serde(default)]
     pub is_physical: bool,
     #[serde(default)]
     pub files: Vec<File>,
+}
+
+#[derive(Deserialize)]
+pub struct Launchbox {
+    pub images: Option<Vec<Image>>,
+}
+
+#[derive(Deserialize)]
+pub struct Image {
+    pub url: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub region: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ScreenScraper {
+    /// Among the server's own files.
+    pub logo_path: Option<String>,
 }
 
 /// `GET /api/roms/<id>`: a 404 when it is gone.

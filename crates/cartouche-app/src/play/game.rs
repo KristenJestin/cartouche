@@ -196,7 +196,6 @@ impl Game {
                 let Some((from, is_paused)) = opened.before(&inbox, say) else {
                     return say(Step::Over);
                 };
-                let chosen = from.clone();
                 let news = {
                     let (share, lent) = (opened.share.clone(), opened.lent.clone());
                     move |what: News| {
@@ -209,7 +208,11 @@ impl Game {
                     }
                 };
                 match start(&opened, from, folders, output, news) {
-                    Ok((session, elsewhere)) => {
+                    Ok(Started {
+                        session,
+                        chosen,
+                        elsewhere,
+                    }) => {
                         if is_paused && let Err(error) = session.pause() {
                             not_saved(error);
                         }
@@ -448,7 +451,7 @@ fn open(what: Start, folders: &Folders) -> Result<Opened, Error> {
 /// How long the server is waited for where the game has no save of its own.
 const LOOKING: Duration = Duration::from_secs(5);
 /// The same, once it is known that the server has a save, which is on its way.
-const COMING: Duration = Duration::from_secs(20);
+const COMING: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 20 });
 /// A quick answer makes no screen flash by.
 const AT_ONCE: Duration = Duration::from_millis(250);
 /// How often it is looked at whether the server answered.
@@ -484,12 +487,13 @@ impl Opened {
         let start = Instant::now();
         let (mut is_paused, mut is_said) = (false, false);
         let mut waits = is_shared && may_wait;
-        loop {
+        let is_too_long = loop {
             // In this order: an offer comes before the end of the run that found it.
             let limit = if share.is_coming() { COMING } else { LOOKING };
-            waits &= share.ended() == before && start.elapsed() < limit;
+            let is_too_long = waits && start.elapsed() >= limit;
+            waits &= share.ended() == before && !is_too_long;
             if share.offer().is_some() || !waits {
-                break;
+                break is_too_long;
             }
             if !is_said && start.elapsed() >= AT_ONCE {
                 is_said = true;
@@ -501,9 +505,11 @@ impl Opened {
                 Ok(Order::Without) => waits = false,
                 Ok(order) => is_paused = waits_after(&order, is_paused),
             }
-        }
+        };
+        // The save may be here, and only wait for the moment that goes with it.
+        let here = || is_too_long.then(|| share.here(&self.lent)).flatten();
         // It may have come with the player's own answer: they would not wait, and it is said later.
-        let Some(newer) = share.offer() else {
+        let Some(newer) = share.offer().or_else(here) else {
             say(Step::Starting);
             return Some((None, is_paused));
         };
@@ -538,14 +544,21 @@ fn waits_after(order: &Order, before: bool) -> bool {
     }
 }
 
-/// Says at the end whether the game was left somewhere it could not start from.
+struct Started {
+    session: Session,
+    /// What the player asked to start from, or the save that took its place.
+    chosen: Option<EntryId>,
+    /// It could not start from where the player wanted: it did from the save.
+    elsewhere: bool,
+}
+
 fn start(
     opened: &Opened,
     chosen: Option<EntryId>,
     folders: Folders,
     output: impl Fn() -> ToDevice,
     news: impl Fn(News) + Clone + Send + 'static,
-) -> Result<(Session, bool), Error> {
+) -> Result<Started, Error> {
     let timeline = &opened.lent.timeline;
     let place = Place {
         game: opened.file.clone(),
@@ -555,16 +568,65 @@ fn start(
     let start = |from: Option<&EntryId>| {
         Session::start(timeline, place.clone(), from, output(), news.clone())
     };
-    if let Some(chosen) = &chosen {
-        // Anywhere else would not be what the player asked for.
-        return Ok((start(Some(chosen))?, false));
+    if let Some(chosen) = chosen {
+        let error = match start(Some(&chosen)) {
+            Ok(session) => {
+                return Ok(Started {
+                    session,
+                    chosen: Some(chosen),
+                    elsewhere: false,
+                });
+            }
+            Err(error) => error,
+        };
+        // Anywhere else would not be what the player asked for. But a moment of the server that was
+        // offered took the place of its save, which opens in any version of any emulator, or of
+        // nothing when it has none.
+        let is_chosen = |listed: &Listed| match listed {
+            Listed::Entry(entry) => entry.id == chosen && entry.kind == Kind::Snapshot,
+            Listed::Unreadable { .. } => false,
+        };
+        if opened.from.is_some() || !timeline.list().iter().any(is_chosen) {
+            return Err(error);
+        }
+        let started = match timeline.save_with(&chosen) {
+            Some(save) => Started {
+                session: start(Some(&save))?,
+                chosen: Some(save),
+                elsewhere: true,
+            },
+            None => Started {
+                elsewhere: true,
+                ..start_where_left(timeline, start)?
+            },
+        };
+        // Not before: when nothing opens, it is not the moment's fault.
+        if let Some(share) = &opened.share {
+            share.does_not_open(&opened.lent, &chosen);
+        }
+        return Ok(started);
     }
+    start_where_left(timeline, start)
+}
+
+fn start_where_left(
+    timeline: &Timeline,
+    start: impl Fn(Option<&EntryId>) -> Result<Session, Error>,
+) -> Result<Started, Error> {
     // Another version of the emulator may refuse where the game was left: its save remains.
     let left = left(timeline);
     if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
-        return Ok((session, false));
+        return Ok(Started {
+            session,
+            chosen: None,
+            elsewhere: false,
+        });
     }
-    Ok((start(None)?, left.is_some()))
+    Ok(Started {
+        session: start(None)?,
+        chosen: None,
+        elsewhere: left.is_some(),
+    })
 }
 
 /// A save this much newer than where the game was left was made by leaving it.
@@ -582,9 +644,11 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
             Listed::Unreadable { .. } => None,
         })
         .collect();
-    let left = entries
-        .iter()
-        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving);
+    // Where another device was left is not where this one was.
+    let is_left = |entry: &&Entry| {
+        entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving && entry.from.is_none()
+    };
+    let left = entries.iter().find(is_left);
     if let Some(chosen) = timeline.last_chosen()
         && left.is_none_or(|left| left.order <= chosen.after)
         && let Some(entry) = entries.iter().find(|entry| entry.id == chosen.id)
@@ -634,8 +698,11 @@ fn obey(
             Order::GoBack(to) => {
                 let done = session.go_back(to);
                 if let Some(share) = &opened.share {
-                    if done.is_ok() {
-                        share.played_from(&opened.lent, to);
+                    match &done {
+                        Ok(()) => share.played_from(&opened.lent, to),
+                        // The disk may do better another time.
+                        Err(Error::Game(_)) => share.does_not_open(&opened.lent, to),
+                        Err(_) => {}
                     }
                     share.look_again(&opened.lent);
                 }
@@ -655,6 +722,10 @@ fn obey(
             // Where the player is, or fewer of the old ones.
             shared.added.store(true, Ordering::Release);
             waker();
+            // The program may be ended from now on.
+            if let Some(share) = &opened.share {
+                share.go(&opened.lent);
+            }
         }
         match (done, order.asked()) {
             (Err(Error::Ended(why)), _) => {

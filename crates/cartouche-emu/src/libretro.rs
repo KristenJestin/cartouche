@@ -648,7 +648,7 @@ impl Core {
 
 /// How long the console's own part of an mGBA state is. After it comes a list of what else there
 /// is, each with a tag (4 bytes), its size (4) and where it is (8), up to a tag 0.
-const MGBA_CONSOLE: usize = 0x61000;
+pub(crate) const MGBA_CONSOLE: usize = 0x61000;
 const MGBA_SAVE: u32 = 2;
 /// A tag mGBA does not know, and passes over.
 const MGBA_SKIPPED: u32 = 0x7fff_0000;

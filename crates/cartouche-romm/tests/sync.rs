@@ -6,8 +6,8 @@ mod fake;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use cartouche_core::{Listed, Timeline};
-use cartouche_emu::System;
+use cartouche_core::{Listed, Place, Plays, Session, Timeline};
+use cartouche_emu::{Emulator, Output, Picture, System};
 use cartouche_library::{Error, Key, Source};
 use cartouche_romm::Romm;
 use cartouche_sync::{Done, Sync};
@@ -248,4 +248,59 @@ fn the_games_save_goes_back_to_a_server_that_lost_it() {
     server.state().saves.clear();
     offered(&server, folder.path());
     assert!(kept(&server).is_empty());
+}
+
+struct Silent;
+
+impl Output for Silent {
+    fn frame(&mut self, _: Vec<Picture>) {}
+    fn sound(&mut self, _: &[i16], _: f64) {}
+    fn saved(&mut self, _: &[u8]) {}
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &std::io::Error) {}
+}
+
+#[test]
+fn the_exact_moment_goes_from_a_device_to_another() {
+    let server = with_a_game();
+    server.has_save(3, 7, "Comet Drift.srm", &[7; 512]);
+    let (phone, computer) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    let tests = std::env::current_exe().unwrap();
+    let fake = tests.with_file_name(format!("{prefix}cartouche_fake_core{suffix}"));
+    let core = phone.path().join(format!("{prefix}mgba_libretro{suffix}"));
+    std::fs::copy(fake, core).unwrap();
+    let file = phone.path().join("a.gba");
+    std::fs::write(&file, "save=512").unwrap();
+    let plays = Plays {
+        emulator: Emulator {
+            name: "Fake core".into(),
+            version: "2.0".into(),
+        },
+        game: cartouche_emu::identify(&file).unwrap().1,
+    };
+
+    let (timeline, sync, romm, game) = launch(&server, phone.path());
+    let sync = sync.with_moments(plays.clone());
+    sync.run(&romm, &game, &|| ()).unwrap();
+    let newer = sync.newer().unwrap().unwrap();
+    assert!(!newer.is_moment);
+    let place = Place {
+        game: file,
+        cores: phone.path().to_owned(),
+        folder: phone.path().join("emulators"),
+    };
+    let session = Session::start(&timeline, place, newer.entry.as_ref(), Silent, |_| ()).unwrap();
+    session.leave().unwrap();
+    assert_eq!(sync.run(&romm, &game, &|| ()).unwrap().sent, 1);
+
+    let (timeline, sync, romm, game) = launch(&server, computer.path());
+    let sync = sync.with_moments(plays);
+    sync.run(&romm, &game, &|| ()).unwrap();
+    let newer = sync.newer().unwrap().unwrap();
+    assert!(newer.is_moment);
+    // The save it goes with is in the list too, and still on the server, alone.
+    assert!(timeline.save_with(&newer.entry.unwrap()).is_some());
+    let state = server.state();
+    assert_eq!((state.saves.len(), state.states.len()), (1, 1));
 }

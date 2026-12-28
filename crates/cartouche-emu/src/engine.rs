@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use crate::libretro::{Core, Input, Picture};
 use crate::pace::{Display, Next, Pacer};
 use crate::player::Emulator;
-use crate::save::Keeper;
-use crate::{Error, State, game};
+use crate::save::{Cut, Keeper, quiet};
+use crate::{Error, State, System, game};
 
 /// Where a running game sends what it makes. Everything is called on the game's own thread: what
 /// takes long here makes the game late, and the [`crate::Player`] answers nothing but
@@ -76,8 +76,42 @@ pub enum Beginning {
 }
 
 /// How far the game may run on, at most, to finish a save: a DS game takes seconds to write one, and
-/// they are computed much faster than they are played.
-const RUN_ON: Duration = Duration::from_secs(5);
+/// it is only finished after a silence. They are computed much faster than they are played.
+const RUN_ON: Duration = Duration::from_secs(20);
+
+/// How long the player may wait, at a start after the program was killed in the middle of a save,
+/// for that save to be finished.
+const AFTER_A_KILL: Duration = Duration::from_secs(5);
+
+/// The program was killed in the middle of a save: from the state kept in its first silence, lets
+/// the game run on until the save is whole, and gives it. The game must be loaded again after.
+///
+/// `None` when it cannot be: the save is as it was. What was in memory must be met on the way, or
+/// this state does not lead to it, and what comes after is another save.
+fn finish_cut(core: &mut Core, system: System, cut: &Cut) -> Option<Vec<u8>> {
+    let started = Instant::now();
+    cut.state.check(core).ok()?;
+    core.load_state(&cut.state).ok()?;
+    let mut last = core.save_memory()?.to_vec();
+    let mut is_met = last == cut.memory;
+    let (mut ran, mut still) = (0.0, 0.0);
+    while still < quiet(system) {
+        if ran >= RUN_ON.as_secs_f64() || started.elapsed() >= AFTER_A_KILL {
+            return None;
+        }
+        let frame = 1.0 / core.timing().fps;
+        core.run(Input::default(), false, Vec::new);
+        ran += frame;
+        still += frame;
+        let memory = core.save_memory()?;
+        if last != memory {
+            last = memory.to_vec();
+            is_met |= last == cut.memory;
+            still = 0.0;
+        }
+    }
+    is_met.then_some(last)
+}
 
 pub(crate) struct Engine<O> {
     core: Core,
@@ -102,7 +136,25 @@ impl<O: Output> Engine<O> {
         let mut core = Core::load(&setup.cores, &setup.folder, game)?;
         let mut state = None;
         match beginning {
-            Beginning::Newest => {}
+            Beginning::Newest => {
+                if let Some(cut) = Cut::take(&setup.save) {
+                    let whole = finish_cut(&mut core, system, &cut);
+                    // Whatever became of it, the player's own game begins anew.
+                    drop(core);
+                    core = Core::load(&setup.cores, &setup.folder, game::open(&setup.game)?)?;
+                    if let Some(whole) = whole {
+                        match Cut::finish(&setup.save, &whole) {
+                            Ok(kept) => {
+                                if let Some(path) = kept {
+                                    output.kept(&path);
+                                }
+                                output.saved(&whole);
+                            }
+                            Err(e) => output.save_failed(&e),
+                        }
+                    }
+                }
+            }
             Beginning::Save(replace) => {
                 if core.save_memory().is_none() {
                     return Err(Error::Save(io::Error::new(
@@ -181,6 +233,11 @@ impl<O: Output> Engine<O> {
             }
             self.output.saved(memory);
         }
+        if self.keeper.wants_state()
+            && let Ok(state) = self.core.state()
+        {
+            self.keeper.keep_state(state);
+        }
         Ok(())
     }
 
@@ -198,10 +255,11 @@ impl<O: Output> Engine<O> {
         mut may_go_on: impl FnMut() -> bool,
     ) -> Result<bool, Error> {
         self.flush(now)?;
-        if !self.keeper.runs_on(now) {
+        if !self.keeper.is_worth_running_on() {
             return Ok(false);
         }
         let left = self.core.state()?;
+        self.keeper.runs_on();
         let mut ran = Duration::ZERO;
         let mut done = Ok(());
         while done.is_ok() && self.keeper.is_pending() && ran < RUN_ON && may_go_on() {
@@ -212,7 +270,7 @@ impl<O: Output> Engine<O> {
         }
         self.bring_back(&left)?;
         if let Some(memory) = self.core.save_memory() {
-            self.keeper.is_back(memory, now);
+            self.keeper.is_back(memory);
         }
         done.map(|()| true).map_err(Error::Save)
     }
@@ -225,8 +283,7 @@ impl<O: Output> Engine<O> {
         }
     }
 
-    pub fn resume(&mut self, now: Instant) {
-        self.keeper.resume(now);
+    pub fn resume(&mut self) {
         self.pacer.restart();
     }
 

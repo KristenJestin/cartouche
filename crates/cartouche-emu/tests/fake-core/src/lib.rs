@@ -8,7 +8,7 @@
 //! - `write=A-B`: from frame A to frame B, every frame writes one more byte of a save,
 //!   over and over, with another value each time; `write=held`: so does every frame with a button
 //!   held;
-//! - `quiet=A-B`: from frame A to frame B, it writes nothing all the same;
+//! - `quiet=A-B`, as many times as wanted: from frame A to frame B, it writes nothing all the same;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
 //! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
@@ -43,7 +43,7 @@ struct Fake {
     real_size: Option<usize>,
     write: std::ops::Range<u32>,
     write_held: bool,
-    quiet: std::ops::Range<u32>,
+    quiet: Vec<std::ops::Range<u32>>,
     refuses_states: bool,
     makes_states: bool,
     ds: bool,
@@ -149,7 +149,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         real_size: None,
         write: 0..0,
         write_held: false,
-        quiet: 0..0,
+        quiet: Vec::new(),
         refuses_states: false,
         makes_states: true,
         ds: false,
@@ -212,11 +212,11 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                 (key @ ("write" | "quiet"), range) => {
                     let (from, to) = range.split_once('-').unwrap();
                     let range = from.parse().unwrap()..to.parse().unwrap();
-                    *(if key == "write" {
-                        &mut fake.write
+                    if key == "write" {
+                        fake.write = range;
                     } else {
-                        &mut fake.quiet
-                    }) = range;
+                        fake.quiet.push(range);
+                    }
                 }
                 ("load", _) => fake.refuses_states = true,
                 ("screen", screen) => fake.ds = screen == "ds",
@@ -259,7 +259,8 @@ pub extern "C" fn retro_run() {
     with(|fake| unsafe {
         fake.know_the_size();
         let ask = fake.input.unwrap();
-        let writes = fake.write.contains(&fake.frame) && !fake.quiet.contains(&fake.frame);
+        let is_quiet = fake.quiet.iter().any(|range| range.contains(&fake.frame));
+        let writes = fake.write.contains(&fake.frame) && !is_quiet;
         if writes || fake.write_held && ask(0, 1, 0, 256) != 0 {
             let since = (fake.frame - fake.write.start) as usize;
             let (pass, at) = (since / fake.save.len(), since % fake.save.len());

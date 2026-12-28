@@ -1080,3 +1080,28 @@ fn saves_made_elsewhere_are_in_the_order_of_their_dates_whichever_comes_first() 
     drop(timeline);
     assert_eq!(open(&folder).contents(), [9, 1, 2, 3, 4, 5, 8, 6]);
 }
+
+#[test]
+fn the_last_picture_is_read_beside_an_open_timeline() {
+    let folder = folder();
+    assert!(last_picture(folder.path()).unwrap().is_none());
+    let timeline = open(&folder);
+    let (emulator, state) = (emulator("2.0"), state(1));
+    for red in [10, 20] {
+        let mut screens = picture(red);
+        screens.extend(picture(99));
+        let mut new = New::snapshot(Cause::Leaving, &emulator, &state, "a line");
+        new.pictures = &screens;
+        timeline.add(new).unwrap();
+    }
+    // Without a picture, newer or not.
+    timeline.snapshot_at(Cause::Asked, at(5), "2.0", 3);
+    put(&folder, "entries/00000009-x.zip.part", b"half");
+    let last = last_picture(folder.path()).unwrap().unwrap();
+    assert_eq!(
+        last.rgba,
+        picture(20)[0].rgba,
+        "the top screen of the last one"
+    );
+    assert!(folder.path().join("entries/00000009-x.zip.part").exists());
+}

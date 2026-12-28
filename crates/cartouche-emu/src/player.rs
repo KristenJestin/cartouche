@@ -232,7 +232,7 @@ fn play<O: Output>(mut engine: Engine<O>, inbox: &Receiver<Command>, outside: &M
                 if paused {
                     // What was tapped during the pause was not meant for the game.
                     lock(outside).tapped = Input::default();
-                    engine.resume(now);
+                    engine.resume();
                 }
                 paused = false;
             }

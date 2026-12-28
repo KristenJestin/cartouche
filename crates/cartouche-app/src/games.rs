@@ -210,6 +210,7 @@ fn shown(
             kept::Console::Ds => Console::Ds,
         },
         cover: game.cover,
+        logo: game.logo,
         last_played: game.last_played,
         place: match game.place {
             kept::Place::OnDevice { file, .. } => Place::OnDevice(Some(file)),

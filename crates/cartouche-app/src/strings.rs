@@ -19,19 +19,27 @@ pub const STOP: &str = "Stop";
 /// Of a game that takes its time to start.
 pub const STARTING: &str = "Starting";
 pub const NEVER_PLAYED: &str = "Never played";
+/// The same on a small card.
+pub const NEW: &str = "New";
 pub const ON_YOUR_SERVER: &str = "On your server";
 pub const ALL_GAMES: &str = "All games";
 /// Beside "All games", where there is only room for a word.
 pub const ADD: &str = "Add";
-pub const NEXT_GAME: &str = "Next game";
-pub const PREVIOUS_GAME: &str = "Previous game";
 pub const EARLIER_SAVES: &str = "Earlier saves";
 pub const SEARCH: &str = "Search";
 pub const SEARCH_HINT: &str = "Search your games";
 pub const ADD_GAME: &str = "Add a game";
+pub const FROM_WHERE: &str = "From this device or your server";
+
+// What a key does, at the bottom of a computer's window.
+pub const ENTER: &str = "Enter";
+pub const ARROWS: &str = "Arrows";
+pub const MOVE: &str = "Move";
 
 pub const DS: &str = "DS";
 pub const GBA_SHORT: &str = "GBA";
+pub const DS_NAME: &str = "Nintendo DS";
+pub const GBA_NAME: &str = "Game Boy Advance";
 
 pub const EMPTY_TITLE: &str = "No game yet";
 pub const EMPTY_TEXT: &str = "Your DS and Game Boy Advance games will be here.";
@@ -325,28 +333,41 @@ pub fn last_played(at: LocalTime, today: LocalTime, yesterday: LocalTime) -> Str
     }
 }
 
-/// Of a game that is only on the player's server.
-pub fn not_here_yet(size: u64) -> String {
-    let here = if cfg!(target_os = "android") {
-        "phone"
-    } else {
-        "computer"
+/// The same, then in fewer words: a small card has little room.
+pub fn last_played_forms(at: LocalTime, today: LocalTime, yesterday: LocalTime) -> Vec<String> {
+    let day = day(at, today, yesterday);
+    let short: Vec<&str> = day.split(' ').collect();
+    let short = match short[..] {
+        [day, month, ..] => format!("{day} {}", month.get(..3).unwrap_or(month)),
+        _ => day.clone(),
     };
+    vec![
+        last_played(at, today, yesterday),
+        format!("{short}, {}", time(at)),
+        short,
+    ]
+}
+
+/// Of a game that is only on the player's server. Like the ones after it, in fewer and fewer words.
+pub fn not_here_yet(size: u64) -> Vec<String> {
     let size = megabytes(size);
-    format!("On your server, not on this {here} yet. {size} to get.")
+    vec![
+        format!("{ON_YOUR_SERVER}, {size}"),
+        format!("Server, {size}"),
+        size,
+    ]
 }
 
-pub fn coming_down(percent: u64) -> String {
-    format!("Coming down, {percent}%")
+pub fn coming_down(percent: u64) -> Vec<String> {
+    vec![format!("Getting it, {percent}%"), self::percent(percent)]
 }
 
-pub fn partly_here(percent: u64) -> String {
-    format!("{percent}% is here, the rest is on your server.")
-}
-
-/// How many games are under the last one.
-pub fn others(count: usize) -> String {
-    format!("{count} more, last played first")
+pub fn partly_here(percent: u64) -> Vec<String> {
+    vec![
+        format!("{percent}% here, the rest on your server"),
+        format!("{percent}% here"),
+        self::percent(percent),
+    ]
 }
 
 /// A reason given by the core or by the system, as a sentence.

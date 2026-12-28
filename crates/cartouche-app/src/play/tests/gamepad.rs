@@ -421,14 +421,29 @@ fn the_gamepad_goes_around_the_home_and_starts_a_game() {
     phone.plug();
     assert_eq!(phone.focus(), "resume", "one press plays");
     let mut seen = Vec::new();
-    for _ in 0..4 {
-        phone.axis(Axis::LeftY, 1.0);
-        phone.axis(Axis::LeftY, 0.0);
+    for (axis, to) in [
+        (Axis::LeftX, 1.0),
+        (Axis::LeftY, 1.0),
+        (Axis::LeftY, 1.0),
+        (Axis::LeftX, 1.0),
+        (Axis::LeftX, -1.0),
+        (Axis::LeftX, -1.0),
+    ] {
+        phone.axis(axis, to);
+        phone.axis(axis, 0.0);
         phone.settle();
         seen.push(phone.focus());
     }
-    assert_eq!(seen, ["saves", "all-games", "add", "change-keys"]);
-    for _ in 0..4 {
+    let all = [
+        "saves",
+        "add-card",
+        "add",
+        "change-keys",
+        "add",
+        "all-games",
+    ];
+    assert_eq!(seen, all);
+    for _ in 0..2 {
         phone.hit(Control::Dpad(Way::Up));
     }
     let on = phone.focus();
@@ -717,6 +732,7 @@ fn home_of(count: usize, window: (f32, f32)) -> Phone {
             title: format!("Game {}", i + 1),
             console: Console::Gba,
             cover: None,
+            logo: None,
             last_played: None,
             picture: None,
             place: Place::OnDevice(None),
@@ -730,57 +746,46 @@ fn home_of(count: usize, window: (f32, f32)) -> Phone {
 }
 
 #[test]
-fn the_gamepad_changes_the_game_and_opens_what_the_home_has() {
+fn the_gamepad_opens_what_the_home_has() {
     for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
-        let mut phone = home_of(3, window);
-        let page = |phone: &Phone| phone.screen.state.page();
-        phone.hit(Control::Dpad(Way::Right));
-        assert_eq!((page(&phone), phone.focus()), (1, "resume".into()));
-        phone.hit(Control::R1);
-        assert_eq!(page(&phone), 2);
-        phone.hit(Control::R1);
-        assert_eq!(page(&phone), 2, "there is none after the last one");
-        phone.hit(Control::L1);
-        phone.hit(Control::Dpad(Way::Left));
-        assert_eq!(page(&phone), 0);
-        // The console's X is at the top, its Y at the left.
-        phone.hit(Control::North);
-        assert!(phone.shows("notice"), "the saves");
-        phone.hit(Control::West);
-        assert!(phone.shows("search-screen"));
-        phone.hit(Control::South);
-        assert!(!phone.shows("search-screen"));
-        phone.hit(Control::East);
-        assert!(phone.shows("notice"), "the game");
+        for count in [1, 3, 30] {
+            let mut phone = home_of(count, window);
+            assert_eq!(phone.focus(), "resume");
+            // The console's X is at the top, its Y at the left.
+            phone.hit(Control::North);
+            assert!(phone.shows("notice"), "the saves");
+            phone.hit(Control::West);
+            assert!(phone.shows("search-screen"));
+            phone.hit(Control::South);
+            assert!(!phone.shows("search-screen"));
+            assert_eq!(phone.focus(), "resume");
+            phone.hit(Control::East);
+            assert!(phone.shows("notice"), "the game");
+        }
     }
 }
 
 #[test]
-fn the_gamepad_goes_from_the_last_game_into_the_grid_and_back() {
+fn the_gamepad_goes_from_the_last_game_to_the_others_and_back() {
     for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
         let mut phone = home_of(30, window);
-        assert_eq!(phone.focus(), "resume");
-        let mut seen = Vec::new();
-        for _ in 0..12 {
-            phone.hit(Control::Dpad(Way::Down));
-            seen.push(phone.focus());
-            if phone.focus().parse::<usize>().is_ok_and(|rank| rank > 9) {
-                break;
+        let way = |phone: &mut Phone, there, stop: &str| {
+            let mut seen = vec![phone.focus()];
+            for _ in 0..12 {
+                phone.hit(Control::Dpad(there));
+                seen.push(phone.focus());
+                if phone.focus().starts_with(stop) {
+                    return;
+                }
             }
-        }
-        let rank = phone.focus().parse::<usize>();
-        assert!(rank.is_ok_and(|rank| rank > 9), "{window:?}: {seen:?}");
-        for _ in 0..12 {
-            phone.hit(Control::Dpad(Way::Up));
-            seen.push(phone.focus());
-        }
-        assert!(
-            phone.focus().parse::<usize>().is_err(),
-            "{window:?}: {seen:?}"
-        );
-        assert!(
-            phone.place("resume")[1] > 40.0,
-            "{window:?}: its name is seen too"
-        );
+            panic!("never on {stop} in {window:?}: {seen:?}");
+        };
+        let (there, back) = match window {
+            PORTRAIT => (Way::Down, Way::Up),
+            _ => (Way::Right, Way::Left),
+        };
+        way(&mut phone, there, "card-");
+        way(&mut phone, back, "resume");
+        assert!(phone.place("title")[1] > 40.0, "{window:?}: its name too");
     }
 }

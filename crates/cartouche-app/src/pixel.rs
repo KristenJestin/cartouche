@@ -114,9 +114,14 @@ impl Art {
         larger
     }
 
+    /// The same with the few colours that make pixels of a cover.
+    pub(crate) fn as_pixels(&self, width: usize, height: usize) -> Art {
+        self.filling(width, height, 0.4).with_colours(COVER_COLOURS)
+    }
+
     /// With at most `count` colours: the pixels are cut in two along the channel that varies the
     /// most, again and again, and each part takes its mean.
-    fn with_colours(mut self, count: usize) -> Art {
+    pub(crate) fn with_colours(mut self, count: usize) -> Art {
         let range = |part: &[usize], pixels: &[Rgb]| {
             (0..3)
                 .map(|channel| {
@@ -191,8 +196,6 @@ pub enum Image {
 pub enum Fade {
     /// The whole of a phone held upright: the words are under the image.
     Tall,
-    /// The same above a grid.
-    TallHead,
     /// A phone on its side: the words are at the bottom left.
     Side,
     /// A window of a computer, likewise.
@@ -208,7 +211,6 @@ impl Fade {
     pub fn middle(self) -> (f32, f32) {
         match self {
             Fade::Tall => (0.5, 0.4),
-            Fade::TallHead => (0.5, 0.36),
             Fade::Side => (0.68, 0.38),
             Fade::Wide => (0.55, 0.45),
             Fade::Tile => (0.5, 0.4),
@@ -226,8 +228,6 @@ pub struct Frame {
     pub pixel: u8,
     pub dot: u8,
     pub fade: Fade,
-    /// What the next game takes at the right, a dot of the ground included.
-    pub peek: u16,
 }
 
 /// How much of the colour covers the dot (x, y) before it is one.
@@ -246,91 +246,21 @@ pub fn bayer(x: usize, y: usize) -> f32 {
     (value as f32 + 0.5) / 64.0
 }
 
-/// A mask of 8 by 8 dots that goes from full to nothing, for what the interface draws itself.
-pub(crate) fn edge() -> Vec<u8> {
-    let dot = |i: usize| {
-        let down = ((i / 8) as f32 + 0.5) / 8.0;
-        let is_on = 1.05 - down > bayer(i % 8, i / 8);
-        [255, 255, 255, if is_on { 255 } else { 0 }]
-    };
-    (0..64).flat_map(dot).collect()
-}
-
-/// How far the ground drew back from an image that goes to the place it has in the game.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Back {
-    /// From 0, on the home, to 1.
-    pub gone: f32,
-    /// Where the bottom of the image ends, from 0 at the top of the frame to 1 at its bottom.
-    pub bottom: f32,
-    /// How tall what the ground covers is, next to the frame: it goes on under a head.
-    pub tall: f32,
-}
-
-impl Back {
-    /// On the home.
-    pub const NOT: Back = Back {
-        gone: 0.0,
-        bottom: 0.0,
-        tall: 1.0,
-    };
-}
-
 /// How much of the ground there is at (x, y), both from 0 to 1.
-fn ground_at(fade: Fade, x: f32, y: f32, back: Back) -> f32 {
+fn ground_at(fade: Fade, x: f32, y: f32) -> f32 {
     let ramp = |from: f32, to: f32| (y - from) / (to - from);
-    // Under the image, the ground stays at its bottom.
-    let under =
-        |from: f32, to: f32| ramp(from, to) + (from - back.bottom) * back.gone / (to - from);
     // The system's bar at the top of a phone.
-    let top = |height: f32| 1.75 - y / height * 1.9 - 2.0 * back.gone;
-    // Beside it, the ground goes slowly at first, under the words, and all of it, which is the most
-    // at the corner, is gone at the end.
-    let beside = |x: f32, y: f32, lean: f32, from: f32, soft: f32| {
-        let at = |x: f32, y: f32| (y - lean * x - from) / soft;
-        let most = at(0.0, back.tall).max(3.0);
-        (at(x, y), 3.0 * back.gone + (most - 3.0) * back.gone.powi(3))
-    };
+    let top = |height: f32| 1.75 - y / height * 1.9;
+    // Beside it, under the words.
+    let beside = |lean: f32, from: f32, soft: f32| (y - lean * x - from) / soft;
     match fade {
-        Fade::Tall => under(0.475, 0.59).max(top(16.0 / 185.0)),
-        Fade::TallHead => under(0.46, 0.6).max(top(16.0 / 90.0)),
-        Fade::Side => {
-            let (here, back) = beside(x, y, 1.25, -0.3, 0.2);
-            here.max(ramp(0.93, 1.0).min(1.0)) - back
-        }
-        Fade::Wide => {
-            let (here, back) = beside(x, y, 0.95, 0.1, 0.13);
-            here.max(ramp(0.8, 0.88).min(2.5)) - back
-        }
+        Fade::Tall => ramp(0.475, 0.59).max(top(16.0 / 185.0)),
+        Fade::Side => beside(1.25, -0.3, 0.2).max(ramp(0.93, 1.0).min(1.0)),
+        Fade::Wide => beside(0.95, 0.1, 0.13).max(ramp(0.8, 0.88).min(2.5)),
         // The lowest 54 of 130.
         Fade::Tile => (y - 76.0 / 130.0) / (54.0 / 130.0) * 2.3 - 0.15,
         Fade::Bare => -1.0,
     }
-}
-
-/// How many dots there are from the top of a frame to the bottom of what is `tall` times it.
-pub fn lines(frame: Frame, tall: f32) -> usize {
-    let all = f32::from(frame.height) / f32::from(frame.dot) * tall;
-    // A frame that is not a whole number of dots is cut in the last one.
-    (all - 0.001).ceil() as usize
-}
-
-/// The ground over an image, alone: a dot to a pixel, with holes. Its width, its height, its colours.
-pub fn ground(frame: Frame, colour: Rgb, back: Back) -> (u32, u32, Vec<u8>) {
-    let dots = |units: u16| usize::from(units).div_ceil(usize::from(frame.dot));
-    let (columns, lines) = (dots(frame.width), lines(frame, back.tall));
-    // As `compose` counts them.
-    let part =
-        |at: usize, units: u16| (at as f32 + 0.5) / (f32::from(units) / f32::from(frame.dot));
-    let dots = holed(columns, lines, colour, |x, y| {
-        ground_at(
-            frame.fade,
-            part(x, frame.width),
-            part(y, frame.height),
-            back,
-        )
-    });
-    (columns as u32, lines as u32, dots)
 }
 
 /// An image of one colour with holes: `amount` says how much of it there is at each dot.
@@ -350,88 +280,31 @@ pub(crate) fn holed(
     rgba
 }
 
-/// Where a game's screen of this size is in its frame, in units: its left, its top, its width and
-/// its height. It may reach outside.
-pub fn picture_in(frame: Frame, (width, height): (usize, usize)) -> [f32; 4] {
-    let cells = |units: u16| usize::from(units).div_ceil(usize::from(frame.pixel));
-    let at = place(
-        frame.fade,
-        (width, height),
-        cells(frame.width),
-        cells(frame.height),
-    );
-    let [left, top] = at.map(|at| at as f32);
-    [left, top, width as f32, height as f32].map(|side| side * f32::from(frame.pixel))
-}
-
-/// Draws a game, and at its right what the next one looks like.
-pub fn compose(
-    frame: Frame,
-    (image, palette): (&Image, &Palette),
-    next: Option<(&Image, &Palette)>,
-) -> Art {
+/// Draws a game.
+pub fn compose(frame: Frame, image: &Image, palette: &Palette) -> Art {
     let (width, height) = (usize::from(frame.width), usize::from(frame.height));
     let dot = usize::from(frame.dot);
     let mut canvas = Art::new(width, height, palette.ground);
-    draw(&mut canvas, frame, (0, width), image, palette);
+    draw(&mut canvas, frame, image, palette);
     let (columns, lines) = (width as f32 / dot as f32, height as f32 / dot as f32);
-    dither(&mut canvas, dot, (0, width), palette.ground, |x, y| {
-        ground_at(frame.fade, x / columns, y / lines, Back::NOT)
-    });
-    let peek = usize::from(frame.peek);
-    if let Some((image, colours)) = next.filter(|_| peek > dot && peek < width) {
-        let left = width - peek + dot;
-        for y in 0..height {
-            for x in width - peek..left {
+    for y in 0..height {
+        for x in 0..width {
+            let (i, j) = (x / dot, y / dot);
+            let (across, down) = ((i as f32 + 0.5) / columns, (j as f32 + 0.5) / lines);
+            if ground_at(frame.fade, across, down) > bayer(i % 8, j % 8) {
                 canvas.set(x, y, palette.ground);
             }
-        }
-        let beside = Frame { peek: 0, ..frame };
-        draw(&mut canvas, beside, (left, width), image, colours);
-        if frame.fade == Fade::Wide {
-            dither(&mut canvas, dot, (left, width), colours.ground, |_, y| {
-                (y / lines - 0.62) / 0.13
-            });
         }
     }
     canvas
 }
 
-/// Covers the dots of the columns `from..to` that `amount` says, given the middle of each in dots.
-fn dither(
-    canvas: &mut Art,
-    dot: usize,
-    (from, to): (usize, usize),
-    colour: Rgb,
-    amount: impl Fn(f32, f32) -> f32,
-) {
-    for y in 0..canvas.height.div_ceil(dot) {
-        for x in 0..(to - from).div_ceil(dot) {
-            if amount(x as f32 + 0.5, y as f32 + 0.5) <= bayer(x % 8, y % 8) {
-                continue;
-            }
-            for y in y * dot..(y + 1) * dot {
-                for x in x * dot..(x + 1) * dot {
-                    canvas.set((from + x).min(to - 1), y, colour);
-                }
-            }
-        }
-    }
-}
-
-/// The image, between two columns.
-fn draw(
-    canvas: &mut Art,
-    frame: Frame,
-    (from, to): (usize, usize),
-    image: &Image,
-    palette: &Palette,
-) {
+fn draw(canvas: &mut Art, frame: Frame, image: &Image, palette: &Palette) {
     let cells = |unit: u8, units: usize| units.div_ceil(usize::from(unit));
     let (unit, art, [left, top]) = match image {
         Image::Picture(art) => {
             let pixel = frame.pixel;
-            let (width, height) = (cells(pixel, to - from), cells(pixel, canvas.height));
+            let (width, height) = (cells(pixel, canvas.width), cells(pixel, canvas.height));
             (
                 pixel,
                 art.clone(),
@@ -440,25 +313,31 @@ fn draw(
         }
         Image::Cover(art) => {
             let pixel = frame.pixel;
-            let (width, height) = (cells(pixel, to - from), cells(pixel, canvas.height));
-            let art = art.filling(width, height, 0.4).with_colours(COVER_COLOURS);
+            let (width, height) = (cells(pixel, canvas.width), cells(pixel, canvas.height));
+            let art = art.as_pixels(width, height);
             (pixel, art, [0, 0])
         }
         Image::Letter(letter) => {
-            let (width, height) = (cells(frame.dot, to - from), cells(frame.dot, canvas.height));
+            let (width, height) = (
+                cells(frame.dot, canvas.width),
+                cells(frame.dot, canvas.height),
+            );
             let art = letter_art(*letter, frame.fade, width, height, palette);
             (frame.dot, art, [0, 0])
         }
         Image::Cartridge => {
-            let (width, height) = (cells(frame.dot, to - from), cells(frame.dot, canvas.height));
+            let (width, height) = (
+                cells(frame.dot, canvas.width),
+                cells(frame.dot, canvas.height),
+            );
             let art = cartridge(frame.fade, width, height, palette);
             (frame.dot, art, [0, 0])
         }
     };
     let unit = usize::from(unit);
     for y in 0..canvas.height {
-        for x in from..to {
-            let (column, line) = (((x - from) / unit) as i32 - left, (y / unit) as i32 - top);
+        for x in 0..canvas.width {
+            let (column, line) = ((x / unit) as i32 - left, (y / unit) as i32 - top);
             let inside = |at: i32, side: usize| usize::try_from(at).ok().filter(|at| *at < side);
             if let (Some(x_in), Some(y_in)) = (inside(column, art.width), inside(line, art.height))
             {
@@ -477,7 +356,6 @@ fn place(fade: Fade, art: (usize, usize), width: usize, height: usize) -> [i32; 
     // And up to where the image has to go, whatever its size.
     let bottom = match fade {
         Fade::Tall => 0.6,
-        Fade::TallHead => 0.62,
         Fade::Tile => 0.95,
         Fade::Side | Fade::Wide | Fade::Bare => 1.0,
     };
@@ -499,7 +377,6 @@ fn letter_art(letter: char, fade: Fade, width: usize, height: usize, palette: &P
     // Its size, and where its middle is.
     let (size, x, y) = match fade {
         Fade::Tall => ((w * 1.02).min(h * 0.48), 0.5, 0.3),
-        Fade::TallHead => ((w * 0.8).min(h * 0.62), 0.5, 0.33),
         Fade::Side => ((h * 0.85).min(w * 0.6), 0.7, 0.38),
         Fade::Wide => ((h * 0.8).min(w * 0.6), 0.62, 0.36),
         Fade::Tile => (h * 0.74, 0.5, 0.36),
@@ -701,7 +578,6 @@ mod tests {
         pixel: 1,
         dot: 1,
         fade: Fade::Tall,
-        peek: 0,
     };
 
     /// Every pixel another colour than its neighbours.
@@ -728,7 +604,7 @@ mod tests {
     fn the_middle_of_a_game_s_screen_stays_and_its_pixels_are_not_changed() {
         let palette = Palette::named("a game");
         let image = Image::Picture(picture(256, 192));
-        let drawn = compose(FRAME, (&image, &palette), None);
+        let drawn = compose(FRAME, &image, &palette);
         // In a line that no dither reaches, the middle third.
         let line = &drawn.pixels[60 * 84..61 * 84];
         let columns: Vec<_> = line.iter().map(|pixel| usize::from(pixel[0])).collect();
@@ -738,7 +614,7 @@ mod tests {
         assert!(words.iter().all(|pixel| *pixel == palette.ground));
         // The screen of a GBA is less high, and leaves no hole above the words.
         let image = Image::Picture(picture(240, 160));
-        let drawn = compose(FRAME, (&image, &palette), None);
+        let drawn = compose(FRAME, &image, &palette);
         assert!(drawn.pixels[20 * 84..80 * 84].iter().all(|p| p[2] == 200));
     }
 
@@ -753,27 +629,11 @@ mod tests {
     fn a_cover_becomes_pixels_of_few_colours() {
         let palette = Palette::house();
         let image = Image::Cover(picture(256, 256));
-        let drawn = compose(FRAME, (&image, &palette), None);
+        let drawn = compose(FRAME, &image, &palette);
         let mut colours = drawn.pixels;
         colours.sort_unstable();
         colours.dedup();
         assert!((20..=COVER_COLOURS + 1).contains(&colours.len()));
-    }
-
-    #[test]
-    fn the_next_game_is_seen_at_the_right() {
-        let (palette, other) = (Palette::named("a game"), Palette::named("the next"));
-        let image = Image::Picture(picture(256, 192));
-        let next = Image::Cover(Art::new(30, 40, [250, 10, 10]));
-        let frame = Frame { peek: 5, ..FRAME };
-        let drawn = compose(frame, (&image, &palette), Some((&next, &other)));
-        for line in drawn.pixels.as_chunks::<84>().0.iter() {
-            assert_eq!(line[79], palette.ground);
-            assert_eq!(line[80..], [[250, 10, 10]; 4]);
-        }
-        // Without another one the image goes to the edge.
-        let alone = compose(frame, (&image, &palette), None);
-        assert_eq!(alone, compose(FRAME, (&image, &palette), None));
     }
 
     #[test]
@@ -782,14 +642,7 @@ mod tests {
         assert_eq!(first_letter("!"), '!');
         let palette = Palette::named("Moss Harbour");
         let colours = palette.letter();
-        for fade in [
-            Fade::Tall,
-            Fade::TallHead,
-            Fade::Side,
-            Fade::Wide,
-            Fade::Tile,
-            Fade::Bare,
-        ] {
+        for fade in [Fade::Tall, Fade::Side, Fade::Wide, Fade::Tile, Fade::Bare] {
             let art = letter_art('M', fade, 120, 110, &palette);
             let count = |colour| art.pixels.iter().filter(|p| **p == colour).count();
             assert!(count(colours.light) > 100, "{fade:?}");
@@ -810,7 +663,7 @@ mod tests {
     #[test]
     fn the_app_has_a_drawing_of_its_own() {
         let palette = Palette::house();
-        let drawn = compose(FRAME, (&Image::Cartridge, &palette), None);
+        let drawn = compose(FRAME, &Image::Cartridge, &palette);
         let body = drawn.pixels.iter().filter(|p| **p == [0xee, 0xf3, 0xfb]);
         assert!(body.count() > 500);
     }
@@ -820,7 +673,7 @@ mod tests {
         let palette = Palette::house();
         for (width, height) in [(1, 1), (500, 3), (3, 500)] {
             let image = Image::Cover(Art::new(width, height, [9, 9, 9]));
-            let drawn = compose(FRAME, (&image, &palette), None);
+            let drawn = compose(FRAME, &image, &palette);
             assert_eq!(drawn.pixels[60 * 84], [9, 9, 9], "{width} by {height}");
         }
     }

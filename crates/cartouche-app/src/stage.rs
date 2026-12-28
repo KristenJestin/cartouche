@@ -7,7 +7,7 @@ use rune::{Color, El, ImageFilter, Pixels, PixelsWrap, ScrollSpec, Tx, col, el, 
 use crate::brush::{Brush, Button, HIGH};
 use crate::home::State;
 use crate::layout::Shape;
-use crate::looks::{Subject, Wanted};
+use crate::looks::{Room, Subject, Wanted};
 use crate::pages::Window;
 use crate::sprites::Mark;
 use crate::strings;
@@ -170,8 +170,7 @@ impl<'a> Stage<'a> {
         let (frame, unit) = self.window.layout.part(size);
         let look = s.looks.as_ref()?.get(&Wanted {
             game: subject.clone(),
-            next: None,
-            frame,
+            room: Room::Frame(frame),
         })?;
         let whole = [frame.width, frame.height].map(|units| f32::from(units) * unit);
         Some(

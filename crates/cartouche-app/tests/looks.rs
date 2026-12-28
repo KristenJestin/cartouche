@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use cartouche_app::invented;
 use cartouche_app::layout::Layout;
 use cartouche_app::library::{Console, Game, Place};
-use cartouche_app::looks::{Look, Looks, MOST_BYTES, Subject, Wanted};
+use cartouche_app::looks::{Look, Looks, MOST_BYTES, Room, Subject, Wanted};
 use cartouche_app::palette::Palette;
 
 /// A phone's window, and its scale.
@@ -28,14 +28,14 @@ fn tile(name: &str, cover: Option<&Path>) -> Wanted {
         title: name.into(),
         console: Console::Ds,
         cover: cover.map(Path::to_owned),
+        logo: None,
         last_played: None,
         picture: None,
         place: Place::OnDevice(None),
     };
     Wanted {
         game: Subject::of(&game),
-        next: None,
-        frame: Layout::new(PHONE, 0.0, SCALE).tile().0,
+        room: Room::Frame(Layout::new(PHONE, 0.0, SCALE).tile().0),
     }
 }
 
@@ -79,8 +79,10 @@ fn three_hundred_tiles_never_take_more_than_the_bound() {
         assert!(bytes <= MOST_BYTES, "{bytes} bytes");
         for game in screen {
             let look = looks.get(game);
-            let (width, height) = (game.frame.width, game.frame.height);
-            let expected = [u32::from(width), u32::from(height)];
+            let Room::Frame(frame) = game.room else {
+                panic!("a tile")
+            };
+            let expected = [frame.width, frame.height].map(u32::from);
             assert_eq!(
                 look.image.size(),
                 Some(expected),

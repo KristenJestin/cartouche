@@ -503,7 +503,7 @@ impl Play {
             );
             let is_marked =
                 is_chosen.then(|| brush.small_mark(Mark::Done, colours.ink, place, name_at));
-            let card = lit(el().key(key.clone()), key.clone(), true);
+            let card = lit(el().key(key.clone()), key.clone());
             let press = Rc::new(move |s: &mut State, tx: &mut Tx| s.place_buttons(placement, tx));
             page = page.child(
                 pressable(card, key, press)

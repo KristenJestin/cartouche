@@ -22,7 +22,7 @@ pub(crate) struct Sprite {
 }
 
 impl Sprite {
-    fn new(width: usize, height: usize) -> Sprite {
+    pub fn new(width: usize, height: usize) -> Sprite {
         Sprite {
             width,
             height,
@@ -30,17 +30,27 @@ impl Sprite {
         }
     }
 
-    fn set(&mut self, x: usize, y: usize, [red, green, blue]: Rgb) {
+    pub fn set(&mut self, x: usize, y: usize, [red, green, blue]: Rgb) {
         if x < self.width && y < self.height {
             let at = (y * self.width + x) * 4;
             self.rgba[at..at + 4].copy_from_slice(&[red, green, blue, 255]);
         }
     }
 
-    #[cfg(test)]
-    fn at(&self, x: usize, y: usize) -> Option<Rgb> {
+    pub fn at(&self, x: usize, y: usize) -> Option<Rgb> {
         let at = (y * self.width + x) * 4;
         (self.rgba[at + 3] > 0).then(|| [self.rgba[at], self.rgba[at + 1], self.rgba[at + 2]])
+    }
+
+    /// Another one over it, from a point.
+    pub fn put(&mut self, other: &Sprite, (left, top): (usize, usize)) {
+        for y in 0..other.height {
+            for x in 0..other.width {
+                if let Some(colour) = other.at(x, y) {
+                    self.set(left + x, top + y, colour);
+                }
+            }
+        }
     }
 
     fn fill(&mut self, [x, y, width, height]: [usize; 4], colour: Rgb) {
@@ -250,6 +260,8 @@ pub(crate) const BASE: usize = 4;
 /// Around a slab, for its shadow and for the ring of the focus.
 pub(crate) const MARGIN: usize = 7;
 const DARK: Rgb = [0x05, 0x05, 0x0c];
+/// Around a logo, and what is cut of a card.
+pub(crate) const OUTLINE: Rgb = [0x0b, 0x08, 0x20];
 
 impl Pose {
     /// How much lower than at rest the slab is, in squares.
@@ -262,6 +274,66 @@ impl Pose {
             Pose::Down | Pose::Off => 3,
         }
     }
+}
+
+/// What a card of `width` by `height` squares stands on, its base included, with [`MARGIN`] around:
+/// all of it but its face, which goes down with the press.
+pub(crate) fn stand((width, height): (usize, usize), base: Rgb, ring: Rgb, pose: Pose) -> Sprite {
+    let mut sprite = Sprite::new(width + 2 * MARGIN, height + 2 * MARGIN);
+    let (w, h) = (width as i32, height.saturating_sub(BASE) as i32);
+    let margin = MARGIN as i32;
+    let block = |x: i32, y: i32| {
+        let inside = (0..w).contains(&x) && (0..h).contains(&y);
+        inside && x.min(w - 1 - x) / 2 + y.min(h - 1 - y) / 2 >= 2
+    };
+    let is_on = |x: i32, y: i32| block(x, y - pose.lower()) || block(x, y - BASE as i32);
+    let near = |x: i32, y: i32, away: i32| {
+        (-away..=away).any(|j| {
+            let i = away - j.abs();
+            is_on(x + i, y + j) || is_on(x - i, y + j)
+        })
+    };
+    let shadow = BASE as i32 + if pose == Pose::Down { 1 } else { 3 };
+    for y in -margin..height as i32 + margin {
+        for x in -margin..w + margin {
+            let colour = if is_on(x, y) {
+                base
+            } else if near(x, y, 1) {
+                OUTLINE
+            } else if pose == Pose::Focus && (2..=4).any(|away| near(x, y, away)) {
+                ring
+            } else if block(x, y - shadow) {
+                DARK
+            } else {
+                continue;
+            };
+            sprite.set((x + margin) as usize, (y + margin) as usize, colour);
+        }
+    }
+    sprite
+}
+
+/// The place of a game that is not there yet: its edge in dashes.
+pub(crate) fn dashes((width, height): (usize, usize), ink: Rgb, field: Rgb) -> Sprite {
+    let mut sprite = Sprite::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let (i, j) = (x.min(width - 1 - x), y.min(height - 1 - y));
+            if i / 2 + j / 2 < 2 {
+                continue;
+            }
+            let is_edge = i < 2 || j < 2 || i / 2 + j / 2 == 2;
+            let along = if j < 2 { x } else { y };
+            if is_edge {
+                if along / 4 % 2 == 0 {
+                    sprite.set(x, y, ink);
+                }
+            } else if bayer(x / 2 % 8, y / 2 % 8) < 0.5 {
+                sprite.set(x, y, field);
+            }
+        }
+    }
+    sprite
 }
 
 /// A button of `width` by `height` squares, its base included, with [`MARGIN`] around: a slab on a
@@ -476,7 +548,9 @@ pub(crate) enum Mark {
     Stop,
     /// The server does not answer.
     Away,
-    Next,
+    /// The console of a game.
+    Ds,
+    Gba,
 }
 
 impl Mark {
@@ -718,16 +792,29 @@ impl Mark {
                 ".........#.",
                 "..........#",
             ],
-            Mark::Next => &[
-                "......#....",
-                ".......#...",
-                "........#..",
-                ".........#.",
+            Mark::Ds => &[
                 "###########",
-                ".........#.",
-                "........#..",
-                ".......#...",
-                "......#....",
+                "##.......##",
+                "##.......##",
+                "##.......##",
+                "###########",
+                ".#########.",
+                "###########",
+                "#.#.....#.#",
+                "###.....###",
+                "#.#.....#.#",
+                "###########",
+            ],
+            Mark::Gba => &[
+                "..###############..",
+                ".#################.",
+                "#####.........#####",
+                "##.##.........##.##",
+                "#...#.........#.###",
+                "##.##.........#####",
+                "#####.........#####",
+                ".####.........####.",
+                "..###############..",
             ],
         }
     }
@@ -826,8 +913,8 @@ mod tests {
         use crate::palette::contrast;
 
         let names = ["Moss Harbour", "Paper Comet", "Night Ferry", "Tin Garden"];
-        let mut all: Vec<_> = names.map(|name| Palette::named(name).slab()).into();
-        all.extend([Palette::house().slab(), SlabColours::neutral()]);
+        let mut all: Vec<_> = names.map(|name| Palette::named(name).card.main).into();
+        all.extend([Palette::house().card.main, SlabColours::neutral()]);
         for colours in all {
             for pose in [Pose::Rest, Pose::Focus, Pose::Down, Pose::Mid] {
                 let sprite = slab((40, 34), &colours, [255; 3], pose);
@@ -929,7 +1016,7 @@ mod tests {
             Mark::Get,
             Mark::Stop,
             Mark::Away,
-            Mark::Next,
+            Mark::Ds,
         ] {
             let lines = mark.lines();
             assert!(lines.len() <= 11 && lines[0].len() <= 11, "{mark:?}");

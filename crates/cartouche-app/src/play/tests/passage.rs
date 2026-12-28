@@ -164,9 +164,12 @@ fn the_picture_of_the_home_goes_to_the_place_of_the_game_and_the_game_takes_over
             phone.frame();
             std::thread::sleep(Duration::from_millis(16));
         }
-        assert!(sizes.is_sorted_by(|a, b| a >= b), "{sizes:?}");
+        // Sideways its card is smaller than the screen of the game: it grows.
+        let is_smaller = first[2] >= last[2];
+        let is_one_way = |a: &f32, b: &f32| if is_smaller { a >= b } else { a <= b };
+        assert!(sizes.is_sorted_by(is_one_way), "{sizes:?}");
         assert!(phone.is_through(), "in {window:?}");
-        assert!(first[2] > last[2], "it shrinks in {window:?}: {sizes:?}");
+        assert_ne!(first[2], last[2], "it moves in {window:?}: {sizes:?}");
         assert_eq!(phone.place("top-screen"), last, "in {window:?}");
         assert!(!phone.shows("holes"), "in {window:?}");
         assert!(!phone.sees_home(), "in {window:?}");
@@ -299,6 +302,9 @@ fn a_phone_turned_as_the_bars_go_shows_the_end_at_once() {
     let [(upright, _), _, _, (narrow, wide), _] = &PHONES;
     let mut phone = Phone::having_left(GAME, PORTRAIT);
     phone.has(upright);
+    phone.until("the home in this window", |phone| {
+        phone.screen.state.looks.as_ref().unwrap().is_settled()
+    });
     phone.settle();
     phone.starts();
     phone.has(wide);
@@ -487,4 +493,36 @@ fn once_it_is_over_nothing_is_drawn_for_it_any_more() {
     phone.screen.check_live_only(true);
     phone.settle();
     assert_eq!(phone.screen.live_only_warnings(), &[] as &[String]);
+}
+
+/// Its picture is not the one the home shows large: the game comes out of the card.
+#[test]
+fn a_game_started_from_a_small_card_comes_from_that_card() {
+    for window in SHAPES {
+        let mut phone = Phone::with(GAME, window, window != DESKTOP, true);
+        phone.until("the home", |phone| phone.shows("resume"));
+        phone.app.update(|state, _| {
+            let game = state.library.as_ref().unwrap().games()[0].clone();
+            let other = crate::library::Game {
+                key: None,
+                title: "Moss Harbour".into(),
+                last_played: Some(std::time::SystemTime::now()),
+                ..game.clone()
+            };
+            let all = vec![other.clone(), other, game];
+            state.library = Some(std::rc::Rc::new(crate::library::Library::new(all)));
+        });
+        phone.settle();
+        let [x, y, width, height] = phone.place("card-2");
+        phone.click("card-2");
+        let passage = phone.screen.state.passage.as_ref().expect("a passage");
+        let middle = passage.middle();
+        let is_near = |one: f32, other: f32| (one - other).abs() < 1.0;
+        let what = format!("{middle:?} in {window:?}");
+        assert!(is_near(middle.0, x + width / 2.0), "{what}");
+        assert!(is_near(middle.1, y + height / 2.0), "{what}");
+        phone.until("the game is there", Phone::is_through);
+        assert!(phone.play().is_some_and(Play::has_come), "in {window:?}");
+        assert!(!phone.has_picture() && !phone.sees_home());
+    }
 }

@@ -16,7 +16,7 @@ use crate::theme;
 pub const MANY: usize = 200;
 
 /// The drawings change with this name: an older version's are not reused.
-const FOLDER: &str = "invented-1";
+const FOLDER: &str = "invented-2";
 const COVER: (u32, u32) = (600, 800);
 
 #[derive(Clone, Copy)]
@@ -70,6 +70,18 @@ const GAMES: [(&str, Console, usize, usize, Option<u64>); 14] = [
     ("Lune Orange", Console::Gba, 6, 3, None),
 ];
 
+/// Those of `GAMES` that have a logo, by their place there, with its colour and that of its edge:
+/// one is nearly black, one nearly white.
+const LOGOS: [(usize, &str, &str); 7] = [
+    (0, "#ff9a5c", "#7a2412"),
+    (1, "#fbfdf6", "#c4cfb4"),
+    (3, "#ffd23f", "#2b3f9a"),
+    (4, "#c9a6ff", "#3c1f78"),
+    (6, "#4a4038", "#0c0a08"),
+    (7, "#ff5f7a", "#4a1030"),
+    (9, "#8fe6ff", "#164a8c"),
+];
+
 /// A small library. Draws what is not drawn yet: not on the interface's thread.
 pub fn few(cache: &Path) -> io::Result<Library> {
     let folder = cache.join(FOLDER);
@@ -83,12 +95,17 @@ pub fn few(cache: &Path) -> io::Result<Library> {
     for (i, (title, console, motif, colours, hours)) in GAMES.into_iter().enumerate() {
         let cover = folder.join(format!("few-{i:02}.jpg"));
         draw(&cover, title, console, motif, colours)?;
+        let logo = LOGOS.iter().find(|logo| logo.0 == i).map(|logo| {
+            let file = folder.join(format!("logo-{i:02}.png"));
+            draw_logo(&file, title, (logo.1, logo.2)).map(|()| file)
+        });
         games.push(Game {
             key: None,
             place: Place::OnDevice(None),
             title: title.into(),
             console,
             cover: Some(cover),
+            logo: logo.transpose()?,
             last_played: hours.and_then(|h| now.checked_sub(Duration::from_secs(h * 3600))),
             picture: hours.map(|_| picture.clone()),
         });
@@ -143,6 +160,7 @@ pub fn many(cache: &Path, mut drawn: impl FnMut(usize)) -> io::Result<Library> {
             title,
             console,
             cover: Some(cover),
+            logo: None,
             last_played: (i == 0)
                 .then(|| SystemTime::now().checked_sub(Duration::from_secs(2 * 3600)))
                 .flatten(),
@@ -183,6 +201,39 @@ fn draw(
         file,
         &encode_jpeg_rgb8(width, height, &rgb, 85).map_err(io::Error::other)?,
     )
+}
+
+/// The title of a game as its makers would draw it, over nothing.
+fn draw_logo(file: &Path, title: &str, (ink, edge): (&str, &str)) -> io::Result<()> {
+    if file.exists() {
+        return Ok(());
+    }
+    let lines = title_lines(title);
+    let height = 60 + lines.len() * 130;
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="{height}" viewBox="0 0 900 {height}">"#
+    );
+    for (i, line) in lines.iter().enumerate() {
+        let (x, y) = (40 + i * 50, 140 + i * 130);
+        let text = |of: &str| {
+            let family = theme::FAMILY;
+            format!(
+                r#"<text x="{x}" y="{y}" font-family="{family}" font-size="170" {of}>{line}</text>"#
+            )
+        };
+        svg += &text(&format!(
+            r#"fill="{edge}" stroke="{edge}" stroke-width="34" stroke-linejoin="round""#
+        ));
+        svg += &text(&format!(r#"fill="{ink}""#));
+    }
+    svg += "</svg>";
+    let options = SvgRasterOptions::new(900)
+        .font_bytes(theme::FONT)
+        .fallback_family(theme::FAMILY);
+    let (width, height, rgba) =
+        svg_rgba_with_options(svg.as_bytes(), &options).map_err(io::Error::other)?;
+    let png = encode_png_rgba8(width, height, &rgba).map_err(io::Error::other)?;
+    write(file, &png)
 }
 
 /// A file that exists is whole: two threads or a kill never leave half a drawing.

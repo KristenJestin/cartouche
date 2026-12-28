@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use rune::{ImageCache, Pixels, Waker};
+use rune::{ImageCache, ImageLimits, Waker, raster_rgba_contain};
 
+use crate::card::{self, Cut, Has, Kind};
 use crate::library::Game;
-use crate::palette::Palette;
-use crate::pixel::{Art, Fade, Frame, Image, compose, edge, first_letter};
+use crate::palette::{Palette, Rgb};
+use crate::pixel::{Art, Fade, Frame, Image, compose, first_letter};
 use crate::play::Lent;
+use crate::sprites::Sprite;
 
 /// What they may take in memory: more than two hundred tiles of a phone, which weigh little.
 pub const MOST_BYTES: usize = 16 << 20;
@@ -38,6 +40,7 @@ pub struct Subject {
     is_game: bool,
     name: String,
     cover: Option<PathBuf>,
+    logo: Option<PathBuf>,
     picture: Option<PathBuf>,
     /// Its picture is another one after each time.
     played: Option<SystemTime>,
@@ -49,6 +52,7 @@ impl Subject {
             is_game: true,
             name: game.title.clone(),
             cover: game.cover.clone(),
+            logo: game.logo.clone(),
             picture: game.picture.clone(),
             played: game.last_played,
         }
@@ -71,6 +75,12 @@ impl Subject {
         }
     }
 
+    /// With its name alone, where that is written.
+    pub fn without_logo(self) -> Subject {
+        Subject { logo: None, ..self }
+    }
+
+    /// Its logo comes after it: until it is drawn the name stays.
     fn is_same_game(&self, other: &Subject) -> bool {
         (&self.name, &self.cover) == (&other.name, &other.cover)
     }
@@ -86,12 +96,19 @@ impl Subject {
     }
 }
 
+/// What a game is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Room {
+    /// An image that fills it.
+    Frame(Frame),
+    /// A card of the home.
+    Card(Cut),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Wanted {
     pub game: Subject,
-    /// The one that shows at the right.
-    pub next: Option<Subject>,
-    pub frame: Frame,
+    pub room: Room,
 }
 
 /// A game ready to be shown.
@@ -99,23 +116,33 @@ pub struct Wanted {
 pub struct Look {
     pub image: rune::Image,
     pub palette: Palette,
-    pub next: Option<Palette>,
-    /// The game's own screen, whole, when that is what it is shown with.
+    /// Under the image of a card, which has holes.
     pub picture: Option<Picture>,
+    /// Whether a card says which game it is: our letters are not those of every name.
+    pub is_named: bool,
 }
 
-/// The screen of a game where the player left it.
+impl Look {
+    fn images(&self) -> impl Iterator<Item = &rune::Image> {
+        let picture = self.picture.as_ref().map(|picture| &picture.image);
+        std::iter::once(&self.image).chain(picture)
+    }
+}
+
 #[derive(Clone)]
 pub struct Picture {
     pub image: rune::Image,
     pub size: (usize, usize),
+    /// The game's own screen, whole, where the player left it.
+    pub is_last: bool,
 }
 
 struct Made {
-    art: Art,
-    picture: Option<Art>,
+    image: Sprite,
+    /// And whether it is the last one of the game.
+    picture: Option<(Art, bool)>,
     palette: Palette,
-    next: Option<Palette>,
+    is_named: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -194,8 +221,6 @@ impl Shared {
 
 pub struct Looks {
     images: ImageCache,
-    /// Under a band of the ground: see [`edge`].
-    edge: Pixels,
     shared: Arc<Shared>,
     // The view asks for them and only has `&State`.
     shelf: RefCell<Shelf>,
@@ -214,7 +239,6 @@ impl Looks {
         }
         Looks {
             images: ImageCache::new(waker),
-            edge: Pixels::from_rgba(8, 8, edge()),
             shared,
             shelf: RefCell::default(),
         }
@@ -232,7 +256,9 @@ impl Looks {
             kept.asked = shelf.asked;
             if let Some((look, stage)) = &mut kept.look {
                 // The card forgets what it has not drawn for a while: send it again.
-                if *stage == (Stage::Shown { on_card: true }) && !look.image.is_resident() {
+                if *stage == (Stage::Shown { on_card: true })
+                    && !look.images().all(rune::Image::is_resident)
+                {
                     *stage = Stage::Decoding;
                     shelf.waiting.push(name);
                 } else if matches!(stage, Stage::Shown { .. }) {
@@ -260,9 +286,7 @@ impl Looks {
         shelf
             .looks
             .iter()
-            .filter(|(other, _)| {
-                other.frame == wanted.frame && other.game.is_same_game(&wanted.game)
-            })
+            .filter(|(other, _)| other.room == wanted.room && other.game.is_same_game(&wanted.game))
             .filter_map(|(_, kept)| match &kept.look {
                 Some((look, Stage::Shown { .. })) => Some((kept.asked, look)),
                 _ => None,
@@ -281,15 +305,14 @@ impl Looks {
     /// The colours of a game, if one of its images was made.
     pub fn palette(&self, game: &Subject) -> Option<Palette> {
         let shelf = self.shelf.borrow();
-        let mut looks = shelf.looks.iter();
-        looks.find_map(|(wanted, kept)| {
+        let looks = shelf.looks.iter().filter_map(|(wanted, kept)| {
             let (look, _) = kept.look.as_ref()?;
-            wanted.game.is_same_game(game).then_some(look.palette)
-        })
-    }
-
-    pub(crate) fn edge(&self) -> &Pixels {
-        &self.edge
+            let is_it = wanted.game.is_same_game(game);
+            is_it.then_some((wanted.game.logo == game.logo, look.palette))
+        });
+        // Its logo says more of its colours than its cover.
+        let best = looks.max_by_key(|(has_logo, _)| *has_logo);
+        best.map(|(_, palette)| palette)
     }
 
     /// Moves the waiting ones on. Called at each image, with its time in seconds.
@@ -303,26 +326,31 @@ impl Looks {
                 continue;
             };
             let mut bytes = 0;
-            let mut image = |art: Art| {
-                let size = (art.width, art.height);
+            let mut image = |(width, height): (usize, usize), rgba: Vec<u8>| {
                 // With the smaller copies Rune makes of it.
-                bytes += size.0 * size.1 * 4 * 4 / 3;
-                let image = self
-                    .images
-                    .rgba(size.0 as u32, size.1 as u32, art.into_rgba());
-                Picture { image, size }
+                bytes += width * height * 4 * 4 / 3;
+                self.images.rgba(width as u32, height as u32, rgba)
             };
-            let (look, picture) = (image(made.art), made.picture.map(image));
+            let Sprite {
+                width,
+                height,
+                rgba,
+            } = made.image;
+            let look = Look {
+                image: image((width, height), rgba),
+                palette: made.palette,
+                picture: made.picture.map(|(art, is_last)| {
+                    let size = (art.width, art.height);
+                    Picture {
+                        image: image(size, art.into_rgba()),
+                        size,
+                        is_last,
+                    }
+                }),
+                is_named: made.is_named,
+            };
             let before = std::mem::replace(&mut kept.bytes, bytes);
-            kept.look = Some((
-                Look {
-                    image: look.image,
-                    palette: made.palette,
-                    next: made.next,
-                    picture,
-                },
-                Stage::Decoding,
-            ));
+            kept.look = Some((look, Stage::Decoding));
             // Forgotten while it was being made, then asked for again, it is made twice.
             shelf.bytes = shelf.bytes - before + bytes;
         }
@@ -335,17 +363,19 @@ impl Looks {
                 return true;
             };
             match *stage {
-                Stage::Decoding if look.image.is_ready() => {
+                Stage::Decoding if look.images().all(rune::Image::is_ready) => {
                     progress.hurry = true;
                     if sent < SENT_PER_FRAME {
                         sent += 1;
-                        look.image.warm();
+                        look.images().for_each(|image| {
+                            image.warm();
+                        });
                         *stage = Stage::Sent { at: now };
                     }
                 }
                 Stage::Decoding => progress.hurry = true,
                 Stage::Sent { at } => {
-                    let on_card = look.image.is_resident();
+                    let on_card = look.images().all(rune::Image::is_resident);
                     if on_card || now - at >= PATIENCE {
                         *stage = Stage::Shown { on_card };
                         progress.arrived = true;
@@ -404,32 +434,92 @@ fn make(shared: &Shared, waker: &Waker) {
             continue;
         };
         drop(desk);
-        // A tile is the cover of the game; the last game, where the player left it.
-        let (image, palette) = see(&wanted.game, wanted.frame.fade != Fade::Tile);
-        let next = wanted.next.as_ref().map(|next| see(next, false));
-        let beside = next.as_ref().map(|(image, palette)| (image, palette));
-        let made = Made {
-            art: compose(wanted.frame, (&image, &palette), beside),
-            picture: match image {
-                Image::Picture(art) if wanted.frame.fade != Fade::Tile => Some(art),
-                _ => None,
-            },
-            palette,
-            next: next.map(|(_, palette)| palette),
+        let made = match &wanted.room {
+            Room::Frame(frame) => framed(&wanted.game, *frame),
+            Room::Card(cut) => carded(&wanted.game, cut),
         };
         shared.desk().made.push((wanted, made));
         waker();
     }
 }
 
-/// The image of a game and its colours, which are those of its cover if it has one. A file that is
-/// missing or is not a picture is as none.
-fn see(game: &Subject, as_left: bool) -> (Image, Palette) {
-    if !game.is_game {
-        return (Image::Cartridge, Palette::house());
+fn framed(game: &Subject, frame: Frame) -> Made {
+    let (image, palette) = if game.is_game {
+        // A tile is the cover of the game; anything else, where the player left it.
+        let seen = see(game, frame.fade != Fade::Tile);
+        let image = match (seen.picture, seen.cover) {
+            (Some(art), _) => Image::Picture(art),
+            (None, Some(art)) => Image::Cover(art),
+            (None, None) => Image::Letter(first_letter(&game.name)),
+        };
+        (image, seen.palette)
+    } else {
+        (Image::Cartridge, Palette::house())
+    };
+    let art = compose(frame, &image, &palette);
+    Made {
+        image: Sprite {
+            width: art.width,
+            height: art.height,
+            rgba: art.into_rgba(),
+        },
+        picture: None,
+        palette,
+        is_named: true,
     }
-    let read = |file: &Path| Art::read(&std::fs::read(file).ok()?).ok();
+}
+
+fn carded(game: &Subject, cut: &Cut) -> Made {
+    let seen = see(game, cut.kind != Kind::Small);
+    let (picture, cover) = match (cut.kind, seen.picture, seen.cover) {
+        (Kind::Small, picture, cover) => (None, cover.or(picture)),
+        (_, Some(picture), _) => (Some((picture, true)), None),
+        (_, None, Some(cover)) => {
+            let (width, height) = cut.cover_size();
+            (Some((cover.as_pixels(width, height), false)), None)
+        }
+        (_, None, None) => (None, None),
+    };
+    let has = Has {
+        has_picture: picture.is_some(),
+        cover,
+        logo: seen.logo,
+        name: game.name.clone(),
+    };
+    let (image, is_named) = card::draw(cut, &has, &seen.palette.card);
+    Made {
+        image,
+        picture,
+        palette: seen.palette,
+        is_named,
+    }
+}
+
+struct Seen {
+    picture: Option<Art>,
+    cover: Option<Art>,
+    logo: Option<Sprite>,
+    palette: Palette,
+}
+
+/// The most a logo is read at: it is brought to a few dots.
+const LOGO: u32 = 640;
+
+/// The images of a game and its colours, which are those of its logo and of its cover if it has
+/// them. A file that is missing or is not a picture is as none.
+fn see(game: &Subject, as_left: bool) -> Seen {
+    let bytes = |file: &Path| std::fs::read(file).ok();
+    let read = |file: &Path| Art::read(&bytes(file)?).ok();
     let cover = game.cover.as_deref().and_then(read);
+    let logo = game.logo.as_deref().and_then(|file| {
+        let read = raster_rgba_contain(&bytes(file)?, LOGO, LOGO, ImageLimits::default());
+        let (width, height, rgba) = read.ok()?;
+        Some(Sprite {
+            width: width as usize,
+            height: height as usize,
+            rgba,
+        })
+    });
     let picture = || {
         let from = game.picture.as_deref()?;
         if !from.is_dir() {
@@ -444,22 +534,30 @@ fn see(game: &Subject, as_left: bool) -> (Image, Palette) {
         (!art.pixels.is_empty()).then(|| art.main_screen())
     };
     let picture = (as_left || cover.is_none()).then(picture).flatten();
-    let colours = |art: &Art| {
-        // Ten thousand pixels say as much as all of them.
-        let step = (art.pixels.len() / 10_000).max(1);
-        let some: Vec<_> = art.pixels.iter().step_by(step).copied().collect();
-        Palette::of(&some)
+    // Ten thousand pixels say as much as all of them.
+    let some = |all: Vec<Rgb>| -> Vec<Rgb> {
+        let step = (all.len() / 10_000).max(1);
+        all.into_iter().step_by(step).collect()
     };
     let palette = match (&cover, &picture) {
-        (Some(art), _) | (None, Some(art)) => colours(art),
+        (Some(art), _) | (None, Some(art)) => Palette::of(&some(art.pixels.clone())),
         (None, None) => Palette::named(&game.name),
     };
-    let image = match (picture, cover) {
-        (Some(art), _) => Image::Picture(art),
-        (None, Some(art)) => Image::Cover(art),
-        (None, None) => Image::Letter(first_letter(&game.name)),
+    let drawn = logo.as_ref().map(|logo| {
+        let pixels = logo.rgba.as_chunks::<4>().0.iter();
+        let drawn = pixels.filter(|pixel| pixel[3] > 120);
+        some(drawn.map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect())
+    });
+    let palette = match drawn {
+        Some(pixels) if !pixels.is_empty() => palette.with_logo(&pixels),
+        _ => palette,
     };
-    (image, palette)
+    Seen {
+        picture,
+        cover,
+        logo,
+        palette,
+    }
 }
 
 #[cfg(test)]
@@ -472,15 +570,14 @@ mod tests {
         let looks = Looks::new(Arc::new(|| {}));
         let wanted = Wanted {
             game: Subject::default(),
-            next: None,
-            frame: Layout::new((360.0, 800.0), 0.0, 3.0).tile().0,
+            room: Room::Frame(Layout::new((360.0, 800.0), 0.0, 3.0).tile().0),
         };
         let deliver = || {
             let made = Made {
-                art: Art::new(12, 9, [0; 3]),
-                picture: Some(Art::new(12, 9, [0; 3])),
+                image: Sprite::new(12, 9),
+                picture: Some((Art::new(12, 9, [0; 3]), true)),
                 palette: Palette::house(),
-                next: None,
+                is_named: true,
             };
             let name = Arc::new(wanted.clone());
             looks.shared.desk().made.push((name, made));
@@ -495,5 +592,56 @@ mod tests {
         assert!(once > 0);
         deliver();
         assert_eq!(looks.bytes(), once);
+    }
+
+    /// Turns the images over until this one is there.
+    fn shown(looks: &Looks, wanted: &Wanted) -> Look {
+        let limit = Instant::now() + Duration::from_secs(60);
+        let mut now = 0.0;
+        loop {
+            looks.get(wanted);
+            looks.advance(now);
+            now += PATIENCE;
+            if looks.is_shown(wanted) {
+                return looks.get(wanted).unwrap();
+            }
+            assert!(Instant::now() < limit, "{wanted:?} never came");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn the_logo_comes_after_the_name_and_nothing_moves() {
+        let folder = tempfile::tempdir().unwrap();
+        let few = crate::invented::few(folder.path()).unwrap();
+        let game = few.games().iter().find(|game| game.logo.is_some());
+        let with = Subject::of(game.unwrap());
+        for kind in [Kind::Large, Kind::Side, Kind::Small] {
+            let card = |game: Subject| Wanted {
+                game,
+                room: Room::Card(Cut {
+                    kind,
+                    width: 200,
+                    height: 160,
+                    picture: [0, 0, 200, 90],
+                    sign: [9, 60, 150, 50],
+                    foot: 0,
+                    dot: 2,
+                }),
+            };
+            let looks = Looks::new(Arc::new(|| {}));
+            let (named, drawn) = (card(with.clone().without_logo()), card(with.clone()));
+            let before = shown(&looks, &named);
+            // Until the logo is drawn, the card stays as it was.
+            let meanwhile = looks.get(&drawn).expect("the card with its name");
+            assert_eq!(meanwhile.image.size(), before.image.size());
+            assert_eq!(meanwhile.palette, before.palette);
+            let after = shown(&looks, &drawn);
+            assert_ne!(after.palette.card, before.palette.card, "{kind:?}");
+            assert_eq!(after.image.size(), before.image.size());
+            let size = |look: &Look| look.picture.as_ref().map(|picture| picture.size);
+            assert_eq!(size(&after), size(&before));
+            assert_eq!(looks.palette(&with), Some(after.palette));
+        }
     }
 }

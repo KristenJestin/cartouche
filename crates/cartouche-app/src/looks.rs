@@ -271,7 +271,8 @@ impl Looks {
             let (width, height) = (made.art.width as u32, made.art.height as u32);
             let image = self.images.rgba(width, height, made.art.into_rgba());
             // With the smaller copies Rune makes of it.
-            kept.bytes = (width * height * 4) as usize * 4 / 3;
+            let bytes = (width * height * 4) as usize * 4 / 3;
+            let before = std::mem::replace(&mut kept.bytes, bytes);
             kept.look = Some((
                 Look {
                     image,
@@ -280,7 +281,8 @@ impl Looks {
                 },
                 Stage::Decoding,
             ));
-            shelf.bytes += (width * height * 4) as usize * 4 / 3;
+            // Forgotten while it was being made, then asked for again, it is made twice.
+            shelf.bytes = shelf.bytes - before + bytes;
         }
         let mut sent = 0;
         let Shelf { looks, waiting, .. } = &mut *shelf;
@@ -412,4 +414,39 @@ fn see(game: &Subject, as_left: bool) -> (Image, Palette) {
         (None, None) => Image::Letter(first_letter(&game.name)),
     };
     (image, palette)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::Layout;
+
+    #[test]
+    fn an_image_made_twice_is_counted_once() {
+        let looks = Looks::new(Arc::new(|| {}));
+        let wanted = Wanted {
+            game: Subject::default(),
+            next: None,
+            frame: Layout::new((360.0, 800.0), 0.0, 3.0).tile().0,
+        };
+        let deliver = || {
+            let made = Made {
+                art: Art::new(12, 9, [0; 3]),
+                palette: Palette::house(),
+                next: None,
+            };
+            let name = Arc::new(wanted.clone());
+            looks.shared.desk().made.push((name, made));
+            looks.advance(0.0);
+        };
+        // Nobody else makes it.
+        looks.shared.desk().ended = true;
+        looks.shared.told.notify_all();
+        looks.get(&wanted);
+        deliver();
+        let once = looks.bytes();
+        assert!(once > 0);
+        deliver();
+        assert_eq!(looks.bytes(), once);
+    }
 }

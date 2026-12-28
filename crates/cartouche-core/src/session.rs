@@ -486,10 +486,16 @@ impl Session {
         // whatever would lose it.
         let _ = self.with_player(Player::pause);
         let done = self.keep(present, cause).and_then(|state| {
-            if let Err(Error::Game(e @ cartouche_emu::Error::State)) = self.finish_save() {
-                // Where the player is, should this be the last that is written.
-                let _ = self.write_snapshot(Cause::Leaving, &state, &present.line);
-                return Err(self.cannot_be_brought_back(e));
+            match self.finish_save() {
+                Err(Error::Game(e @ cartouche_emu::Error::State)) => {
+                    // Where the player is, should this be the last that is written.
+                    let _ = self.write_snapshot(Cause::Leaving, &state, &present.line);
+                    return Err(self.cannot_be_brought_back(e));
+                }
+                Ok(false) => {}
+                // The save is newer in the list than where the player was left. Should they stay
+                // after all, leaving says it again.
+                _ => present.left_at = None,
             }
             // A save that is still not whole, or that the disk refused, is put aside as such.
             present.line = new_line();

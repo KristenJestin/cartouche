@@ -1887,6 +1887,27 @@ fn a_finished_save_the_disk_refuses_before_a_reset_or_going_back_stays_unfinishe
 }
 
 #[test]
+fn a_going_back_that_fails_after_the_save_leaves_the_player_where_they_were() {
+    let _one = one_at_a_time();
+    let game = Saving::new("write=held");
+    let other = forge(&game.session, |emulator, _| emulator.version = "1.0".into());
+    let in_the_way = game.device.saves().join("game.sav.part");
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert!(game.session.away().is_err());
+    let place = left(&game.timeline);
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert!(game.session.go_back(&other).is_err());
+    assert!(game.causes().contains(&Cause::Saved));
+    let Saving {
+        session, timeline, ..
+    } = game;
+    session.leave().unwrap();
+    // Said last: the next start is from there, not from the save.
+    assert_eq!(entries(&timeline)[0].cause, Cause::Leaving);
+    assert!(left(&timeline) == place);
+}
+
+#[test]
 fn a_disk_that_fills_at_any_step_of_a_reset_or_going_back_loses_no_save() {
     let _one = one_at_a_time();
     for going in GOINGS {

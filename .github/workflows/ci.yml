@@ -118,6 +118,8 @@ jobs:
       - run: tools/apt-install.sh libudev-dev desktop-file-utils
       # install.sh, with shellcheck and desktop-file-validate.
       - run: tools/test-install.sh
+      # The time limits of the package install, with a made-up apt and shellcheck.
+      - run: tools/test-apt-install.sh
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -145,7 +147,8 @@ jobs:
           report=target/nextest/ci/junit.xml
           if [ -f "$report" ]; then .github/scripts/flaky-report.sh "$report" >> "$GITHUB_STEP_SUMMARY"; fi
       # A compositor without a screen, and Vulkan in software: the runner has no graphics card.
-      - run: tools/apt-install.sh weston mesa-vulkan-drivers libvulkan1
+      # Without what they recommend: less to fetch, and the window opens without it.
+      - run: tools/apt-install.sh --no-install-recommends weston mesa-vulkan-drivers libvulkan1
       - name: The window opens
         run: |
           cargo build --locked -p cartouche-app --example window_opens

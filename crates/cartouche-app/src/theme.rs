@@ -184,6 +184,9 @@ mod tests {
 
     #[test]
     fn the_font_has_the_letters_of_our_words_and_of_french_names() {
+        // The app brings its font when it opens: alone in its process, this test has no other.
+        let nothing = crate::Source::Library(crate::library::Library::new(Vec::new()));
+        let _app = crate::app(nothing).headless_runtime((360.0, 640.0), rune::Env::default());
         let font = |words: &str| rune::text::measure(words, &[], words_of(), None).0;
         // A letter it does not have comes from another font, whose widths are not whole squares.
         for letter in "éèêàçœÉÈÊÀÇŒîôûëïü…’“”·–&?!%+/0123456789".chars()

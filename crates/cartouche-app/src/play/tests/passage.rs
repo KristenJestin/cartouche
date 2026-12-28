@@ -10,6 +10,53 @@ const SHAPES: [(f32, f32); 3] = [PORTRAIT, LANDSCAPE, DESKTOP];
 /// An image is a sixtieth of a second for the interface, whatever the machine takes to make it.
 const FRAMES_PER_STEP: usize = 4;
 
+/// What Android leaves to the app: the window, what covers it, and what is left of it on the screen.
+struct Bars {
+    window: (f32, f32),
+    safe: [f32; 4],
+    strip: f32,
+}
+
+/// With the bars, then without, as an emulator with a camera's hole gives them: upright, sideways
+/// on Android 15, and before it, where the window grows into the camera's strip, on both sides.
+const PHONES: [(Bars, Bars); 5] = {
+    const fn bars(window: (f32, f32), safe: [f32; 4], strip: f32) -> Bars {
+        Bars {
+            window,
+            safe,
+            strip,
+        }
+    }
+    let narrow = (752.0, 360.0);
+    [
+        (
+            bars(PORTRAIT, [48.0, 0.0, 24.0, 0.0], 0.0),
+            bars(PORTRAIT, [48.0, 0.0, 0.0, 0.0], 0.0),
+        ),
+        (
+            bars(PORTRAIT, [24.0, 0.0, 48.0, 0.0], 0.0),
+            bars(PORTRAIT, [0.0; 4], 0.0),
+        ),
+        (
+            bars(LANDSCAPE, [24.0, 0.0, 24.0, 48.0], 0.0),
+            bars(LANDSCAPE, [0.0, 0.0, 0.0, 48.0], 0.0),
+        ),
+        (
+            bars(narrow, [24.0, 0.0, 24.0, 0.0], 48.0),
+            bars(LANDSCAPE, [0.0, 0.0, 0.0, 48.0], 0.0),
+        ),
+        (
+            bars(narrow, [24.0, 0.0, 24.0, 0.0], 0.0),
+            bars(LANDSCAPE, [0.0, 48.0, 0.0, 0.0], 0.0),
+        ),
+    ]
+};
+
+/// Within a hundredth of a pixel.
+fn is_at(one: [f32; 4], other: [f32; 4]) -> bool {
+    one.iter().zip(other).all(|(a, b)| (a - b).abs() < 0.01)
+}
+
 impl Phone {
     /// On the home, with a game that was played and left.
     fn having_left(game: (&str, &str), window: (f32, f32)) -> Phone {
@@ -62,6 +109,35 @@ impl Phone {
     fn starts(&mut self) {
         self.screen.click("resume");
         self.until("the picture moves", Phone::has_picture);
+    }
+
+    /// Android hides its bars, or shows them again: another safe area, and another window when it
+    /// kept that one out of the camera's strip.
+    fn has(&mut self, bars: &Bars) {
+        self.screen.set_viewport(bars.window, 1.0);
+        self.screen.set_safe_area(bars.safe);
+    }
+
+    /// Until it is over, the places on the phone's screen of the game's name on the home while it is
+    /// seen, and of the picture. `strip`: what is left of the window now.
+    fn watched(&mut self, strip: f32) -> (Vec<[f32; 4]>, Vec<[f32; 4]>) {
+        let on_screen = |[x, y, width, height]: [f32; 4]| [x + strip, y, width, height];
+        let (mut names, mut pictures) = (Vec::new(), Vec::new());
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            self.frame();
+            if self.is_through() {
+                return (names, pictures);
+            }
+            assert!(Instant::now() < limit, "it never ends\n{}", self.log());
+            if self.home_seen() != Some(HomeSeen::Nothing) && self.sees_home() {
+                names.push(on_screen(self.place("title")));
+            }
+            if self.has_picture() {
+                pictures.push(on_screen(self.picture()));
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
     }
 
     fn picture(&self) -> [f32; 4] {
@@ -131,6 +207,116 @@ fn the_screen_turned_in_the_middle_shows_the_end_at_once() {
     let before = phone.frames();
     phone.play().unwrap().computed.start();
     phone.until("the game goes on", |phone| phone.frames() > before);
+}
+
+#[test]
+fn the_bars_and_the_cameras_strip_going_away_do_not_end_it_nor_move_the_home() {
+    for (case, (with, without)) in PHONES.iter().enumerate() {
+        // While the game starts, at the first step, then in the middle.
+        for images in [None, Some(0), Some(5 * FRAMES_PER_STEP)] {
+            let mut phone = Phone::having_left(GAME, with.window);
+            phone.has(with);
+            phone.until("the home in this window", |phone| {
+                phone.screen.state.looks.as_ref().unwrap().is_settled()
+            });
+            phone.settle();
+            let mut name = phone.place("title");
+            name[0] += with.strip;
+            if let Some(images) = images {
+                phone.starts();
+                for _ in 0..images {
+                    phone.frame();
+                }
+                assert!(!phone.is_through());
+            } else {
+                phone.screen.click("resume");
+            }
+            let before = phone.has_picture().then(|| phone.picture());
+            phone.has(without);
+            let (names, pictures) = phone.watched(without.strip);
+            let what = format!("phone {case}, after {images:?}");
+            for place in names {
+                assert!(is_at(place, name), "{what}: {place:?}, not {name:?}");
+            }
+            if let (Some([x, y, width, height]), Some(0)) = (before, images) {
+                let first = [x + with.strip, y, width, height];
+                assert!(is_at(pictures[0], first), "{what}: {:?}", pictures[0]);
+            }
+            let last = *pictures.last().expect("the picture moves");
+            let game = phone.place("top-screen");
+            assert!(is_at(last, game), "{what}: {last:?}, not {game:?}");
+        }
+    }
+}
+
+#[test]
+fn the_bars_and_the_cameras_strip_coming_back_do_not_end_it_nor_move_the_home() {
+    for (case, (with, without)) in PHONES.iter().enumerate() {
+        let mut phone = Phone::having_left(GAME, with.window);
+        phone.has(with);
+        phone.until("the home in this window", |phone| {
+            phone.screen.state.looks.as_ref().unwrap().is_settled()
+        });
+        phone.settle();
+        let mut home = phone.place("title");
+        home[0] += with.strip;
+        phone.starts();
+        phone.has(without);
+        phone.until("the game is there", Phone::is_through);
+        let game = phone.place("top-screen");
+        phone.goes_home();
+        phone.until("the game is over", |phone| phone.play().is_none());
+        assert!(!phone.is_through(), "phone {case}");
+        phone.has(with);
+        let (names, pictures) = phone.watched(with.strip);
+        // A slow machine is some steps further when the bars come back: the middle of the picture
+        // still goes straight from the place of the game to the one of the home.
+        let middle = |place: [f32; 4]| [0, 1].map(|side| place[side] + place[side + 2] / 2.0);
+        let (from, to) = (middle(game), middle(*pictures.last().expect("it moves")));
+        let way = [to[0] - from[0], to[1] - from[1]];
+        for place in pictures {
+            let at = middle(place);
+            let aside = (at[0] - from[0]) * way[1] - (at[1] - from[1]) * way[0];
+            let aside = aside.abs() / way[0].hypot(way[1]);
+            // Each side is on a whole pixel.
+            assert!(aside <= 1.5, "phone {case}: {place:?} is {aside} aside");
+        }
+        assert!(!names.is_empty(), "phone {case}: the home comes in steps");
+        for place in names {
+            assert!(is_at(place, home), "phone {case}: {place:?}, not {home:?}");
+        }
+        let mut place = phone.place("title");
+        place[0] += with.strip;
+        assert!(is_at(place, home), "phone {case}: {place:?}, not {home:?}");
+    }
+}
+
+#[test]
+fn a_phone_turned_as_the_bars_go_shows_the_end_at_once() {
+    let [(upright, _), _, _, (narrow, wide), _] = &PHONES;
+    let mut phone = Phone::having_left(GAME, PORTRAIT);
+    phone.has(upright);
+    phone.settle();
+    phone.starts();
+    phone.has(wide);
+    phone.frame();
+    phone.frame();
+    assert!(phone.is_through() && phone.shows("top-screen"));
+    phone.until("the game shows", |phone| {
+        phone.play().is_some_and(Play::has_come)
+    });
+    phone.goes_home();
+    phone.until("the game is over", |phone| phone.play().is_none());
+    assert!(!phone.is_through());
+    // The home was upright when the game started: it is now as the phone is.
+    phone.has(narrow);
+    phone.until("the home comes in steps", |phone| {
+        !phone.is_through() && phone.place("home-screen")[2] == narrow.window.0
+    });
+    phone.has(upright);
+    phone.frame();
+    phone.frame();
+    assert!(phone.is_through() && phone.sees_home());
 }
 
 #[test]

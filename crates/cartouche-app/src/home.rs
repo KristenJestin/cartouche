@@ -109,6 +109,8 @@ pub struct State {
     pub(crate) screen: Screen,
     /// From the home to a game, or back: only what is drawn of it.
     pub(crate) passage: Option<Passage>,
+    /// The window of the home when a game was last started from it, with the system's bars.
+    pub(crate) left_home: Option<Window>,
     /// The button in pixels the keyboard or the gamepad is on, by its key.
     pub(crate) focused: Option<String>,
     /// What is drawn on every screen but a game.
@@ -214,6 +216,7 @@ impl State {
             looks: None,
             screen: Screen::Home,
             passage: None,
+            left_home: None,
             focused: None,
             sheet: Sheet::default(),
             is_still: Cell::new(false),

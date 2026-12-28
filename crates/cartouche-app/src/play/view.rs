@@ -2,8 +2,8 @@
 
 use cartouche_core::layout::{Console, Fitted, Hold, Part, Rect};
 use rune::{
-    BackGestureEvent, Color, Cx, Drag, El, ImageFilter, Phase, PhysicalInput, SurfaceFit,
-    TouchEvent, TouchPhase, Tx, col, el, row, text,
+    BackGestureEvent, Color, Drag, El, ImageFilter, Phase, PhysicalInput, SurfaceFit, TouchEvent,
+    TouchPhase, Tx, col, el, row, text,
 };
 
 use super::measure::{Case, Figures};
@@ -26,16 +26,9 @@ pub(crate) const WITHOUT: &str = "start-without";
 pub(crate) const BACK_TO_GAMES: &str = "back-to-games";
 
 /// `passage`: the game comes, or goes.
-pub(crate) fn play(
-    s: &State,
-    play: &Play,
-    cx: &Cx<State>,
-    whole: &Window,
-    passage: Option<&Passage>,
-) -> El {
-    let window = cx.window_size();
-    let safe = cx.safe_area();
-    let scale = cx.env().scale;
+pub(crate) fn play(s: &State, play: &Play, whole: &Window, passage: Option<&Passage>) -> El {
+    let (window, scale) = (whole.layout.window, whole.layout.scale);
+    let safe = whole.safe;
     let mut screen = el()
         .key(PLAY)
         .absolute(0.0, 0.0)

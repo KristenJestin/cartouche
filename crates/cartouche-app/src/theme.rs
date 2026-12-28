@@ -132,6 +132,9 @@ pub(crate) mod motion {
     pub(crate) const HELD_NEXT: f64 = 0.1;
     /// From a step to the next of a game that comes or goes.
     pub(crate) const STEP: f64 = 1.0 / 15.0;
+    /// The images of a game that comes or goes may be late by this much in all: then they are
+    /// passed over, and a slow phone does not keep the game waiting.
+    pub(crate) const LATE: f64 = 0.5;
     /// A start that takes longer is said.
     pub(crate) const PATIENCE: f64 = 0.4;
     /// The home is awaited this long under the picture of a game that was left.

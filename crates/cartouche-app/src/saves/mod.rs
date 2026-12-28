@@ -117,13 +117,13 @@ impl Saves {
         (changed, told)
     }
 
-    /// The entry that is open: the newest one at first, until the player chooses.
+    /// The entry that is open: where the player is at first, until they choose.
     pub(crate) fn chosen(&self) -> Option<&EntryId> {
         let rows = self.rows.as_ref()?;
         let chosen = self.chosen.as_ref();
         chosen
             .filter(|id| rows.entry(id).is_some())
-            .or_else(|| rows.first())
+            .or_else(|| rows.opens_on())
     }
 
     /// The game is on its way to another moment.
@@ -516,7 +516,11 @@ impl State {
         match told {
             None => {}
             Some(Told::Shown) => {
-                let first = saves.rows.as_ref().and_then(|rows| rows.first());
+                let first = saves.rows.as_ref().and_then(|rows| rows.opens_on());
+                // It may be far down the list, after a clock was set back.
+                if let Some(id) = first {
+                    tx.scroll_into_view(key_of(id));
+                }
                 let first = first.map_or_else(|| IMPORT.into(), view::go_key);
                 tx.focus_when_shown(first, self.controls.by_pad);
                 // For the pictures the view is about to ask.

@@ -2,8 +2,9 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-use cartouche_core::{Cause, Entry, Kind, Listed, Received};
+use cartouche_core::{Cause, Entry, EntryId, Kind, Listed, Received};
 use cartouche_input::Control;
 use rune::{FileDialogKind, FileHandle, Key as Typed, KeyEvent};
 
@@ -993,4 +994,32 @@ fn an_export_that_stops_halfway_says_that_the_file_may_be_incomplete() {
     let half = Slow(Mutex::new(None));
     phone.pick(Some(FileHandle::from_provider("half.sav", half)));
     phone.until_said("the file may be incomplete");
+}
+
+#[test]
+fn a_clock_set_back_leaves_where_you_are_the_right_one_and_the_list_opens_on_it() {
+    for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
+        let mut phone = Phone::after_a_game(window);
+        let file = phone.game_file();
+        // Weeks of saves dated after the one the game is about to leave behind.
+        let timeline = phone.timeline_of(&file);
+        for day in 1..=20_u8 {
+            let received = Received {
+                id: EntryId::parse(&format!("{day:032x}")).unwrap(),
+                from: "Living room".into(),
+                time: SystemTime::now() + Duration::from_secs(u64::from(day) * 86_400),
+                save: vec![day; 512],
+            };
+            timeline.receive(received).unwrap();
+        }
+        drop(timeline);
+        phone.open_saves(SAVES);
+        let here = phone.resumes();
+        assert_eq!(here.cause, Cause::Leaving);
+        assert!(phone.entries().len() > 20, "nothing is dropped");
+        assert_ne!(phone.entries()[0].id, here.id, "it is not at the top");
+        assert_eq!(phone.focus(), go_key(&here.id), "in {window:?}");
+        phone.is_inside(&go_key(&here.id), window);
+        phone.is_inside(&key_of(&here.id), window);
+    }
 }

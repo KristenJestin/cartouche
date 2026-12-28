@@ -394,7 +394,7 @@ fn entries(rows: &Rc<Rows>, cut: Cut, chosen: Option<EntryId>) -> El {
         .virtual_row_heights_version(version)
 }
 
-/// By its rank: saves that came late bring the same day a second time.
+/// By its rank: its name changes at midnight.
 pub(crate) fn day_key(day: usize) -> String {
     format!("day-{day}")
 }

@@ -21,12 +21,15 @@ const LARGEST: u64 = 16 << 20;
 
 #[derive(Default)]
 pub(crate) struct Rows {
-    /// The newest first.
+    /// The newest first, by the time of each: the core's order says which one is resumed, and is
+    /// not the one of the screen.
     pub all: Vec<Row>,
     /// The name of each day, and how many entries it has.
     pub days: Vec<(String, usize)>,
     /// Where the game goes on from when it is resumed. `None` while it runs.
     pub resumes: Option<EntryId>,
+    /// The entry that is open at first.
+    opens_on: Option<EntryId>,
     /// There are only snapshots.
     pub should_save: bool,
     /// Why some saves are not in the list yet.
@@ -89,22 +92,29 @@ impl Rows {
         } else {
             left(timeline).or_else(|| timeline.current_save().ok().flatten())
         };
+        let mut rows = Rows::of(timeline.list(), SystemTime::now());
+        rows.opens_on = resumes.clone().or(rows.opens_on);
         Rows {
             resumes,
             should_save: timeline.should_save_in_game(),
             trouble: timeline.trouble(),
-            ..Rows::of(timeline.list(), SystemTime::now())
+            ..rows
         }
     }
 
     fn of(list: Vec<Listed>, now: SystemTime) -> Rows {
         let today = local(now);
         let yesterday = local(now - Duration::from_secs(24 * 3600));
+        // The newest of the core, wherever its time puts it.
+        let opens_on = list.iter().find_map(|listed| match listed {
+            Listed::Entry(entry) => Some(entry.id.clone()),
+            Listed::Unreadable { .. } => None,
+        });
         let mut days: Vec<(String, usize)> = Vec::new();
         // Those that say no day are with the entry above, or with the first one that has a day.
         let mut without = 0;
         let mut all = Vec::with_capacity(list.len());
-        for listed in list {
+        for listed in by_time(list) {
             let time = match &listed {
                 Listed::Entry(entry) => {
                     let at = local(entry.time);
@@ -131,6 +141,7 @@ impl Rows {
         Rows {
             all,
             days,
+            opens_on,
             ..Rows::default()
         }
     }
@@ -172,13 +183,33 @@ impl Rows {
         self.all.iter().find(is_it)
     }
 
-    /// The newest that can be read.
-    pub(crate) fn first(&self) -> Option<&EntryId> {
-        self.all.iter().find_map(|row| match &row.listed {
-            Listed::Entry(entry) => Some(&entry.id),
-            Listed::Unreadable { .. } => None,
-        })
+    /// Where the player is, or while the game runs the newest that can be read.
+    pub(crate) fn opens_on(&self) -> Option<&EntryId> {
+        self.opens_on.as_ref()
     }
+}
+
+/// From the newest to the oldest, so that each day is there once. Those of the same second stay
+/// as the core has them, and one that cannot be read, which says no time, stays with the one it is
+/// under, or with the first that says one.
+fn by_time(list: Vec<Listed>) -> Vec<Listed> {
+    let second = |listed: &Listed| match listed {
+        Listed::Entry(entry) => Some(match entry.time.duration_since(UNIX_EPOCH) {
+            Ok(after) => i128::from(after.as_secs()),
+            Err(before) => -i128::from(before.duration().as_secs()),
+        }),
+        Listed::Unreadable { .. } => None,
+    };
+    let mut last = list.iter().find_map(second);
+    let mut timed: Vec<_> = list
+        .into_iter()
+        .map(|listed| {
+            last = second(&listed).or(last);
+            (last, listed)
+        })
+        .collect();
+    timed.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+    timed.into_iter().map(|(_, listed)| listed).collect()
 }
 
 pub(crate) enum Job {
@@ -332,6 +363,8 @@ fn write(path: &Path, save: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cartouche_core::Received;
+    use cartouche_emu::System;
 
     fn unreadable(order: u64) -> Listed {
         Listed::Unreadable {
@@ -339,6 +372,129 @@ mod tests {
             file: format!("{order:08}-x.zip"),
             why: "it is damaged".into(),
         }
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// The saves of a game, with nothing in them yet.
+    fn saves() -> (tempfile::TempDir, Timeline) {
+        let folder = tempfile::tempdir().unwrap();
+        let timeline = Timeline::open(folder.path(), System::Gba).unwrap();
+        (folder, timeline)
+    }
+
+    /// An entry made on this device, now.
+    fn made_here(timeline: &Timeline, byte: u8) -> EntryId {
+        timeline.import(&[byte; 512]).unwrap()
+    }
+
+    fn received(timeline: &Timeline, n: u8, time: SystemTime) -> EntryId {
+        let id = EntryId::parse(&format!("{n:032x}")).unwrap();
+        let save = Received {
+            id: id.clone(),
+            from: "Living room".into(),
+            time,
+            save: vec![n; 512],
+        };
+        timeline.receive(save).unwrap();
+        id
+    }
+
+    fn ids(rows: &Rows) -> Vec<EntryId> {
+        let ids = rows.all.iter().filter_map(|row| match &row.listed {
+            Listed::Entry(entry) => Some(entry.id.clone()),
+            Listed::Unreadable { .. } => None,
+        });
+        ids.collect()
+    }
+
+    /// Each day is there once, the newest first.
+    fn days_are(rows: &Rows, times: &[SystemTime], now: SystemTime) {
+        let yesterday = local(now - DAY);
+        let name = |time: &SystemTime| strings::day(local(*time), local(now), yesterday);
+        let mut named: Vec<(String, usize)> = Vec::new();
+        for day in times.iter().map(name) {
+            match named.last_mut() {
+                Some((last, count)) if *last == day => *count += 1,
+                _ => named.push((day, 1)),
+            }
+        }
+        assert_eq!(rows.days, named);
+        let mut once: Vec<&String> = rows.days.iter().map(|(day, _)| day).collect();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), rows.days.len(), "{:?}", rows.days);
+    }
+
+    #[test]
+    fn entries_made_here_then_older_and_newer_ones_received_show_each_day_once_in_order() {
+        let (_folder, timeline) = saves();
+        let here = made_here(&timeline, 0xaa);
+        let now = SystemTime::now();
+        let older = received(&timeline, 1, now - 3 * DAY);
+        let newer = received(&timeline, 2, now + 3 * DAY);
+        let same_day = received(&timeline, 3, now - 3 * DAY + Duration::from_secs(1));
+        let later = now + 3 * DAY;
+        let rows = Rows::of(timeline.list(), later);
+        assert_eq!(ids(&rows), [newer, here, same_day, older]);
+        let times: Vec<_> = [3, 0].map(|days| now + days * DAY).into();
+        let times = [
+            times,
+            vec![now - 3 * DAY + Duration::from_secs(1), now - 3 * DAY],
+        ]
+        .concat();
+        days_are(&rows, &times, later);
+    }
+
+    #[test]
+    fn a_clock_set_back_between_two_entries_leaves_both_there_from_the_newest_to_the_oldest() {
+        let (_folder, timeline) = saves();
+        let before = made_here(&timeline, 0xaa);
+        // Added after it, and dated before.
+        let after = received(&timeline, 1, SystemTime::now() - 10 * DAY);
+        let list = timeline.list();
+        let rows = Rows::of(list, SystemTime::now());
+        assert_eq!(ids(&rows), [before, after.clone()]);
+        // What the core has as the newest is still what the screen opens on.
+        assert_eq!(rows.opens_on(), Some(&after));
+    }
+
+    #[test]
+    fn entries_of_the_same_second_keep_the_order_of_the_core() {
+        let (_folder, timeline) = saves();
+        // Saves of another device take their place by their dates, to the millisecond: the second
+        // one is made before the first, and is under it.
+        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first = received(&timeline, 1, second + Duration::from_millis(100));
+        let here = made_here(&timeline, 0xaa);
+        let last = received(&timeline, 2, second + Duration::from_millis(900));
+        let rows = Rows::of(timeline.list(), SystemTime::now());
+        assert_eq!(ids(&rows), [here, last, first]);
+    }
+
+    #[test]
+    fn an_entry_that_cannot_be_read_keeps_its_place_beside_its_neighbour_and_says_so() {
+        let (_folder, timeline) = saves();
+        let now = SystemTime::now();
+        let old = received(&timeline, 1, now - 3 * DAY);
+        let new = received(&timeline, 2, now);
+        let mut list = timeline.list();
+        // Under the newer one in the order of the core.
+        list.insert(1, unreadable(9));
+        list.swap(0, 2);
+        // The core now has: the old one, the unreadable one, the new one.
+        let rows = Rows::of(list, now);
+        let keys: Vec<_> = rows.all.iter().map(Row::key).collect();
+        let unread = "unreadable-00000009-x.zip".to_owned();
+        assert_eq!(keys, [key_of(&new), key_of(&old), unread]);
+        assert_eq!(
+            rows.days
+                .iter()
+                .map(|(_, count)| *count)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(rows.day_of(&keys[2]), Some(1));
     }
 
     #[test]

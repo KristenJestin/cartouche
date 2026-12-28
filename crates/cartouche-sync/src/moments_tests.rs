@@ -1014,6 +1014,19 @@ fn a_moment_that_does_not_open_holds_nothing_any_more() {
 }
 
 #[test]
+fn a_moment_an_update_of_the_emulator_cannot_load_holds_nothing_any_more() {
+    let _one = one_at_a_time();
+    let (server, _phone, mut computer) = played_apart();
+    computer.shares(&server);
+    assert!(computer.offers_a_moment());
+    // The app was closed without an answer, then updated.
+    computer.plays.emulator.version = "3.0".into();
+    assert_eq!(computer.offer(), None);
+    computer.shares(&server);
+    assert_eq!(server.asked("send save"), 1);
+}
+
+#[test]
 fn a_server_that_cannot_say_which_moments_it_has_holds_no_save_for_ever() {
     let _one = one_at_a_time();
     for (error, runs) in [

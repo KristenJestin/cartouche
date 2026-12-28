@@ -141,6 +141,7 @@ impl Sync {
             return None;
         }
         let coming = lock(&self.now).coming.clone();
+        let here = self.moments_here();
         let state = lock(&self.state);
         if can_be_read(&state).next().is_some() {
             return None;
@@ -149,7 +150,7 @@ impl Sync {
         let may_open = |(key, there): &(&SaveKey, &Snapshot)| match &there.known {
             Known::Ours => true,
             _ if refused.stayed.contains(&(**key, there.made)) => false,
-            Known::Here { entry, .. } => !refused.entries.contains(entry),
+            Known::Here { entry, .. } => here.contains(entry) && !refused.entries.contains(entry),
             Known::Failed(failed) => there.says_its_game && !failed.is_late(),
             _ => there.says_its_game && coming.contains(key),
         };
@@ -203,15 +204,20 @@ impl Sync {
         }
     }
 
-    /// The newest that is here, and when it was made.
-    fn best(&self, wanted: &Wanted, answers: &Answers) -> Option<(SaveKey, u64)> {
-        let plays = self.plays.as_ref()?;
-        let loads = |entry: &Entry| entry.emulator.as_ref() == Some(&plays.emulator);
-        let here: HashSet<SaveId> = self
-            .all_entries()
+    /// Those of the server that are here and that this version of the emulator loads: the app may have
+    /// been updated since they came.
+    fn moments_here(&self) -> HashSet<SaveId> {
+        let emulator = self.plays.as_ref().map(|plays| &plays.emulator);
+        let loads = |entry: &Entry| emulator.is_some() && entry.emulator.as_ref() == emulator;
+        self.all_entries()
             .filter(|entry| entry.kind == Kind::Snapshot && entry.from.is_some() && loads(entry))
             .map(|entry| save_id(&entry.id))
-            .collect();
+            .collect()
+    }
+
+    /// The newest that is here, and when it was made.
+    fn best(&self, wanted: &Wanted, answers: &Answers) -> Option<(SaveKey, u64)> {
+        let here = self.moments_here();
         let state = lock(&self.state);
         let refused = self.refused(&state, answers);
         let fits = |(key, there): &(&SaveKey, &Snapshot)| match &there.known {

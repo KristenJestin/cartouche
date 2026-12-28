@@ -44,6 +44,15 @@ fn the_apk_declares_its_icon() {
     );
 }
 
+/// Android only keeps the shape of a notification's icon, in one colour.
+#[test]
+fn a_notification_shows_the_cartridge_in_one_colour() {
+    let icon = res("drawable/ic_notification.xml");
+    assert_eq!(icon.matches("<path").count(), 1);
+    assert!(icon.contains("android:fillType=\"evenOdd\""));
+    assert!(icon.contains("android:width=\"24dp\""));
+}
+
 #[test]
 fn android_shows_the_same_cartridge_while_the_app_starts() {
     assert!(MANIFEST.contains("android:theme=\"@style/Cartouche\""));

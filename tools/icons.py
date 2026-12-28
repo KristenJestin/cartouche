@@ -123,14 +123,14 @@ def macos():
     (ICON / "cartouche.icns").write_bytes(b"icns" + struct.pack(">I", len(chunks) + 8) + chunks)
 
 
-def vector(body):
+def vector(body, side=108, scale=SCALE, move_x=MOVE_X, move_y=MOVE_Y):
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n' + MADE
         + '<vector xmlns:android="http://schemas.android.com/apk/res/android"\n'
-        '    android:width="108dp"\n    android:height="108dp"\n'
-        '    android:viewportWidth="108"\n    android:viewportHeight="108">\n'
-        f'    <group android:scaleX="{SCALE}" android:scaleY="{SCALE}" '
-        f'android:translateX="{MOVE_X}" android:translateY="{MOVE_Y}">\n{body}    </group>\n</vector>\n'
+        f'    android:width="{side}dp"\n    android:height="{side}dp"\n'
+        f'    android:viewportWidth="{side}"\n    android:viewportHeight="{side}">\n'
+        f'    <group android:scaleX="{scale}" android:scaleY="{scale}" '
+        f'android:translateX="{move_x}" android:translateY="{move_y}">\n{body}    </group>\n</vector>\n'
     )
 
 
@@ -157,6 +157,10 @@ def android():
     files = {
         "drawable/ic_launcher_foreground.xml": vector(colour),
         "drawable/ic_launcher_monochrome.xml": vector(single),
+        # Small, and nearly as wide as the 24 dp Android gives it.
+        "drawable/ic_notification.xml": vector(
+            single.replace(parts["teeth"].get("d"), SMALL_TEETH), 24, 0.2, -0.8, -1.8
+        ),
         "mipmap-anydpi-v26/ic_launcher.xml": resources(
             '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
             '    <background android:drawable="@color/icon_ground" />\n'

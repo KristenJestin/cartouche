@@ -248,33 +248,37 @@ impl State {
         );
     }
 
-    pub(crate) fn start_game(&mut self, start: Start, tx: &mut Tx) {
+    /// Returns whether it starts.
+    pub(crate) fn start_game(&mut self, start: Start, tx: &mut Tx) -> bool {
         if self.machine.is_none() || self.waker.is_none() {
-            return;
+            return false;
         }
         // One game at a time: the one before ends first.
         self.screen = Screen::Home;
         // Before the game looks for its emulator, which an update may just have moved.
-        self.tell_updates(true);
+        if !self.tell_updates(true) {
+            self.say(strings::UPDATE_FIRST, tx);
+            return false;
+        }
         let moved = self.updates.as_ref().and_then(Updates::emulators);
         if let (Some(machine), Some(cores)) = (&mut self.machine, moved) {
             machine.folders.cores = cores;
         }
         let (Some(machine), Some(waker)) = (&self.machine, &self.waker) else {
-            return;
+            return false;
         };
         let mut play = Play::new(start, machine, waker.clone(), self.recorder.clone());
         play.set_gamepad(self.controls.pads.any());
         self.screen = Screen::Play(Box::new(play));
         tx.set_keep_awake(true);
         tx.focus_when_shown(play::view::PLAY, false);
+        true
     }
 
-    /// A new version is never installed over a game being played.
-    fn tell_updates(&self, playing: bool) {
-        if let Some(updates) = &self.updates {
-            updates.set_playing(playing);
-        }
+    /// A new version is never installed over a game being played. Returns whether one may start.
+    fn tell_updates(&self, playing: bool) -> bool {
+        let updates = self.updates.as_ref();
+        updates.is_none_or(|updates| updates.set_playing(playing))
     }
 
     pub(crate) fn plays(&self) -> bool {

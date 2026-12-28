@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Android shows for the app while it does not run. All the rest is in src/strings.rs. -->
+<resources>
+    <string name="updates">Updates</string>
+    <string name="updated">Cartouche is up to date</string>
+    <string name="updated_open">Press to open version %1$s.</string>
+</resources>

@@ -250,7 +250,7 @@ impl State {
             saves.doing = Some(Doing::GoingBack(to.clone()));
             let share = self.share_of(key);
             // The game starts under the list, which leaves once it runs.
-            self.start_game(
+            let starts = self.start_game(
                 Start {
                     file,
                     saves: Some(opened),
@@ -259,6 +259,12 @@ impl State {
                 },
                 tx,
             );
+            if !starts {
+                if let Some(saves) = &mut self.saves {
+                    saves.doing = None;
+                }
+                return;
+            }
             self.played_key = key;
             let title = self.saves.as_ref().map(|saves| saves.title.clone());
             let palette = self.library.as_ref().and_then(|library| {

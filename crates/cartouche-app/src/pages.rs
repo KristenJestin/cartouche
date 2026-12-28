@@ -26,6 +26,10 @@ use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
 use crate::update::{Step, Updates};
 
+/// What is said at the top of the home, and the button of its last line.
+pub(crate) const BAND: &str = "band-lines";
+pub(crate) const INSTALL: &str = "update-install";
+
 /// What the parts of the screen need to know of the window.
 pub(crate) struct Window {
     pub layout: Layout,
@@ -1230,7 +1234,7 @@ fn band(s: &State, window: &Window, palette: &Palette, width: f32) -> Option<El>
             )
             .child(
                 col()
-                    .key("band-lines")
+                    .key(BAND)
                     .absolute(window.left(), window.safe[0].max(6.0))
                     .w(room)
                     .children(lines.into_iter().map(|line| line.row)),
@@ -1365,7 +1369,7 @@ fn update_line(updates: &Updates, room: f32) -> Option<Line> {
     let (action, width) = action
         .map(|name| {
             let updates = updates.clone();
-            let (act, width) = act("update-install", name);
+            let (act, width) = act(INSTALL, name);
             (act.on_press(move |_: &mut State| updates.install()), width)
         })
         .unzip();

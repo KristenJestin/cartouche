@@ -23,13 +23,14 @@ use crate::layout::{GRID_FROM, Layout, Place};
 use crate::library::{Game, Library, Place as Kept};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
+use crate::pages;
 use crate::palette::Palette;
 use crate::play::{self, Machine, Mode, Play, Start, Then};
 use crate::saves::Saves;
 use crate::sharing::Share;
 use crate::strings;
 use crate::theme::motion;
-use crate::update::Updates;
+use crate::update::{Step, Updates};
 
 /// The scrolling lists, by their name on the screen.
 pub(crate) const HOME: &str = "home";
@@ -646,14 +647,29 @@ impl State {
             return false;
         }
         let page = page_key(self.page);
+        // The line at the top is above the first button of every page.
+        let at_top = tx.focus_within(pages::BAND);
         match key.key {
             Key::Left => self.turn_page(-1, tx),
             Key::Right => self.turn_page(1, tx),
+            Key::Up if at_top || tx.focused() == Some("resume") => {
+                tx.focus_previous_in(pages::BAND, true);
+            }
             Key::Up => tx.focus_previous_in(page, true),
+            Key::Down if at_top && !self.is_last_of_band(tx) => {
+                tx.focus_next_in(pages::BAND, true);
+            }
             Key::Down => tx.focus_next_in(page, true),
             _ => return false,
         }
         true
+    }
+
+    /// Whether nothing is under the button of the line at the top that has the focus.
+    fn is_last_of_band(&self, tx: &Tx) -> bool {
+        let step = self.updates.as_ref().map(Updates::step);
+        let has_update = matches!(step, Some(Step::Offered(_) | Step::Failed(_)));
+        !has_update || tx.focused() == Some(pages::INSTALL)
     }
 
     /// A button of a gamepad, by what it is on the console. Returns whether the home took it.

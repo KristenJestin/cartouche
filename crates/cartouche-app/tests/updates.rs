@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cartouche_app::library::{self, Console, Game, Library};
 use cartouche_app::update::{Installer, Place, Step, Updates, Version};
 use cartouche_app::{Source, State, app_with, strings};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Runtime};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
@@ -509,6 +509,31 @@ fn the_offer_leaves_the_buttons_of_the_last_game_free() {
             "in {window:?} the offer, down to {}, covers {title:?}",
             y + height
         );
+    }
+}
+
+/// A gamepad's directions are the same keys.
+#[test]
+fn the_arrows_reach_the_line_at_the_top_and_come_back() {
+    let phone = Phone::new();
+    phone.server.publish(&["v0.1.0-beta.12"]);
+    let updates = phone.open("0.1.0-beta.4");
+    reaches(&updates, &Step::Offered(version("0.1.0-beta.12")));
+    for games in [1, 3] {
+        let mut screen = home(Some(updates.clone()), games);
+        let press = |screen: &mut Runtime<State>, key: Key| {
+            screen.key(KeyEvent::from(key));
+            frames(screen);
+            let mut all = screen.elements().into_iter();
+            let focused = all.find(|each| each.focused);
+            focused.and_then(|each| each.key).unwrap_or_default()
+        };
+        assert_eq!(press(&mut screen, Key::Down), "resume");
+        assert_eq!(press(&mut screen, Key::Up), "update-install");
+        assert_eq!(press(&mut screen, Key::Up), "update-install");
+        assert_eq!(press(&mut screen, Key::Down), "resume");
+        assert_eq!(press(&mut screen, Key::Down), "saves");
+        assert_eq!(press(&mut screen, Key::Up), "resume");
     }
 }
 

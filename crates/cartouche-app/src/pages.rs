@@ -25,7 +25,7 @@ use crate::pixel::Frame;
 use crate::saves;
 use crate::strings;
 use crate::theme::{colour, icon as icons, motion, size, type_};
-use crate::update::{Step, Updates, Version, Way};
+use crate::update::{Check, Step, Updates, Version, Way};
 
 /// What is said at the top of the home, and the button of its last line.
 pub(crate) const BAND: &str = "band-lines";
@@ -1085,7 +1085,14 @@ pub(crate) fn all(s: &State, window: &Window) -> El {
         // Android's back is Escape too.
         .on_escape(|s: &mut State, tx: &mut Tx| s.close(tx))
         .child(bar)
-        .child(field);
+        .child(field)
+        // Here, and not at the end of the list, where nobody finds it on a phone.
+        .children(s.updates.as_ref().map(|u| {
+            let indent = if window.is_wide() { 36.0 } else { 16.0 };
+            about_updates(u, width - left - right - 2.0 * indent)
+                .ml(left + indent)
+                .mb(12.0)
+        }));
     let Some(library) = &s.library else {
         return screen;
     };
@@ -1113,13 +1120,12 @@ pub(crate) fn all(s: &State, window: &Window) -> El {
             .on_scroll_offset_state(|s: &mut State, at: ScrollPos, tx: &mut Tx| {
                 s.results_scrolled(at, tx);
             })
-            .child(
-                col()
-                    .w_full()
-                    .pb(window.bottom)
-                    .child(grid(s, library, s.found.clone(), window))
-                    .children(s.updates.as_ref().map(|u| betas(u, window))),
-            ),
+            .child(col().w_full().pb(window.bottom).child(grid(
+                s,
+                library,
+                s.found.clone(),
+                window,
+            ))),
     )
 }
 
@@ -1206,7 +1212,10 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
         .child(
             row()
                 .mt(8.0)
-                .gap(24.0)
+                .w(room)
+                .gaps(6.0, 24.0)
+                .flex_wrap()
+                .items_start()
                 .child(
                     link(
                         CHANGE_KEYS,
@@ -1216,7 +1225,7 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
                     )
                     .on_press(|s: &mut State, tx: &mut Tx| s.open_keys(tx)),
                 )
-                .children(s.updates.as_ref().map(switch)),
+                .children(s.updates.as_ref().map(|u| about_updates(u, room))),
         );
     el().key(said.key)
         .absolute(0.0, 0.0)
@@ -1225,13 +1234,60 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
         .child(words)
 }
 
-/// The switch at the end of the grid, until the app has settings.
+/// What is about updates at the end of the grid, until the app has settings.
 fn betas(updates: &Updates, window: &Window) -> El {
+    let [_, right, _, left] = window.safe;
+    let room = window.layout.window.0 - left - right - 2.0 * 22.0;
     row()
+        .key("about-updates")
         .w_full()
         .pt(20.0)
-        .pl(window.safe[3] + 22.0)
+        .pb(8.0)
+        .pl(left + 22.0)
+        // Reached by keys, it is seen whole: what a look answers is under its button.
+        .on_focus_within_change(|_: &mut State, inside, tx: &mut Tx| {
+            if inside && tx.focus_visible() {
+                tx.scroll_to_y(HOME, f32::MAX);
+            }
+        })
+        .child(about_updates(updates, room))
+}
+
+/// The switch of the betas, the look the player asks for, and the version that runs.
+fn about_updates(updates: &Updates, room: f32) -> El {
+    let answer = updates.check().map(|check| match check {
+        Check::Looking => strings::CHECK_LOOKING.to_owned(),
+        Check::Latest => strings::CHECK_LATEST.to_owned(),
+        // The line at the top may be off the screen.
+        Check::Found(version) => strings::update_offered(version),
+        Check::Unanswered => strings::CHECK_UNANSWERED.to_owned(),
+    });
+    let of = updates.clone();
+    let check = link(
+        "check-updates",
+        strings::CHECK_FOR_UPDATES,
+        strings::CHECK_FOR_UPDATES,
+        &icons::RESET,
+    )
+    .on_press(move |_: &mut State| of.check_now());
+    let said = |key: &'static str, words: String, color: Color| {
+        text(words).key(key).font(type_::SAID).color(color).wrap()
+    };
+    let version = strings::version(updates.installed());
+    // On one line where there is room: a phone on its side has little height.
+    row()
+        // Its width is known: what wraps takes its height with it.
+        .w(room)
+        .gaps(6.0, 24.0)
+        .flex_wrap()
+        .items_center()
         .child(switch(updates))
+        .child(check)
+        .child(
+            col()
+                .child(said("version", version, colour::words_dim()))
+                .children(answer.map(|words| said("check-answer", words, colour::words()))),
+        )
 }
 
 fn switch(updates: &Updates) -> El {

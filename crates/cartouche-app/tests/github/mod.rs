@@ -16,6 +16,8 @@ pub struct Server {
     pub address: String,
     pages: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     pub asked: Arc<Mutex<Vec<String>>>,
+    /// Held by a test, no answer leaves.
+    pub gate: Arc<Mutex<()>>,
 }
 
 impl Server {
@@ -25,6 +27,7 @@ impl Server {
             address: format!("http://{}", listener.local_addr().unwrap()),
             pages: Arc::default(),
             asked: Arc::default(),
+            gate: Arc::default(),
         };
         let shared = server.clone();
         thread::spawn(move || {
@@ -37,6 +40,7 @@ impl Server {
                     .collect();
                 let path = head[0].split(' ').nth(1).unwrap().to_owned();
                 shared.asked.lock().unwrap().push(head.join("\n"));
+                drop(shared.gate.lock());
                 let page = shared.pages.lock().unwrap().get(&path).cloned();
                 let status = if page.is_some() {
                     "200 OK"

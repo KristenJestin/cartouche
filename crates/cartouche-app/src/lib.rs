@@ -5,6 +5,10 @@ mod add;
 mod brush;
 mod controls;
 mod games;
+/// The fake GitHub of the tests, for those that are inside the crate.
+#[cfg(test)]
+#[path = "../tests/github/mod.rs"]
+mod github;
 mod home;
 pub mod invented;
 pub mod layout;

@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use cartouche_app::library::{self, Console, Game, Library};
-use cartouche_app::update::{Installer, Place, Step, Updates, Version, Way};
+use cartouche_app::update::{Check, Installer, Place, Step, Updates, Version, Way};
 use cartouche_app::{Source, State, app_with, strings};
 use github::{Server, until};
 use rune::{Env, Key, KeyEvent, Runtime};
@@ -679,4 +679,275 @@ fn a_program_that_may_not_replace_itself_opens_the_page_of_the_version() {
     assert_eq!(updates.step(), offered);
     assert_eq!(phone.server.asked("/v0.1.0-beta.5.apk"), 0);
     assert!(computer.did().is_empty());
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+impl Phone {
+    /// As if the last look had its answer that long ago.
+    fn last_looked(&self, ago: Duration) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let looked = now.unwrap().saturating_sub(ago).as_secs();
+        fs::create_dir_all(self.memory().parent().unwrap()).unwrap();
+        fs::write(self.memory(), format!("{{\"looked\":{looked}}}")).unwrap();
+    }
+
+    /// Nothing more is asked than `times`, once what may be on its way has had the time to leave.
+    fn asked_stays(&self, times: usize) {
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(self.server.asked("/releases"), times);
+    }
+}
+
+fn says(updates: &Updates, check: Option<Check>) {
+    until(&format!("{check:?}, but {:?}", updates.check()), || {
+        updates.check() == check
+    });
+}
+
+#[test]
+fn an_app_opened_again_after_five_minutes_looks() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    phone.last_looked(6 * MINUTE);
+    reaches(
+        &phone.open("0.1.0-beta.4"),
+        &Step::Offered(version("0.1.0-beta.5")),
+    );
+}
+
+#[test]
+fn an_app_opened_again_sooner_does_not_look() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    phone.last_looked(4 * MINUTE);
+    phone.open("0.1.0-beta.4");
+    phone.asked_stays(0);
+}
+
+#[test]
+fn coming_back_from_a_game_does_not_count_as_a_look_of_its_own() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&[]);
+    let updates = phone.open("0.1.0-beta.4");
+    phone.looked(1);
+    updates.set_playing(true);
+    updates.skip(20 * MINUTE);
+    updates.set_playing(false);
+    phone.asked_stays(1);
+}
+
+#[test]
+fn an_app_left_open_looks_every_thirty_minutes() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&[]);
+    let updates = phone.open("0.1.0-beta.4");
+    phone.looked(1);
+    updates.skip(29 * MINUTE);
+    updates.wonder();
+    assert_eq!(phone.server.asked("/releases"), 1);
+    updates.skip(2 * MINUTE);
+    updates.wonder();
+    assert_eq!(phone.server.asked("/releases"), 2);
+    assert_eq!(updates.check(), None);
+}
+
+#[test]
+fn a_press_looks_at_once_even_right_after_another_look() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&[]);
+    let updates = phone.open("0.1.0-beta.4");
+    phone.looked(1);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    updates.check_now();
+    reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
+    assert_eq!(phone.server.asked("/releases"), 2);
+}
+
+#[test]
+fn two_presses_make_one_request() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&[]);
+    phone.last_looked(MINUTE);
+    let updates = phone.open("0.1.0-beta.4");
+    let held = phone.server.gate.lock().unwrap();
+    updates.check_now();
+    updates.check_now();
+    assert_eq!(updates.check(), Some(Check::Looking));
+    until("the request", || phone.server.asked("/releases") == 1);
+    drop(held);
+    says(&updates, Some(Check::Latest));
+    phone.asked_stays(1);
+}
+
+#[test]
+fn a_press_says_that_the_version_is_the_latest_or_what_is_newer() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&[]);
+    phone.last_looked(MINUTE);
+    let updates = phone.open("0.1.0-beta.4");
+    updates.check_now();
+    says(&updates, Some(Check::Latest));
+
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    updates.check_now();
+    let newer = version("0.1.0-beta.5");
+    says(&updates, Some(Check::Found(newer)));
+    assert_eq!(updates.step(), Step::Offered(newer));
+}
+
+#[test]
+fn a_failure_asked_for_by_the_player_is_said_and_an_automatic_one_is_not() {
+    let phone = Phone::new();
+    let updates = phone.open("0.1.0-beta.4");
+    until("a look", || phone.server.asked("/releases") == 1);
+    phone.asked_stays(1);
+    assert_eq!(updates.check(), None, "an automatic look says nothing");
+    assert_eq!(updates.step(), Step::UpToDate);
+
+    updates.check_now();
+    says(&updates, Some(Check::Unanswered));
+}
+
+/// Every answer is on the screen beside the button, with the version that runs.
+#[test]
+fn each_answer_is_said_beside_the_button() {
+    let phone = Phone::new();
+    phone.last_looked(MINUTE);
+    let updates = phone.open("0.1.0-beta.4");
+    let mut screen = alone(&updates);
+    let shows = |screen: &mut Runtime<State>, words: &str| {
+        frames(screen);
+        let said = screen.elements();
+        let said = said.iter().any(|each| each.text.as_deref() == Some(words));
+        assert!(said, "{words:?} is not said");
+    };
+    shows(&mut screen, &strings::version(version("0.1.0-beta.4")));
+
+    let held = phone.server.gate.lock().unwrap();
+    screen.click(CHECK);
+    shows(&mut screen, strings::CHECK_LOOKING);
+    drop(held);
+    says(&updates, Some(Check::Unanswered));
+    shows(&mut screen, strings::CHECK_UNANSWERED);
+
+    phone.server.publish_apks(&[]);
+    screen.click(CHECK);
+    says(&updates, Some(Check::Latest));
+    shows(&mut screen, strings::CHECK_LATEST);
+}
+
+const CHECK: &str = "check-updates";
+
+/// The home of a library without a game.
+fn alone(updates: &Updates) -> Runtime<State> {
+    home(Some(updates.clone()), 0)
+}
+
+#[test]
+fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
+    for window in [PHONE, (PHONE.1, PHONE.0), (1280.0, 800.0)] {
+        // Alone on the home, at the end of the home with many games, and in "All games".
+        for (games, open) in [
+            (0, None),
+            (30, None),
+            (1, Some("all-games")),
+            (30, Some("search")),
+        ] {
+            let phone = Phone::new();
+            phone.server.publish_apks(&[]);
+            phone.last_looked(MINUTE);
+            let updates = phone.open("0.1.0-beta.4");
+            let mut screen = home(Some(updates.clone()), games);
+            screen.set_viewport(window, 1.0);
+            frames(&mut screen);
+            let at = format!("in {window:?} with {games} games, after {open:?}");
+            if let Some(open) = open {
+                // A window has no such buttons: each has its key.
+                if screen.find(open).is_some() {
+                    screen.click(open);
+                } else {
+                    let key = if open == "search" { "/" } else { "g" };
+                    screen.key(KeyEvent::from(Key::Text(key.to_owned())));
+                }
+                frames(&mut screen);
+            }
+            // At the end of the home with many games it takes a scroll, nowhere else.
+            if open.is_some() || games == 0 {
+                for words in [
+                    strings::CHECK_FOR_UPDATES,
+                    &strings::version(version("0.1.0-beta.4")),
+                    strings::GET_THE_BETAS,
+                ] {
+                    let mut all = screen.elements().into_iter();
+                    let seen =
+                        all.find(|each| each.text.as_deref() == Some(words) && each.rect[3] > 0.0);
+                    let [_, y, _, height] = seen.expect(words).rect;
+                    assert!(
+                        y >= 0.0 && y + height <= window.1,
+                        "{words} is not seen {at}"
+                    );
+                }
+            }
+
+            let found = screen.find_by_role("button", strings::CHECK_FOR_UPDATES);
+            let found = found.unwrap_or_else(|_| panic!("no button {at}"));
+            let [x, y, width, height] = found.rect;
+            assert!(
+                x >= 0.0 && x + width <= window.0,
+                "cut {at}: {:?}",
+                found.rect
+            );
+            assert!(height >= 44.0, "too low for a finger {at}");
+
+            // A gamepad's directions are the same keys: down to its line, then along it.
+            let focused = |screen: &mut Runtime<State>, key: Key| {
+                screen.key(KeyEvent::from(key));
+                frames(screen);
+                let mut all = screen.elements().into_iter();
+                let focused = all.find(|each| each.focused);
+                focused.and_then(|each| each.key).unwrap_or_default()
+            };
+            // Beside the switch where both fit on one line, under it elsewhere.
+            let switch = screen.find_by_role("switch", strings::GET_THE_BETAS);
+            let beside = (switch.expect("no switch").rect[1] - y).abs() < 20.0;
+            let along = if beside { Key::Right } else { Key::Down };
+            let (mut reached, mut last) = (false, String::new());
+            for _ in 0..40 {
+                let mut now = focused(&mut screen, Key::Down);
+                // The keys, at the bottom of the screen without a game, are before the switch.
+                if now == last && now == "change-keys" {
+                    now = focused(&mut screen, Key::Right);
+                }
+                if now == "betas" {
+                    now = focused(&mut screen, along.clone());
+                }
+                if now == CHECK {
+                    reached = true;
+                    break;
+                }
+                last = now;
+            }
+            assert!(reached, "the arrows do not reach it {at}");
+            // What a press answers is beside or under it, and seen.
+            let version = strings::version(version("0.1.0-beta.4"));
+            let mut all = screen.elements().into_iter();
+            let said = all.find(|each| {
+                each.text.as_deref() == Some(&*version) && {
+                    let [_, y, _, height] = each.rect;
+                    height > 0.0 && y >= 0.0 && y + height <= window.1
+                }
+            });
+            assert!(said.is_some(), "the version is not seen {at}");
+            screen.key(KeyEvent::from(Key::Enter));
+            frames(&mut screen);
+            says(&updates, Some(Check::Latest));
+
+            frames(&mut screen);
+            // Under "All games" the home is still there, with its own: the one that is seen.
+            screen.click_by_role("button", strings::CHECK_FOR_UPDATES);
+            says(&updates, Some(Check::Latest));
+            until("the two looks", || phone.server.asked("/releases") == 2);
+        }
+    }
 }

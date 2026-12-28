@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cartouche_library::{
-    Body, Console, Error, Format, Key, Listed, Listing, NewSave, Refused, Save, SaveId, SaveKey,
-    Secret, Sha1, Source, Vault, plain_text,
+    Body, Console, Error, Format, Key, Listed, Listing, NewMoment, NewSave, Refused, Save, SaveId,
+    SaveKey, Secret, Sha1, Source, Vault, plain_text,
 };
 use md5::{Digest, Md5};
 use ureq::http::header::CONTENT_RANGE;
@@ -25,7 +25,9 @@ const PAGES: usize = 200;
 const LARGEST_COVER: u64 = 16 << 20;
 /// A DS save is 8 MB at most, and a zip may hold a few files.
 const LARGEST_SAVE: u64 = 64 << 20;
-/// What marks the name of a save this app sent.
+/// What this app says it is, where the server asks for an emulator.
+const OURS: &str = "cartouche";
+/// What marks the name of a save or of a snapshot this app sent.
 const MARK: &str = "[cartouche ";
 /// In characters, of up to 4 bytes each: a file's name holds 255 bytes on the server's disk.
 const LONGEST_STEM: usize = 36;
@@ -39,6 +41,9 @@ pub struct Romm {
     /// again: after a launch, or once its ids changed.
     games: Mutex<HashMap<Key, Vec<Place>>>,
     saves: Mutex<HashMap<SaveKey, Stored>>,
+    moments: Mutex<HashMap<SaveKey, Stored>>,
+    /// What the player calls each device.
+    devices: Mutex<HashMap<String, String>>,
 }
 
 /// Where a game is on the server. The same one may be there several times.
@@ -140,6 +145,8 @@ impl Romm {
             who: Mutex::new(kept.who),
             games: Mutex::default(),
             saves: Mutex::default(),
+            moments: Mutex::default(),
+            devices: Mutex::default(),
         })
     }
 
@@ -253,6 +260,54 @@ impl Romm {
         }
         Ok(saves)
     }
+
+    /// The bytes of a save or of a snapshot, as it was in the last list.
+    fn fetch(&self, path: &str, stored: &Stored) -> Result<Vec<u8>, Error> {
+        if stored.size > LARGEST_SAVE {
+            return Err(Error::TooLarge);
+        }
+        let answer = self.http.get(path)?;
+        let bytes = read(answer, LARGEST_SAVE)?;
+        // Another device may have written in its place since the list.
+        let is_it = stored.md5.as_ref().is_none_or(|md5| *md5 == md5_of(&bytes));
+        if bytes.len() as u64 != stored.size || !(is_it || bytes.starts_with(b"PK")) {
+            return Err(Error::WrongFile);
+        }
+        Ok(bytes)
+    }
+
+    /// The snapshots there, of every emulator.
+    fn read_moments(&self, places: &[Place]) -> Result<Found, Error> {
+        let mut moments = Vec::new();
+        for place in places {
+            let path = format!("/api/states?rom_id={}", place.rom);
+            let found: Vec<wire::Save> = self.http.json(&path)?;
+            moments.extend(found.into_iter().filter(|moment| !moment.missing_from_fs));
+        }
+        self.know_devices(&moments);
+        let devices = lock(&self.devices);
+        let moments = moments.into_iter();
+        moments
+            .map(|moment| read_moment(moment, &devices))
+            .collect()
+    }
+
+    /// A snapshot only says the id of its device. The names are asked for when one is not known;
+    /// without them the app it comes from is said alone.
+    fn know_devices(&self, moments: &[wire::Save]) {
+        let mut origins = moments.iter().filter_map(|m| m.origin_device_id.as_ref());
+        let is_known = {
+            let devices = lock(&self.devices);
+            origins.all(|origin| devices.contains_key(origin))
+        };
+        if is_known {
+            return;
+        }
+        if let Ok(found) = self.http.json::<Vec<wire::Device>>("/api/devices") {
+            let named = |device: wire::Device| Some((device.id, plain_text(&device.name?)));
+            *lock(&self.devices) = found.into_iter().filter_map(named).collect();
+        }
+    }
 }
 
 impl Source for Romm {
@@ -313,20 +368,8 @@ impl Source for Romm {
                 known(self).ok_or(Error::NotFound)?
             }
         };
-        if stored.size > LARGEST_SAVE {
-            return Err(Error::TooLarge);
-        }
         // Without our device in the request, reading changes nothing on the server.
-        let answer = self
-            .http
-            .get(&format!("/api/saves/{}/content", stored.id))?;
-        let bytes = read(answer, LARGEST_SAVE)?;
-        // Another device may have written in its place since the list.
-        let is_it = stored.md5.is_none_or(|md5| md5 == md5_of(&bytes));
-        if bytes.len() as u64 != stored.size || !(is_it || bytes.starts_with(b"PK")) {
-            return Err(Error::WrongFile);
-        }
-        Ok(bytes)
+        self.fetch(&format!("/api/saves/{}/content", stored.id), &stored)
     }
 
     fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, Error> {
@@ -373,6 +416,67 @@ impl Source for Romm {
             return Err(Error::Nonsense("it kept another save than the one sent"));
         }
         lock(&self.saves).insert(sent.key, stored);
+        Ok(sent)
+    }
+
+    fn moments(&self, game: &Key) -> Result<Vec<Save>, Error> {
+        let moments = self.read_moments(&self.places(game)?)?;
+        let mut known = lock(&self.moments);
+        let keep = |(moment, stored): (Save, Stored)| {
+            known.insert(moment.key, stored);
+            moment
+        };
+        Ok(moments.into_iter().map(keep).collect())
+    }
+
+    fn moment(&self, game: &Key, moment: &SaveKey) -> Result<Vec<u8>, Error> {
+        let known = |romm: &Romm| lock(&romm.moments).get(moment).cloned();
+        let stored = match known(self) {
+            Some(stored) => stored,
+            None => {
+                self.moments(game)?;
+                known(self).ok_or(Error::NotFound)?
+            }
+        };
+        self.fetch(&format!("/api/states/{}/content", stored.id), &stored)
+    }
+
+    fn send_moment(&self, game: &Key, moment: &NewMoment) -> Result<Save, Error> {
+        if moment.bytes.len() as u64 > LARGEST_SAVE {
+            return Err(Error::TooLarge);
+        }
+        let places = self.places(game)?;
+        let there = self.read_moments(&places)?;
+        let is_it = |(there, _): &(Save, Stored)| there.id == Some(moment.id);
+        if let Some((there, _)) = there.into_iter().find(is_it) {
+            return Ok(there);
+        }
+        let place = places.first().ok_or(Error::NotFound)?;
+        // RomM puts a snapshot in the place of the one that has the same name, whatever made it: the
+        // id is in the name, so that none has it.
+        let stem: String = place.stem.chars().take(LONGEST_STEM).collect();
+        let made = seconds(moment.made);
+        let name = format!("{stem} {MARK}{made} {}].zip", moment.id);
+        let (kind, bytes) = form("stateFile", &name, moment.bytes);
+        let (core, version) = moment.emulator;
+        let path = format!(
+            "/api/states?rom_id={}&device_id={}&emulator={OURS}&emulator_version={}\
+             &core={}&core_version={}",
+            place.rom,
+            self.device,
+            in_a_query(env!("CARGO_PKG_VERSION")),
+            in_a_query(core),
+            in_a_query(version),
+        );
+        let send = Send::Form { kind: &kind, bytes };
+        let answer = status(self.http.ask(Method::POST, &path, send)?);
+        let answer = answer.map_err(|error| self.forget_if_gone(error))?;
+        let sent: wire::Save = read_json(answer)?;
+        let (sent, stored) = read_moment(sent, &lock(&self.devices))?;
+        if stored.size != moment.bytes.len() as u64 || sent.id != Some(moment.id) {
+            return Err(Error::Nonsense("it kept another moment than the one sent"));
+        }
+        lock(&self.moments).insert(sent.key, stored);
         Ok(sent)
     }
 }
@@ -492,6 +596,30 @@ fn read_save(save: wire::Save) -> Result<(Save, Stored), Error> {
     Ok((shown, stored))
 }
 
+fn read_moment(
+    moment: wire::Save,
+    devices: &HashMap<String, String>,
+) -> Result<(Save, Stored), Error> {
+    let origin = moment.origin_device_id.as_ref();
+    let origin = origin.and_then(|id| devices.get(id)).cloned();
+    // What RomM says of the bytes of a zip is not their md5: whoever reads them finds out whether they
+    // are what the name says.
+    let named = moment.file_name.rsplit_once(MARK).and_then(|(_, mark)| {
+        let (made, id) = mark.split_once(' ')?;
+        let id: SaveId = id.split_once(']')?.0.parse().ok()?;
+        let made = Duration::from_secs(made.parse().ok()?);
+        Some((UNIX_EPOCH.checked_add(made)?, id))
+    });
+    let (mut shown, stored) = read_save(moment)?;
+    if let Some((made, id)) = named {
+        (shown.made, shown.id) = (made, Some(id));
+        // The device says it all, when it has a name.
+        shown.emulator = origin.is_none().then(|| "Cartouche".to_owned());
+    }
+    shown.origin = origin;
+    Ok((shown, stored))
+}
+
 /// When a save of this app was made, and its id: the server only knows when it arrived, which may be
 /// days later without network. `None` when the bytes are not those the name was given for: another
 /// app wrote in its place.
@@ -511,6 +639,17 @@ fn seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// A name as a value of the address.
+fn in_a_query(text: &str) -> String {
+    let byte = |byte: u8| match byte {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' => {
+            char::from(byte).to_string()
+        }
+        _ => format!("%{byte:02X}"),
+    };
+    text.bytes().map(byte).collect()
 }
 
 fn md5_of(bytes: &[u8]) -> String {

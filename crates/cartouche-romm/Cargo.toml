@@ -22,6 +22,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 [dev-dependencies]
 cartouche-core.workspace = true
 cartouche-emu = { path = "../cartouche-emu" }
+cartouche-fake-core = { path = "../cartouche-emu/tests/fake-core" }
 cartouche-sync.workspace = true
 sha1 = "0.10"
 tempfile = "3"

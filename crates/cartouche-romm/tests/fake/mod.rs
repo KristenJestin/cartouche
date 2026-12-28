@@ -90,6 +90,8 @@ pub struct State {
     pub roms: Vec<Value>,
     pub files: HashMap<u64, Vec<u8>>,
     pub saves: Vec<(Value, Vec<u8>)>,
+    /// The snapshots, which RomM calls states.
+    pub states: Vec<(Value, Vec<u8>)>,
     pub cut_next_file: Option<usize>,
     /// The next save sent is kept, and the answer that says so never arrives.
     pub loses_next_answer: bool,
@@ -118,6 +120,7 @@ impl FakeRomm {
             roms: Vec::new(),
             files: HashMap::new(),
             saves: Vec::new(),
+            states: Vec::new(),
             cut_next_file: None,
             loses_next_answer: false,
             uploads: 0,
@@ -187,6 +190,12 @@ impl FakeRomm {
         let save = save(id, rom, name, bytes, Some("other-device"));
         self.state().saves.push((save, bytes.to_vec()));
     }
+
+    /// One that another app sent.
+    pub fn has_state(&self, id: u64, rom: u64, name: &str, bytes: &[u8]) {
+        let state = state(id, rom, name, bytes, Some("other-device"));
+        self.state().states.push((state, bytes.to_vec()));
+    }
 }
 
 /// How many servers there were: no two were set up at the same time.
@@ -228,6 +237,19 @@ fn save(id: u64, rom: u64, name: &str, bytes: &[u8], origin: Option<&str>) -> Va
             { "device_id": DEVICE, "device_name": "This one" },
             { "device_id": "other-device", "device_name": "A handheld" },
         ],
+    })
+}
+
+/// It names no device, and gives no version of the emulator.
+fn state(id: u64, rom: u64, name: &str, bytes: &[u8], origin: Option<&str>) -> Value {
+    // Of a zip RomM hashes what it holds.
+    let of_a_zip = if bytes.starts_with(b"PK") { "of " } else { "" };
+    let hashed = [of_a_zip.as_bytes(), bytes].concat();
+    json!({
+        "id": id, "rom_id": rom, "file_name": name, "file_size_bytes": bytes.len(),
+        "updated_at": "2026-01-02T03:04:05.123456+00:00", "missing_from_fs": false,
+        "content_hash": hexadecimal(&md5::Md5::digest(hashed)),
+        "emulator": "melonds", "core": null, "origin_device_id": origin, "screenshot": null,
     })
 }
 
@@ -356,6 +378,28 @@ fn answer(request: &Request, state: &mut State) -> Answer {
             )
         }
         ("POST", ["saves"]) => add_save(request, state),
+        ("GET", ["states"]) => {
+            let rom = request.query("rom_id").unwrap().parse().ok();
+            let of_it = |one: &&Value| Some(one["rom_id"].as_u64().unwrap()) == rom;
+            let states: Vec<&Value> = state.states.iter().map(|(s, _)| s).filter(of_it).collect();
+            Answer::json(200, &json!(states))
+        }
+        ("GET", ["states", id, "content"]) => {
+            let id: Option<u64> = id.parse().ok();
+            let found = state.states.iter().find(|(s, _)| s["id"].as_u64() == id);
+            found.map_or_else(
+                || Answer::detail(404, "Not found"),
+                |(_, bytes)| Answer::new(200, bytes.clone()),
+            )
+        }
+        ("POST", ["states"]) => add_state(request, state),
+        ("GET", ["devices"]) => Answer::json(
+            200,
+            &json!([
+                { "id": DEVICE, "name": "This one", "platform": "Linux" },
+                { "id": "other-device", "name": "A handheld", "platform": null },
+            ]),
+        ),
         _ => Answer::detail(404, "Not Found"),
     }
 }
@@ -406,25 +450,13 @@ fn add_save(request: &Request, state: &mut State) -> Answer {
         (None, None)
     );
     let rom: u64 = request.query("rom_id").unwrap().parse().unwrap();
-    let kind = &request.headers["content-type"];
-    let edge = kind.split_once("boundary=").unwrap().1;
-    let body = &request.body;
-    let start = body
-        .windows(4)
-        .position(|four| four == b"\r\n\r\n")
-        .unwrap();
-    let head = String::from_utf8(body[..start].to_vec()).unwrap();
-    assert!(head.contains("name=\"saveFile\""), "{head}");
-    let name = head.split_once("filename=\"").unwrap().1;
-    let name = name.split_once('"').unwrap().0;
-    let end = body.len() - format!("\r\n--{edge}--\r\n").len();
-    let bytes = body[start + 4..end].to_vec();
+    let (name, bytes) = file_sent(request, "saveFile");
     if !state.roms.iter().any(|known| known["id"] == rom) {
         return Answer::detail(404, "Rom not found");
     }
     state.uploads += 1;
     let id = 500 + state.uploads;
-    let mut save = save(id, rom, name, &bytes, request.query("device_id"));
+    let mut save = save(id, rom, &name, &bytes, request.query("device_id"));
     save["updated_at"] = json!(format!(
         "2026-01-02T04:{:02}:{:02}+00:00",
         state.uploads / 60,
@@ -444,6 +476,50 @@ fn add_save(request: &Request, state: &mut State) -> Answer {
         answer.cut_after = Some(1);
     }
     answer
+}
+
+/// As a save: under the name of another it takes its place, whatever emulator each is of.
+fn add_state(request: &Request, state: &mut State) -> Answer {
+    let rom: u64 = request.query("rom_id").unwrap().parse().unwrap();
+    let (name, bytes) = file_sent(request, "stateFile");
+    if !state.roms.iter().any(|known| known["id"] == rom) {
+        return Answer::detail(404, "Rom not found");
+    }
+    state.uploads += 1;
+    let id = 500 + state.uploads;
+    let mut sent = self::state(id, rom, &name, &bytes, request.query("device_id"));
+    sent["emulator"] = json!(request.query("emulator"));
+    sent["core"] = json!(request.query("core").map(|core| core.replace("%20", " ")));
+    let is_it = |old: &Value| old["file_name"] == sent["file_name"] && old["rom_id"] == rom;
+    match state.states.iter_mut().find(|(old, _)| is_it(old)) {
+        Some((old, there)) => {
+            sent["id"] = old["id"].clone();
+            (*old, *there) = (sent.clone(), bytes);
+        }
+        None => state.states.push((sent.clone(), bytes)),
+    }
+    let mut answer = Answer::json(200, &sent);
+    if std::mem::take(&mut state.loses_next_answer) {
+        answer.cut_after = Some(1);
+    }
+    answer
+}
+
+/// The name and the bytes of the one file of a form.
+fn file_sent(request: &Request, field: &str) -> (String, Vec<u8>) {
+    let kind = &request.headers["content-type"];
+    let edge = kind.split_once("boundary=").unwrap().1;
+    let body = &request.body;
+    let start = body
+        .windows(4)
+        .position(|four| four == b"\r\n\r\n")
+        .unwrap();
+    let head = String::from_utf8(body[..start].to_vec()).unwrap();
+    assert!(head.contains(&format!("name=\"{field}\"")), "{head}");
+    let name = head.split_once("filename=\"").unwrap().1;
+    let name = name.split_once('"').unwrap().0;
+    let end = body.len() - format!("\r\n--{edge}--\r\n").len();
+    (name.to_owned(), body[start + 4..end].to_vec())
 }
 
 /// The system's secure storage, in memory.

@@ -106,7 +106,7 @@ pub struct Member {
     pub sha1_hash: Option<String>,
 }
 
-/// One of `GET /api/saves`.
+/// One of `GET /api/saves`, or of `GET /api/states`, which names no device.
 #[derive(Deserialize)]
 pub struct Save {
     pub id: u64,
@@ -127,4 +127,11 @@ pub struct Save {
 pub struct DeviceSync {
     pub device_id: String,
     pub device_name: Option<String>,
+}
+
+/// One of `GET /api/devices`.
+#[derive(Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub name: Option<String>,
 }

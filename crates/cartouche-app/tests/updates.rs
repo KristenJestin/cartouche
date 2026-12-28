@@ -36,9 +36,24 @@ impl Server {
 struct System {
     handed: Arc<Mutex<Vec<Vec<u8>>>>,
     broken: bool,
+    /// How many times it learnt that the player pressed "Install".
+    wanted: Arc<Mutex<usize>>,
+    /// Those of an app in which a game starts while the system takes the file.
+    interrupted: Arc<Mutex<Option<Updates>>>,
 }
 
 impl Installer for System {
+    fn wanted(&self) {
+        *self.wanted.lock().unwrap() += 1;
+    }
+
+    fn prepare(&self, _: &Path) -> Result<(), String> {
+        if let Some(updates) = self.interrupted.lock().unwrap().take() {
+            assert!(updates.set_playing(true), "nothing is being replaced yet");
+        }
+        Ok(())
+    }
+
     fn install(&self, apk: &Path) -> Result<(), String> {
         if self.broken {
             return Err("no room left".to_owned());
@@ -298,6 +313,53 @@ fn an_update_waits_for_the_end_of_the_game() {
     assert!(phone.handed().is_empty(), "the system asks during the game");
     updates.set_playing(false);
     until("installation", || phone.handed().len() == 1);
+}
+
+/// Without its window nothing of the system's stands between the installation and the game.
+#[test]
+fn a_game_started_while_the_system_takes_the_file_is_not_stopped_by_it() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let next = version("0.1.0-beta.5");
+    let updates = phone.open("0.1.0-beta.4");
+    reaches(&updates, &Step::Offered(next));
+    *phone.system.interrupted.lock().unwrap() = Some(updates.clone());
+    updates.install();
+    until("the game", || {
+        phone.system.interrupted.lock().unwrap().is_none()
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(phone.handed().is_empty(), "installed during the game");
+    updates.set_playing(false);
+    until("installation", || phone.handed().len() == 1);
+}
+
+#[test]
+fn no_game_starts_once_the_system_replaces_the_app() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let next = version("0.1.0-beta.5");
+    let updates = phone.open("0.1.0-beta.4");
+    reaches(&updates, &Step::Offered(next));
+    updates.install();
+    until("installation", || phone.handed().len() == 1);
+    until("the refusal of a game", || !updates.set_playing(true));
+    assert_eq!(updates.step(), Step::Installing(next), "it still says so");
+
+    // The player refused: the app stays, and plays.
+    updates.not_installed(false);
+    assert!(updates.set_playing(true));
+}
+
+#[test]
+fn the_system_is_told_that_the_player_wants_the_update_when_they_press_install() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let updates = phone.open("0.1.0-beta.4");
+    reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
+    assert_eq!(*phone.system.wanted.lock().unwrap(), 0, "at launch");
+    updates.install();
+    assert_eq!(*phone.system.wanted.lock().unwrap(), 1);
 }
 
 #[test]

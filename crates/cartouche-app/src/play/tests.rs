@@ -6,6 +6,7 @@ mod moved;
 mod placing;
 mod saves;
 mod sharing;
+mod updated;
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::sync::atomic::{AtomicU32, Ordering};

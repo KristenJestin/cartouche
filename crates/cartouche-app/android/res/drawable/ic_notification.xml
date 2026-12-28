@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made by tools/icons.py from assets/icon/cartouche.svg: change it there. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <group android:scaleX="0.2" android:scaleY="0.2" android:translateX="-0.8" android:translateY="-1.8">
+        <path android:fillColor="#ffffff" android:fillType="evenOdd"
+            android:pathData="M22 28H106Q116 28 116 38V90Q116 96 110 96H104V104Q104 110 98 110H30Q24 110 24 104V96H18Q12 96 12 90V38Q12 28 22 28Z M41.5 50Q41.5 48 43.5 48H48.5Q50.5 48 50.5 50V55.5H56Q58 55.5 58 57.5V62.5Q58 64.5 56 64.5H50.5V70Q50.5 72 48.5 72H43.5Q41.5 72 41.5 70V64.5H36Q34 64.5 34 62.5V57.5Q34 55.5 36 55.5H41.5Z M71.5 60A10.5 10.5 0 1 1 92.5 60A10.5 10.5 0 1 1 71.5 60Z M29 83H43V104H29ZM57 83H71V104H57ZM85 83H99V104H85Z" />
+    </group>
+</vector>

@@ -33,24 +33,41 @@ struct System {
     object: GlobalRef,
 }
 
-impl Installer for System {
-    fn install(&self, apk: &Path) -> Result<(), String> {
-        let path = apk.to_str().ok_or("a path that is not text")?;
+impl System {
+    /// Calls a method of the object that returns nothing, with a path or without.
+    fn call(&self, method: &str, path: Option<&Path>) -> Result<(), String> {
         let mut env = self.vm.attach_current_thread().map_err(text)?;
-        let path = env.new_string(path).map_err(text)?;
         let class = env.get_object_class(&self.object).map_err(text)?;
-        let done = env.call_static_method(
-            class,
-            "install",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&path)],
-        );
+        let done = if let Some(path) = path {
+            let path = path.to_str().ok_or("a path that is not text")?;
+            let path = env.new_string(path).map_err(text)?;
+            let given = [JValue::Object(&path)];
+            env.call_static_method(class, method, "(Ljava/lang/String;)V", &given)
+        } else {
+            env.call_static_method(class, method, "()V", &[])
+        };
         if done.is_err() {
             // Says it in the log, and lets this thread call Java again.
             let _ = env.exception_describe();
             let _ = env.exception_clear();
         }
         done.map(drop).map_err(text)
+    }
+}
+
+impl Installer for System {
+    fn wanted(&self) {
+        if let Err(error) = self.call("wanted", None) {
+            eprintln!("the notification could not be asked for: {error}");
+        }
+    }
+
+    fn prepare(&self, apk: &Path) -> Result<(), String> {
+        self.call("prepare", Some(apk))
+    }
+
+    fn install(&self, _: &Path) -> Result<(), String> {
+        self.call("install", None)
     }
 }
 

@@ -524,6 +524,7 @@ pub const UPDATE_PAGE: &str = "Open its page";
 pub const UPDATE_RESTART: &str = "Restart";
 pub const UPDATE_RETRY: &str = "Try again";
 pub const UPDATE_FAILED: &str = "The update did not install.";
+pub const UPDATE_FIRST: &str = "Cartouche is installing its update. Play once it is done.";
 
 pub fn update_offered(version: Version) -> String {
     format!("Cartouche {version} is out.")

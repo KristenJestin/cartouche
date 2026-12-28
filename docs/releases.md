@@ -68,9 +68,18 @@ At launch, and every four hours at most, the app reads the list of releases on G
 says nothing but `Cartouche`: no token, no identifier. Without network nothing is said.
 
 - A line offers the newer version. The player presses "Install": the APK is downloaded, its sha256
-  compared with the one GitHub gives, and Android's own screen asks to confirm. The first time,
-  Android also asks to allow Cartouche to install apps.
-- While a game is played nothing is offered nor asked: it waits for the end of the game.
+  compared with the one GitHub gives, and Android installs it. The first time, Android asks to allow
+  Cartouche to install apps, then to confirm.
+- After that, from Android 12 on, it installs without Android's window (`USER_ACTION_NOT_REQUIRED`):
+  an app may do so for itself, whoever installed it first, as long as it targets a recent Android.
+  Each Android raises that number: with 35 it holds up to Android 17. Android has the last word: when
+  it wants its window, and on Android 9 to 11 always, the app opens it once.
+- Android stops the app to replace it, and does not let it open again by itself. A silent
+  notification says that it is up to date and opens it. From Android 13 on it has to be allowed: the
+  app asks once, at the first "Install". Refused, all the rest is the same.
+- While a game is played nothing is offered nor installed: it waits for the end of the game, whose
+  save is then written. Once Android installs, no game starts until it is done.
+- An installation cut short is cleared at the next launch, and the version is offered again.
 - The games and saves are not touched: Android replaces the program and keeps the app's files.
 - "Get the betas" is on when a beta was installed, off when a release was.
 

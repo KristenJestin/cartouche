@@ -33,7 +33,7 @@ const PAGE: &str = "https://github.com/KristenJestin/cartouche/releases/tag";
 /// How a newer version gets in the place of this one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
-    /// The system takes the file, asks the player, and stops the app.
+    /// The system takes the file, asks the player when it has to, and stops the app.
     System,
     /// The app puts it in its own place, and only has to be started again.
     Itself,
@@ -43,12 +43,14 @@ pub enum Way {
 
 /// What differs from a system to another. What is not said is Android's.
 pub trait Installer: Send + Sync {
-    /// `Way::System`: hands the file to the system, and returns once it has it.
-    /// `Updates::not_installed` follows if the player refuses; when they accept, the system stops
-    /// the app.
+    /// `Way::System`: has the system install what `prepare` gave it. From then on it may stop the
+    /// app at any time, without a word; `Updates::not_installed` follows if it does not install.
     /// `Way::Itself`: puts in place what `prepare` made. No game runs, and none starts before it
     /// returns. When it fails, the version that runs is still whole in its place.
     fn install(&self, file: &Path) -> Result<(), String>;
+
+    /// The player just pressed the button: what the system wants to ask them is asked now.
+    fn wanted(&self) {}
 
     fn way(&self) -> Way {
         Way::System
@@ -112,6 +114,8 @@ struct State {
     playing: bool,
     /// The file is there, and waits for the end of the game.
     ready: bool,
+    /// The system installs, and stops the app when it wants.
+    handed: bool,
     changed: bool,
     waker: Option<Waker>,
 }
@@ -158,6 +162,7 @@ impl Updates {
                 step: Step::UpToDate,
                 playing: false,
                 ready: false,
+                handed: false,
                 changed: false,
                 waker: None,
             }),
@@ -199,10 +204,14 @@ impl Updates {
         }
     }
 
-    /// Says that a game starts or ends.
-    pub fn set_playing(&self, playing: bool) {
+    /// Says that a game starts or ends. Returns whether it may: none starts once the system
+    /// installs, for the app is then stopped without a word.
+    pub fn set_playing(&self, playing: bool) -> bool {
         let ready = {
             let mut state = self.state();
+            if playing && state.handed {
+                return false;
+            }
             state.playing = playing;
             self.tell(&mut state);
             !playing && std::mem::take(&mut state.ready)
@@ -211,6 +220,7 @@ impl Updates {
             let updates = self.clone();
             thread::spawn(move || updates.hand_over());
         }
+        true
     }
 
     pub fn betas(&self) -> bool {
@@ -274,6 +284,7 @@ impl Updates {
             self.tell(&mut state);
             release
         };
+        self.0.installer.wanted();
         let updates = self.clone();
         thread::spawn(move || {
             if let Err(error) = updates.fetch(&release) {
@@ -297,6 +308,7 @@ impl Updates {
     /// The system did not install the version handed to it: the player refused, or it failed.
     pub fn not_installed(&self, failed: bool) {
         let mut state = self.state();
+        state.handed = false;
         let Step::Installing(version) = state.step else {
             return;
         };
@@ -381,11 +393,7 @@ impl Updates {
     }
 
     fn hand_over(&self) {
-        let done = match self.way() {
-            Way::Itself => self.put_in_place(),
-            _ => self.0.installer.install(&self.file()),
-        };
-        if let Err(error) = done {
+        if let Err(error) = self.put_in_place() {
             eprintln!("the update could not be installed: {error}");
             self.not_installed(true);
         }
@@ -403,6 +411,10 @@ impl Updates {
             return Ok(());
         };
         self.0.installer.install(&self.file())?;
+        if self.way() == Way::System {
+            state.handed = true;
+            return Ok(());
+        }
         state.step = Step::Ready(version);
         self.tell(&mut state);
         drop(state);

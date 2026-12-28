@@ -51,6 +51,31 @@ impl Window {
         self.layout.shape == Shape::Wide
     }
 
+    /// Whether this is what `other` was but for the system's bars, which come and go around a game:
+    /// Android may keep the window out of the camera's strip while they are there. A phone that is
+    /// turned, or a window that is resized, is another one.
+    pub(crate) fn is_same_screen(&self, other: &Window) -> bool {
+        let (one, two) = (self.layout.window, other.layout.window);
+        let covered = |sides: fn([f32; 4]) -> f32| sides(self.safe).max(sides(other.safe)) + 0.01;
+        self.layout.scale == other.layout.scale
+            && (one.0 > one.1) == (two.0 > two.1)
+            && (one.0 - two.0).abs() <= covered(|[_, right, _, left]| left + right)
+            && (one.1 - two.1).abs() <= covered(|[top, _, bottom, _]| top + bottom)
+    }
+
+    /// Where the top left of this one is in `other`, on the same screen.
+    pub(crate) fn within(&self, other: &Window) -> (f32, f32) {
+        // What the window gained on a side, the system now covers there.
+        let gained = |before: f32, after: f32, more: f32| {
+            (after - before).clamp(more.min(0.0), more.max(0.0))
+        };
+        let (one, two) = (self.layout.window, other.layout.window);
+        (
+            gained(self.safe[3], other.safe[3], two.0 - one.0),
+            gained(self.safe[0], other.safe[0], two.1 - one.1),
+        )
+    }
+
     /// From the left of the window to the words.
     pub(crate) fn left(&self) -> f32 {
         self.safe[3]

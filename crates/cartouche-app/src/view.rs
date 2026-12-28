@@ -23,39 +23,46 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_on_return();
     let safe @ [top, right, bottom, left] = cx.safe_area();
     let (width, height) = cx.window_size();
-    let layout = Layout::new((width, height), left + right, cx.env().scale);
-    if s.layout.replace(Some(layout)) != Some(layout) {
-        // The sprites of another window have other sizes.
-        s.sheet.clear();
-    }
     s.is_still.set(cx.is_reduced_motion());
     let window = Window {
-        layout,
+        layout: Layout::new((width, height), left + right, cx.env().scale),
         safe,
         // A list goes under the system's bar at the bottom, and ends above.
         bottom: bottom.max(cx.keyboard_inset()) + size::MARGIN,
     };
-    s.window.set(Some(window));
+    let passage = s.passage.as_ref();
+    // The home stays where it was while the system's bars go, or come back.
+    let (home_window, home_at) = passage.map_or((window, (0.0, 0.0)), |p| p.see(window));
+    let layout = home_window.layout;
+    if s.layout.replace(Some(layout)) != Some(layout) {
+        // The sprites of another window have other sizes.
+        s.sheet.clear();
+    }
+    s.window.set(Some(home_window));
     cx.focus_ring(size::RING, size::RING_OFFSET, colour::words());
 
+    let ground = match &s.screen {
+        // Beside a home that keeps the window it had.
+        Screen::Play(play) if passage.is_some() => play.ground(),
+        _ => Palette::house().ground,
+    };
     let mut root = col()
         .key("root")
         .w_full()
         .h_full()
-        .fill(colour::rgb(Palette::house().ground))
+        .fill(colour::rgb(ground))
         // The arrows, which are also a gamepad's directions, go to what is on that side.
         .directional_focus()
         .pt(top)
         .pr(right)
         .pl(left)
         .motion(motion::MOVE);
-    let passage = s.passage.as_ref();
     let home_shows = match passage {
         Some(passage) => passage.home_seen() != HomeSeen::Nothing,
         None => matches!(s.screen, Screen::Home),
     } && !s.is_covered();
     let is_played = matches!(s.screen, Screen::Play(_));
-    let mut home = pages::home(s, &window, cx.wall_time());
+    let mut home = pages::home(s, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1);
     if let Some(passage) = passage {
         home = passage.over_home(home, play::square((width, height), layout.scale));
     }
@@ -69,8 +76,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     match &s.screen {
         Screen::Home => {
             let left = passage.and_then(|passage| passage.left());
-            root = root
-                .children(left.map(|left| play::view::play(s, left, cx, &window, passage).inert()));
+            root = root.children(left.map(|(left, window, at)| {
+                let left = play::view::play(s, left, &window, passage).inert();
+                left.absolute(at.0, at.1)
+            }));
         }
         Screen::Search => root = root.child(pages::all(s, &window).hidden(s.is_covered())),
         Screen::Add(add) => {
@@ -78,8 +87,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         Screen::Measure(measure) => root = root.child(measured(s, measure, &window)),
         Screen::Play(play) => {
-            root =
-                root.child(play::view::play(s, play, cx, &window, passage).hidden(s.is_covered()))
+            root = root.child(play::view::play(s, play, &window, passage).hidden(s.is_covered()))
         }
     }
     if let Some(screen) = &s.controls.screen {

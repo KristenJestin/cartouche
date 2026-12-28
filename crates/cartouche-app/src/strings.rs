@@ -98,6 +98,11 @@ pub const LOOKING_FOR_SAVE_TEXT: &str = "Your server may have one of this game."
 pub const START_WITHOUT: &str = "Start without it";
 pub const FIRST_SAVE: &str = "Your server has a save";
 pub const NEWER_SAVE: &str = "Your server has a newer save";
+/// The exact moment, not only the game's save.
+pub const FIRST_MOMENT: &str = "Your server has where you left off";
+pub const NEWER_MOMENT: &str = "Your server has a newer moment";
+pub const OPENS_ON_TITLE: &str = "It opens on the title screen: choose \u{201c}Continue\u{201d}.";
+pub const OPENS_ON_MOMENT: &str = "It goes on from that exact moment.";
 pub const PLAY_FROM_IT: &str = "Play from it";
 pub const STAY_HERE: &str = "Stay here";
 /// After when it was made. Whatever is answered.

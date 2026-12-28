@@ -211,6 +211,16 @@ impl Phone {
     fn killed(self, server: &FakeRomm) -> Device {
         let after = Device::of(server, "phone");
         copy_all(self.folder.path(), after.folder.path());
+        // This one goes on until it is dropped, and leaves the game: the server hears nothing of it.
+        let answers = server.state().instead.take();
+        is_down(server);
+        let games = self.games();
+        drop(self);
+        let rests = || games.state().shared.values().all(|one| one.rests());
+        while !rests() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.state().instead = answers;
         after
     }
 
@@ -1237,6 +1247,133 @@ fn an_offer_that_cannot_be_played_says_why_and_the_game_is_where_it_was() {
     phone.until_it_plays();
 }
 
+// The exact moment.
+
+const DS: (&str, &str) = ("Comet Drift.nds", "save=512\nscreen=ds");
+/// What the offer says of how the game opens.
+const ON_ITS_TITLE: &str = "opens-on-title";
+const ON_THE_MOMENT: &str = "opens-on-moment";
+
+/// A state of melonDS DS by another app, which holds this save.
+fn state_of_another_app(save: &[u8]) -> Vec<u8> {
+    let mut state = b"MELN".to_vec();
+    state.extend([14, 0, 0, 0]);
+    state.extend((save.len() as u32 + 16).to_le_bytes());
+    state.extend([0; 4]);
+    state.extend(save);
+    state
+}
+
+#[test]
+fn a_save_is_offered_with_how_to_go_on_from_the_title_screen() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let mut phone = Device::of(&server, "phone").opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows(ON_ITS_TITLE) && !phone.shows(ON_THE_MOMENT));
+}
+
+#[test]
+fn the_exact_moment_goes_from_a_device_to_another_and_back() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let (first, second) = (
+        Device::of(&server, "phone"),
+        Device::of(&server, "other-device"),
+    );
+    let mut phone = first.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    // The app leaves the screen, and never comes back.
+    phone.seen(false);
+    phone.until("the moment is there", |_| server.state().states.len() == 1);
+    phone.rests();
+    drop(phone);
+
+    let mut phone = second.opens(QUIET);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows(ON_THE_MOMENT) && !phone.shows(ON_ITS_TITLE));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert!(phone.last_start().is_some(), "not from the title screen");
+    assert_eq!(phone.save(), Some(there(1)));
+    // What is offered is dated to the second.
+    std::thread::sleep(Duration::from_millis(1100));
+    phone.leaves();
+    assert_eq!(server.state().states.len(), 2);
+    drop(phone);
+
+    let mut phone = first.opens(QUIET);
+    phone.screen.click("resume");
+    phone.is_offered();
+    assert!(phone.shows(ON_THE_MOMENT));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    phone.rests();
+    assert!(!phone.shows(TAKE), "one offer, not two");
+    assert_eq!(phone.save(), Some(there(1)));
+    assert_eq!(kept(&server), [1], "no save was sent back");
+}
+
+#[test]
+fn a_moment_that_does_not_open_gives_way_to_its_save() {
+    let server = server_with(DS);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    // It is what it says, and the emulator refuses it all the same.
+    server.has_state(4, 7, "Comet Drift.state", &state_of_another_app(&there(1)));
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(DS);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows(ON_THE_MOMENT));
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert_eq!(phone.save(), Some(there(1)));
+    assert_eq!(
+        phone.screen.state.notice.as_deref(),
+        Some(strings::NOT_WHERE_LEFT)
+    );
+    phone.rests();
+    assert!(!phone.shows(TAKE));
+}
+
+#[test]
+fn a_moment_that_does_not_open_over_the_game_changes_nothing_and_its_save_is_offered() {
+    let server = server_with(DS);
+    let mut phone = Device::of(&server, "phone").opens(DS);
+    phone.opens_the_game();
+    phone.until_it_plays();
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    server.has_state(4, 7, "Comet Drift.state", &state_of_another_app(&there(1)));
+    phone.seen(false);
+    phone.seen(true);
+    phone.is_offered();
+    assert!(phone.shows(ON_THE_MOMENT));
+    phone.answers(TAKE);
+    phone.until("the save is offered", |phone| phone.shows(ON_ITS_TITLE));
+    phone.settle();
+    phone.answers(TAKE);
+    phone.until("the save is there", |phone| phone.save() == Some(there(1)));
+}
+
+#[test]
+fn a_moment_of_another_emulator_is_never_offered() {
+    let server = server_with(DS);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let mut state = state_of_another_app(&there(1));
+    state[4] = 9;
+    server.has_state(4, 7, "Comet Drift.state", &state);
+    let mut phone = Device::of(&server, "phone").opens(DS);
+    phone.opens_the_game();
+    phone.is_offered();
+    assert!(phone.shows(ON_ITS_TITLE) && !phone.shows(ON_THE_MOMENT));
+    assert_eq!(server.state().states.len(), 1, "it is still there");
+}
+
 // Two devices, and the network.
 
 #[test]
@@ -1455,9 +1592,9 @@ fn kind_of(request: &Request) -> String {
     format!("{} {}", request.method, parts.collect::<Vec<_>>().join("/"))
 }
 
-/// The only thing that changes anything there is a save that is added.
+/// The only thing that changes anything there is a save or a moment that is added.
 #[test]
-fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
+fn a_whole_evening_of_play_only_adds_to_the_server() {
     let server = server_with(SAVES_SOON);
     server.has_save(3, 7, "Comet Drift.srm", &there(1));
     server.has_save(4, 7, "Comet Drift.state", b"not a save");
@@ -1529,13 +1666,16 @@ fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
     let state = server.state();
     let kinds: BTreeSet<String> = state.requests.iter().map(kind_of).collect();
     let expected = [
+        "GET /api/devices",
         "GET /api/platforms",
         "GET /api/roms",
         "GET /api/saves",
         "GET /api/saves/N/content",
+        "GET /api/states",
         "GET /api/users/me",
         "GET /assets/romm/resources/roms/N/N/cover/big.png",
         "POST /api/saves",
+        "POST /api/states",
     ];
     assert_eq!(kinds, expected.map(str::to_owned).into());
     let sent = state.requests.iter().filter(|r| r.method == "POST");
@@ -1551,7 +1691,7 @@ fn a_whole_evening_of_play_only_adds_saves_to_the_server() {
         assert!(state.saves.contains(save), "what was there did not change");
     }
     assert!(state.uploads > 0);
-    let there = state.saves.len() as u64;
+    let there = (state.saves.len() + state.states.len()) as u64;
     assert_eq!(
         there,
         before.len() as u64 + 1 + state.uploads,

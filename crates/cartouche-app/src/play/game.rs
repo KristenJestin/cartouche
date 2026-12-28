@@ -196,7 +196,6 @@ impl Game {
                 let Some((from, is_paused)) = opened.before(&inbox, say) else {
                     return say(Step::Over);
                 };
-                let chosen = from.clone();
                 let news = {
                     let (share, lent) = (opened.share.clone(), opened.lent.clone());
                     move |what: News| {
@@ -209,7 +208,11 @@ impl Game {
                     }
                 };
                 match start(&opened, from, folders, output, news) {
-                    Ok((session, elsewhere)) => {
+                    Ok(Started {
+                        session,
+                        chosen,
+                        elsewhere,
+                    }) => {
                         if is_paused && let Err(error) = session.pause() {
                             not_saved(error);
                         }
@@ -538,14 +541,21 @@ fn waits_after(order: &Order, before: bool) -> bool {
     }
 }
 
-/// Says at the end whether the game was left somewhere it could not start from.
+struct Started {
+    session: Session,
+    /// What the player asked to start from, or the save that took its place.
+    chosen: Option<EntryId>,
+    /// It could not start from where the player wanted: it did from the save.
+    elsewhere: bool,
+}
+
 fn start(
     opened: &Opened,
     chosen: Option<EntryId>,
     folders: Folders,
     output: impl Fn() -> ToDevice,
     news: impl Fn(News) + Clone + Send + 'static,
-) -> Result<(Session, bool), Error> {
+) -> Result<Started, Error> {
     let timeline = &opened.lent.timeline;
     let place = Place {
         game: opened.file.clone(),
@@ -555,16 +565,46 @@ fn start(
     let start = |from: Option<&EntryId>| {
         Session::start(timeline, place.clone(), from, output(), news.clone())
     };
-    if let Some(chosen) = &chosen {
-        // Anywhere else would not be what the player asked for.
-        return Ok((start(Some(chosen))?, false));
+    if let Some(chosen) = chosen {
+        let error = match start(Some(&chosen)) {
+            Ok(session) => {
+                return Ok(Started {
+                    session,
+                    chosen: Some(chosen),
+                    elsewhere: false,
+                });
+            }
+            Err(error) => error,
+        };
+        // Anywhere else would not be what the player asked for. But a moment of the server that was
+        // offered took the place of its save, which opens in any version of any emulator.
+        let was_offered = opened.from.is_none();
+        let save = timeline.save_with(&chosen).filter(|_| was_offered);
+        let save = save.ok_or(error)?;
+        let session = start(Some(&save))?;
+        if let Some(share) = &opened.share {
+            share.does_not_open(&opened.lent, &chosen);
+        }
+        return Ok(Started {
+            session,
+            chosen: Some(save),
+            elsewhere: true,
+        });
     }
     // Another version of the emulator may refuse where the game was left: its save remains.
     let left = left(timeline);
     if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
-        return Ok((session, false));
+        return Ok(Started {
+            session,
+            chosen: None,
+            elsewhere: false,
+        });
     }
-    Ok((start(None)?, left.is_some()))
+    Ok(Started {
+        session: start(None)?,
+        chosen: None,
+        elsewhere: left.is_some(),
+    })
 }
 
 /// A save this much newer than where the game was left was made by leaving it.
@@ -582,9 +622,11 @@ pub(crate) fn left(timeline: &Timeline) -> Option<EntryId> {
             Listed::Unreadable { .. } => None,
         })
         .collect();
-    let left = entries
-        .iter()
-        .find(|entry| entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving);
+    // Where another device was left is not where this one was.
+    let is_left = |entry: &&Entry| {
+        entry.kind == Kind::Snapshot && entry.cause == Cause::Leaving && entry.from.is_none()
+    };
+    let left = entries.iter().find(is_left);
     if let Some(chosen) = timeline.last_chosen()
         && left.is_none_or(|left| left.order <= chosen.after)
         && let Some(entry) = entries.iter().find(|entry| entry.id == chosen.id)
@@ -634,8 +676,11 @@ fn obey(
             Order::GoBack(to) => {
                 let done = session.go_back(to);
                 if let Some(share) = &opened.share {
-                    if done.is_ok() {
-                        share.played_from(&opened.lent, to);
+                    match &done {
+                        Ok(()) => share.played_from(&opened.lent, to),
+                        // The disk may do better another time.
+                        Err(Error::Game(_)) => share.does_not_open(&opened.lent, to),
+                        Err(_) => {}
                     }
                     share.look_again(&opened.lent);
                 }
@@ -655,6 +700,10 @@ fn obey(
             // Where the player is, or fewer of the old ones.
             shared.added.store(true, Ordering::Release);
             waker();
+            // The program may be ended from now on.
+            if let Some(share) = &opened.share {
+                share.go(&opened.lent);
+            }
         }
         match (done, order.asked()) {
             (Err(Error::Ended(why)), _) => {

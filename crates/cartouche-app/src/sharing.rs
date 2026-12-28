@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cartouche_core::{Entry, EntryId};
+use cartouche_core::layout::Console;
+use cartouche_core::{Entry, EntryId, Plays};
+use cartouche_emu::{Emulator, System};
 use cartouche_library::{self as kept, Error, Key, Source};
 use cartouche_sync::{Doing, Error as SyncError, Newer, Status, Sync};
 
@@ -150,6 +152,15 @@ impl Share {
         }
     }
 
+    /// The game cannot go on from this moment of the server: the save it goes with is offered
+    /// instead.
+    pub fn does_not_open(&self, lent: &Lent, id: &EntryId) {
+        if let Some((sync, ..)) = self.games.sync(&self.key, lent) {
+            // Should the disk refuse it, it is offered once more, and fails again.
+            let _ = sync.does_not_open(id);
+        }
+    }
+
     /// Looks for what to offer again, in what is known without the network: the game starts from
     /// another save.
     pub fn look_again(&self, lent: &Lent) {
@@ -229,7 +240,13 @@ impl Games {
         // Asked at each save: the player may sign in to another account during a run.
         let is_theirs =
             move |entry: &Entry| games.state().accounts.is_of(&account, &game, entry.order);
-        let sync = Sync::open(&lent.timeline, &folder).sending(is_theirs);
+        let plays = Plays {
+            emulator: emulator(lent.console),
+            game: lent.game().to_string_lossy().into_owned(),
+        };
+        let sync = Sync::open(&lent.timeline, &folder)
+            .sending(is_theirs)
+            .with_moments(plays);
         Some((sync, source, listed))
     }
 
@@ -418,6 +435,21 @@ impl Games {
         }
         true
     }
+}
+
+/// What plays the games of this console here.
+fn emulator(console: Console) -> Emulator {
+    if cfg!(test) {
+        // The tests play with a core of their own.
+        return Emulator {
+            name: "Fake core".into(),
+            version: "2.0".into(),
+        };
+    }
+    cartouche_emu::pinned(match console {
+        Console::Gba => System::Gba,
+        Console::Ds => System::Ds,
+    })
 }
 
 /// Moves each folder of `from` that `to` does not have. Done again at each launch, so that one that

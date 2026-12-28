@@ -408,6 +408,10 @@ pub(crate) struct Keeper<D = RealDisk> {
     /// The game runs on ahead of the player: the files stay what they were when they left, until
     /// the save is finished.
     ahead: bool,
+    /// The game ran on ahead from the memory as it is, and `<save>` is where that led: what is in
+    /// memory may be only a part of it. This is how many seconds the player has played on since. A
+    /// silence long enough says the game will not go on writing here: the memory is a save.
+    led_to_finished: Option<f64>,
     /// The first silence of a save has just lasted long enough: see [`Keeper::wants_state`].
     wants_state: bool,
     help: Help,
@@ -488,6 +492,7 @@ impl<D: Disk> Keeper<D> {
             pending: None,
             strayed,
             ahead: false,
+            led_to_finished: None,
             wants_state: false,
             help,
         };
@@ -502,6 +507,22 @@ impl<D: Disk> Keeper<D> {
         frame: f64,
     ) -> io::Result<Option<Finished>> {
         self.look(memory, now);
+        if let Some(still) = &mut self.led_to_finished {
+            *still += frame;
+            if *still >= quiet(self.system) {
+                self.led_to_finished = None;
+                if changed(memory, &self.finished) {
+                    // Written just below. What the game did while nobody played is put aside.
+                    self.strayed = true;
+                    self.pending = Some(Pending {
+                        still: quiet(self.system),
+                        copied_at: now,
+                        copied: false,
+                        has_state: true,
+                    });
+                }
+            }
+        }
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
@@ -523,6 +544,7 @@ impl<D: Disk> Keeper<D> {
             self.finished = memory.to_vec();
             self.pending = None;
             self.strayed = false;
+            self.led_to_finished = self.ahead.then_some(0.0);
             self.forget_state();
             return Ok(Some(Finished { kept }));
         }
@@ -562,13 +584,18 @@ impl<D: Disk> Keeper<D> {
     }
 
     /// Before a state or a reset replaces the present moment: puts the memory aside if `<save>` does not hold
-    /// it, and says where.
+    /// it, nor the whole of what it is a part of, and says where.
     pub fn keep(&mut self, memory: &[u8]) -> io::Result<Option<PathBuf>> {
-        if !changed(memory, &self.finished) {
+        if !changed(memory, &self.finished) || self.led_to_finished.is_some() {
             return Ok(None);
         }
         let save = self.given.as_deref().unwrap_or(memory);
         self.files.keep(save).map(Some)
+    }
+
+    /// Whether `<save>` holds the whole of a save that `memory` has only a part of.
+    pub fn is_part_of_finished(&self, memory: &[u8]) -> bool {
+        self.led_to_finished.is_some() && changed(memory, &self.finished)
     }
 
     /// After a reset or a state, `memory` is not what the game was writing any more, and nobody
@@ -576,6 +603,7 @@ impl<D: Disk> Keeper<D> {
     pub fn stray(&mut self, memory: &[u8]) {
         if changed(memory, &self.seen) {
             self.given = None;
+            self.led_to_finished = None;
         }
         self.seen = memory.to_vec();
         self.pending = None;
@@ -599,10 +627,11 @@ impl<D: Disk> Keeper<D> {
         self.help.wait();
     }
 
-    /// The save it was in the middle of is whole, or nobody goes on with it.
-    fn forget_state(&mut self) {
+    /// The save it was in the middle of is whole, or nobody goes on with it. Or its space is wanted
+    /// for more than a help. Says whether there was a state.
+    pub fn forget_state(&mut self) -> bool {
         self.wants_state = false;
-        self.help.forget();
+        self.help.forget()
     }
 
     pub fn is_pending(&self) -> bool {
@@ -664,6 +693,7 @@ impl<D: Disk> Keeper<D> {
             return;
         }
         self.given = None;
+        self.led_to_finished = None;
         self.seen.clear();
         self.seen.extend_from_slice(memory);
         let before = self.pending.as_ref();
@@ -1030,6 +1060,30 @@ mod tests {
         w.now += Duration::from_secs(3600);
         assert!(!w.frames(270, |_| b"halfway ".to_vec()));
         assert_eq!(w.on_disk(), OLD);
+    }
+
+    #[test]
+    fn a_save_the_game_goes_no_further_with_is_not_a_part_of_what_it_did_unseen() {
+        let mut w = Watched::new(System::Ds);
+        w.frames(1, |_| b"the save".to_vec());
+        w.keeper.flush(b"the save", w.now).unwrap();
+        w.keeper.runs_on();
+        while w.keeper.is_pending() {
+            w.frames(1, |_| b"and more".to_vec());
+        }
+        w.keeper.is_back(b"the save");
+        assert_eq!(w.on_disk(), b"and more");
+
+        // The game may still be about to write the rest.
+        assert!(!w.frames(290, |_| b"the save".to_vec()));
+        assert!(w.keeper.is_part_of_finished(b"the save"));
+        // The player did something else.
+        assert!(w.frames(20, |_| b"the save".to_vec()));
+        assert!(!w.keeper.is_part_of_finished(b"the save"));
+        assert_eq!(w.on_disk(), b"the save");
+        let aside = std::fs::read(beside(&w.path, ".kept-1")).unwrap();
+        assert_eq!(aside, b"and more");
+        assert!(!w.frames(400, |_| b"the save".to_vec()), "only once");
     }
 
     #[test]

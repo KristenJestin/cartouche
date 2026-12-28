@@ -1658,3 +1658,334 @@ fn a_save_cut_by_a_kill_between_two_parts_gets_the_entry_of_the_whole() {
         .collect();
     assert_eq!(saves, [(Cause::Saved, true), (Cause::Unfinished, false)]);
 }
+
+/// The ways to go elsewhere than where the game is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Going {
+    Reset,
+    ToSnapshot,
+    ToSave,
+    ToNewest,
+}
+
+const GOINGS: [Going; 4] = [
+    Going::Reset,
+    Going::ToSnapshot,
+    Going::ToSave,
+    Going::ToNewest,
+];
+
+/// A game over `save(2)` with a save and a snapshot in its list, that has just saved again, or is
+/// at it.
+struct Saving {
+    device: Device,
+    session: Session,
+    timeline: Timeline,
+    slow: Slow,
+    imported: EntryId,
+    asked: EntryId,
+    _folder: tempfile::TempDir,
+}
+
+impl Saving {
+    /// `script` says when it writes. This waits for its first byte.
+    fn new(script: &str) -> Saving {
+        let folder = tempfile::tempdir().unwrap();
+        let device = Device::new(folder.path());
+        device.game(&format!("save=512\nscreen=ds\n{script}"));
+        let slow = Slow::default();
+        let disk = Box::new(slow.clone());
+        let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+        let imported = timeline.import(&save(1)).unwrap();
+        std::fs::write(device.saves().join("game.sav"), save(2)).unwrap();
+        let session = device.start(&timeline, None).unwrap();
+        let asked = session.snapshot().unwrap();
+        session.input(Buttons::A, None);
+        let state = || session.with_player(Player::state).unwrap().data;
+        until("the game saves", || state()[4..] != save(2));
+        session.input(Buttons::default(), None);
+        Saving {
+            device,
+            session,
+            timeline,
+            slow,
+            imported,
+            asked,
+            _folder: folder,
+        }
+    }
+
+    fn go(&self, going: Going) -> Result<(), Error> {
+        match going {
+            Going::Reset => self.session.reset(),
+            Going::ToSnapshot => self.session.go_back(&self.asked),
+            Going::ToSave => self.session.go_back(&self.imported),
+            Going::ToNewest => self.session.start_from_save(),
+        }
+    }
+
+    /// What came to the list since the game started, the oldest first.
+    fn since(&self) -> Vec<Entry> {
+        self.session.drain();
+        let mut list = entries(&self.timeline);
+        list.reverse();
+        let at = list.iter().position(|e| e.id == self.asked).unwrap();
+        list.split_off(at + 1)
+    }
+
+    fn causes(&self) -> Vec<Cause> {
+        self.since().iter().map(|e| e.cause).collect()
+    }
+
+    /// The save memory now.
+    fn memory(&self) -> Vec<u8> {
+        self.session.with_player(Player::state).unwrap().data[4..].to_vec()
+    }
+
+    fn aside(&self) -> bool {
+        self.device.saves().join("game.sav.kept-1").exists()
+    }
+}
+
+fn kept_before(going: Going) -> Cause {
+    match going {
+        Going::Reset => Cause::BeforeReset,
+        _ => Cause::BeforeGoingBack,
+    }
+}
+
+#[test]
+fn a_save_made_just_before_a_reset_or_going_back_is_finished_first() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        for paused in [false, true] {
+            let game = Saving::new("write=held");
+            if paused {
+                game.session.pause().unwrap();
+            }
+            let started = Instant::now();
+            game.go(going).unwrap();
+            println!("{going:?}: {:?}", started.elapsed());
+            // The moment of the press, then its save, whole: nothing is left to doubt.
+            let since = game.since();
+            assert_eq!(
+                game.causes(),
+                [kept_before(going), Cause::Saved],
+                "{going:?}"
+            );
+            let (frame, memory) = moment(&game.timeline, &since[0].id);
+            assert_eq!(game.timeline.export(&since[1].id).unwrap(), memory);
+            assert!(!game.aside(), "{going:?}");
+            // The game went no further than that before it went elsewhere.
+            let log = game.device.log();
+            assert!(log.contains(&format!("back to frame {frame}\n")), "{log}");
+            let expected = match going {
+                Going::ToSave => save(1),
+                _ => memory.clone(),
+            };
+            assert_eq!(game.device.game_save(), expected, "{going:?}");
+            let expected = match going {
+                Going::ToSnapshot => save(2),
+                _ => expected,
+            };
+            assert_eq!(game.memory(), expected, "{going:?}");
+            if let Some(chosen) = game.timeline.last_chosen() {
+                assert!(chosen.after >= since[1].order, "no save came after");
+            }
+            // It goes on, unless the player had stopped it.
+            if paused {
+                let frames = game.device.seen.frames.load(Ordering::Relaxed);
+                game.memory();
+                assert_eq!(game.device.seen.frames.load(Ordering::Relaxed), frames);
+                game.session.resume().unwrap();
+            }
+            game.device.play();
+            game.session.leave().unwrap();
+            let list = entries(&game.timeline);
+            assert!(list.iter().all(|e| e.cause != Cause::Unfinished));
+        }
+    }
+}
+
+#[test]
+fn a_save_the_game_still_writes_at_a_reset_or_going_back_stays_unfinished() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        let game = Saving::new("write=2-1000000");
+        game.go(going).unwrap();
+        let since = game.since();
+        assert_eq!(
+            game.causes()[..2],
+            [kept_before(going), Cause::Unfinished],
+            "{going:?}"
+        );
+        let (_, memory) = moment(&game.timeline, &since[0].id);
+        assert_eq!(game.timeline.export(&since[1].id).unwrap(), memory);
+        game.device.play();
+        let finished = |e: &Entry| e.cause == Cause::Saved && e.order > since[0].order;
+        assert!(!entries(&game.timeline).iter().any(finished), "{going:?}");
+    }
+}
+
+#[test]
+fn a_part_of_a_save_finished_before_a_reset_or_going_back_is_not_kept_nor_played_from() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        for is_left_before in [false, true] {
+            // Two parts, with a silence between them where the player goes elsewhere.
+            let game = Saving::new("write=5-400\nquiet=10-250");
+            until("the silence", || game.memory()[4] == 0x5a);
+            if is_left_before {
+                game.session.away().unwrap();
+                game.session.resume().unwrap();
+            }
+            game.go(going).unwrap();
+            let mut whole = save(2);
+            whole[..5].fill(0x5a);
+            whole[245..395].fill(0x5a);
+            // A reset, or a restart, gives the game what it will find from now on: the whole.
+            let played = match going {
+                Going::Reset | Going::ToNewest => whole.clone(),
+                Going::ToSnapshot => save(2),
+                Going::ToSave => save(1),
+            };
+            assert!(game.memory()[5..] == played[5..], "{going:?}");
+            let saves: Vec<_> = game
+                .since()
+                .iter()
+                .filter(|e| e.kind == Kind::Save)
+                .map(|e| (e.cause, game.timeline.export(&e.id).unwrap() == whole))
+                .collect();
+            assert_eq!(saves, [(Cause::Saved, true)], "{going:?}");
+            assert!(!game.aside(), "{going:?}");
+        }
+    }
+}
+
+#[test]
+fn a_finished_save_the_disk_refuses_before_a_reset_or_going_back_stays_unfinished() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        let game = Saving::new("write=held");
+        // A folder in the way of the finished save, and of nothing else.
+        let in_the_way = game.device.saves().join("game.sav.part");
+        std::fs::create_dir(&in_the_way).unwrap();
+        let done = game.go(going);
+        let since = game.since();
+        let (_, memory) = moment(&game.timeline, &since[0].id);
+        // To go back to a save, the disk is asked for the same file.
+        assert_eq!(done.is_err(), going == Going::ToSave, "{going:?}");
+        assert_eq!(
+            game.causes(),
+            [kept_before(going), Cause::Unfinished],
+            "{going:?}"
+        );
+        assert_eq!(game.timeline.export(&since[1].id).unwrap(), memory);
+        assert_eq!(game.device.game_save(), save(2), "{going:?}");
+        game.device.play();
+    }
+}
+
+#[test]
+fn a_going_back_that_fails_after_the_save_leaves_the_player_where_they_were() {
+    let _one = one_at_a_time();
+    let game = Saving::new("write=held");
+    let other = forge(&game.session, |emulator, _| emulator.version = "1.0".into());
+    let in_the_way = game.device.saves().join("game.sav.part");
+    std::fs::create_dir(&in_the_way).unwrap();
+    assert!(game.session.away().is_err());
+    let place = left(&game.timeline);
+    std::fs::remove_dir(&in_the_way).unwrap();
+    assert!(game.session.go_back(&other).is_err());
+    assert!(game.causes().contains(&Cause::Saved));
+    let Saving {
+        session, timeline, ..
+    } = game;
+    session.leave().unwrap();
+    // Said last: the next start is from there, not from the save.
+    assert_eq!(entries(&timeline)[0].cause, Cause::Leaving);
+    assert!(left(&timeline) == place);
+}
+
+#[test]
+fn a_disk_that_fills_at_any_step_of_a_reset_or_going_back_loses_no_save() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        for room in 0..=5 {
+            let game = Saving::new("write=held");
+            game.session.pause().unwrap();
+            let made = game.memory();
+            match room {
+                0 => game.slow.full.store(true, Ordering::Release),
+                _ => game.slow.until_full.store(room, Ordering::Release),
+            }
+            let done = game.go(going);
+            assert!(room > 0 || done.is_err(), "not without the moment");
+            game.session.resume().unwrap();
+            game.device.play();
+            game.slow.until_full.store(0, Ordering::Release);
+            game.slow.full.store(false, Ordering::Release);
+            game.session.leave().unwrap();
+            let saves: Vec<_> = entries(&game.timeline)
+                .into_iter()
+                .filter(|e| e.kind == Kind::Save)
+                .map(|e| (e.cause, game.timeline.export(&e.id).unwrap()))
+                .collect();
+            for whole in [save(2), made] {
+                assert!(
+                    saves.contains(&(Cause::Saved, whole)),
+                    "{going:?} with room for {room}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_game_that_cannot_be_brought_back_before_a_reset_was_left_at_the_press() {
+    let _one = one_at_a_time();
+    for going in GOINGS {
+        let game = Saving::new("write=held\nload=refuse");
+        assert!(matches!(game.go(going), Err(Error::Ended(_))), "{going:?}");
+        assert_eq!(
+            game.causes(),
+            [kept_before(going), Cause::Saved, Cause::Leaving]
+        );
+        let press = moment(&game.timeline, &game.since()[0].id);
+        assert_eq!(left(&game.timeline), press);
+        assert_eq!(game.device.game_save(), press.1);
+    }
+}
+
+/// A disk with no space left for as long as this file is there.
+struct TakenBy(PathBuf);
+
+impl Disk for TakenBy {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.0.exists() {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn the_state_kept_for_a_kill_gives_way_to_the_moment_kept_on_leaving() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nwrite=2-3\nscreen=ds");
+    let state = device.saves().join("game.sav.unsettled-state");
+    let disk = Box::new(TakenBy(state.clone()));
+    let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    until("the state is kept", || state.exists());
+    session.leave().unwrap();
+    assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
+}

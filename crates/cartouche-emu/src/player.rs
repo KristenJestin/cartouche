@@ -16,8 +16,9 @@ type Reply<T> = Sender<Result<T, Error>>;
 enum Command {
     Pause(Reply<()>),
     FinishSave(Reply<bool>),
+    GiveWay(Reply<bool>),
     Resume,
-    Reset(Reply<()>),
+    Reset(Reply<bool>),
     State(Reply<State>),
     LoadState(State, Reply<()>),
     Stop(Reply<()>),
@@ -141,10 +142,10 @@ impl Player {
         let _ = self.commands.send(Command::Resume);
     }
 
-    /// To be called on a paused game that the player leaves. A save made just before is not known to
-    /// be whole yet: the game runs on until it is, for a second at most, without a picture nor a
-    /// sound, then goes back to where it was. Returns at once, with `false`, when there is no such
-    /// save.
+    /// To be called on a paused game that the player leaves, for good or for another moment. A save
+    /// made just before is not known to be whole yet: the game runs on until it is, for a second at
+    /// most, without a picture nor a sound, then goes back to where it was. Returns at once, with
+    /// `false`, when there is no such save.
     ///
     /// If the save is still not whole, it is finished when the game starts from the last state
     /// taken since the pause. After [`Error::State`] the game is further than where it was left: it
@@ -153,8 +154,18 @@ impl Player {
         self.ask(Command::FinishSave)
     }
 
+    /// Drops the state kept in case the program is killed in the middle of a save: whatever failed
+    /// to be written may fit in its space. `false` when there was none.
+    pub fn give_way(&self) -> Result<bool, Error> {
+        self.ask(Command::GiveWay)
+    }
+
     /// Restarts the console, as its power button does. The save stays.
-    pub fn reset(&self) -> Result<(), Error> {
+    ///
+    /// `false`, and nothing is done, when [`Player::finish_save`] finished a save the game has only
+    /// a part of in memory: melonDS keeps that part over a reset, whatever it is given. The game must
+    /// be started again to find the whole.
+    pub fn reset(&self) -> Result<bool, Error> {
         self.ask(Command::Reset)
     }
 
@@ -227,6 +238,9 @@ fn play<O: Output>(mut engine: Engine<O>, inbox: &Receiver<Command>, outside: &M
             }
             Ok(Command::FinishSave(reply)) => {
                 let _ = reply.send(engine.finish_save(now, || now.elapsed() < PATIENCE));
+            }
+            Ok(Command::GiveWay(reply)) => {
+                let _ = reply.send(Ok(engine.give_way()));
             }
             Ok(Command::Resume) => {
                 if paused {

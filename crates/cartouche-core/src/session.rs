@@ -439,18 +439,11 @@ impl Session {
     fn leave_there(&self, present: &mut Present) -> Result<(), Error> {
         let before = present.left_at;
         let kept = self.keep(present, Cause::Leaving);
-        // Until here everything is on the disk as it is.
-        self.drain();
-        let finished = self.with_player(Player::finish_save);
-        self.drain();
+        let finished = self.finish_save();
         // Nothing else holds the moment then: whatever became of the save, the game stays.
         let state = kept?;
         if let Err(Error::Game(e @ cartouche_emu::Error::State)) = finished {
-            // The game is further than where the player left it, and cannot go back there. Another
-            // one can start from there: the moment is kept.
-            let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
-            drop(player.take());
-            return Err(Error::Ended(Box::new(e.into())));
+            return Err(self.cannot_be_brought_back(e));
         }
         // The moment was kept another time, maybe long ago, and its save has just been written.
         // The newest of the two says where the game starts: it is where the player is.
@@ -463,6 +456,59 @@ impl Session {
         finished.map(drop).and(again)
     }
 
+    /// Finishes a save the paused game made just before, once what was put aside until now has its
+    /// entry. The entry of the save is written when this returns, unless the disk refused it.
+    fn finish_save(&self) -> Result<bool, Error> {
+        self.drain();
+        let finished = self.with_player(Player::finish_save);
+        self.drain();
+        finished
+    }
+
+    /// The game is further than where the player left it, and cannot go back there. Another one can
+    /// start from there: the moment is kept.
+    fn cannot_be_brought_back(&self, why: cartouche_emu::Error) -> Error {
+        let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
+        drop(player.take());
+        Error::Ended(Box::new(why.into()))
+    }
+
+    /// Takes the player elsewhere with `go`, which is given the present moment. That moment is kept
+    /// first, then a save made just before is finished, as when leaving: it may take a second. If the
+    /// moment cannot be kept, nothing happens.
+    fn go_elsewhere(
+        &self,
+        present: &mut Present,
+        cause: Cause,
+        go: impl FnOnce(State) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        // All of it is about one moment, that of the press. What cannot be written now is said by
+        // whatever would lose it.
+        let _ = self.with_player(Player::pause);
+        let done = self.keep(present, cause).and_then(|state| {
+            if let Err(Error::Game(e @ cartouche_emu::Error::State)) = self.finish_save() {
+                // Where the player is, should this be the last that is written.
+                let _ = self.write_snapshot(Cause::Leaving, &state, &present.line);
+                return Err(self.cannot_be_brought_back(e));
+            }
+            // A save that is still not whole, or that the disk refused, is put aside as such.
+            present.line = new_line();
+            go(state)?;
+            present.left_at = None;
+            Ok(())
+        });
+        if !self.paused.load(Ordering::Acquire) {
+            let _ = self.with_player(|player| {
+                player.resume();
+                Ok(())
+            });
+        }
+        if done.is_ok() {
+            self.timeline.thin();
+        }
+        done
+    }
+
     /// Keeps the present moment because the player asked. It is never thinned.
     pub fn snapshot(&self) -> Result<EntryId, Error> {
         let mut turn = self.turn()?;
@@ -473,21 +519,23 @@ impl Session {
         Ok(entry.id)
     }
 
-    /// Restarts the console, once the present moment is kept. If it cannot be, nothing happens.
+    /// Restarts the console, once the present moment is kept and a save made just before is
+    /// finished, which may take a second. If the moment cannot be kept, nothing happens.
     pub fn reset(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
-        self.keep(&mut turn, Cause::BeforeReset)?;
-        turn.line = new_line();
-        self.with_player(Player::reset)?;
-        turn.left_at = None;
-        lock(&self.live.screens).clear();
-        self.timeline.thin();
-        Ok(())
+        self.go_elsewhere(&mut turn, Cause::BeforeReset, |present| {
+            if !self.with_player(Player::reset)? {
+                return self.restart(To::Newest, present);
+            }
+            lock(&self.live.screens).clear();
+            Ok(())
+        })
     }
 
-    /// Goes back to an entry, once the present moment is kept. If anything fails, the game goes on
-    /// from where it was, and the error says why. Only when the game cannot even start again from
-    /// where it was does it end: [`Error::Ended`].
+    /// Goes back to an entry, once the present moment is kept and a save made just before is
+    /// finished, which may take a second. If anything fails, the game goes on from where it was, and
+    /// the error says why. Only when the game cannot even start again from where it was does it end:
+    /// [`Error::Ended`].
     ///
     /// Going back to a snapshot leaves the game's save alone, until the game saves. Going back to
     /// a save restarts the game with it, and so does going to a snapshot made elsewhere that holds
@@ -496,48 +544,44 @@ impl Session {
         let mut turn = self.turn()?;
         // Read before anything else changes.
         let content = self.timeline.content(id)?;
-        let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
-        turn.line = new_line();
-        match content {
-            Content::Save(save) => self.restart(To::Save(id, save), present)?,
-            Content::Snapshot(state) if self.brings_a_save(id, &state)? => {
-                self.restart(To::Moment(id, state), present)?;
-                *lock(&self.live.screens) = pictures_of(&self.timeline, id);
-                self.timeline.loaded(id);
-                self.drain();
-                self.timeline.chose(id);
-            }
-            Content::Snapshot(state) => {
-                if let Err(e) = self.with_player(|player| player.load_state(state)) {
-                    // The emulator may have loaded half of it.
-                    if matches!(e, Error::Game(cartouche_emu::Error::State)) {
-                        let _ = self.with_player(|player| player.load_state(present));
-                    }
-                    return Err(e);
+        self.go_elsewhere(&mut turn, Cause::BeforeGoingBack, |present| {
+            match content {
+                Content::Save(save) => self.restart(To::Save(id, save), present)?,
+                Content::Snapshot(state) if self.brings_a_save(id, &state)? => {
+                    self.restart(To::Moment(id, state), present)?;
+                    *lock(&self.live.screens) = pictures_of(&self.timeline, id);
+                    self.timeline.loaded(id);
+                    self.drain();
+                    self.timeline.chose(id);
                 }
-                *lock(&self.live.screens) = pictures_of(&self.timeline, id);
-                self.timeline.loaded(id);
-                // What was put aside is of before the choice: an entry after it would be a save the
-                // game made since.
-                self.drain();
-                self.timeline.chose(id);
+                Content::Snapshot(state) => {
+                    if let Err(e) = self.with_player(|player| player.load_state(state)) {
+                        // The emulator may have loaded half of it.
+                        if matches!(e, Error::Game(cartouche_emu::Error::State)) {
+                            let _ = self.with_player(|player| player.load_state(present));
+                        }
+                        return Err(e);
+                    }
+                    *lock(&self.live.screens) = pictures_of(&self.timeline, id);
+                    self.timeline.loaded(id);
+                    // What was put aside is of before the choice: an entry after it would be a save the
+                    // game made since.
+                    self.drain();
+                    self.timeline.chose(id);
+                }
             }
-        }
-        turn.left_at = None;
-        self.timeline.thin();
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// Restarts the game from its own newest save, once the present moment is kept. If anything
-    /// fails, as [`Session::go_back`]; leaving and starting again is then always possible.
+    /// Restarts the game from its own newest save, once the present moment is kept and a save made
+    /// just before is finished. If anything fails, as [`Session::go_back`]; leaving and starting
+    /// again is then always possible.
     pub fn start_from_save(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
-        let present = self.keep(&mut turn, Cause::BeforeGoingBack)?;
-        turn.line = new_line();
-        self.restart(To::Newest, present)?;
-        turn.left_at = None;
-        self.timeline.thin();
-        Ok(())
+        self.go_elsewhere(&mut turn, Cause::BeforeGoingBack, |present| {
+            self.restart(To::Newest, present)
+        })
     }
 
     /// Ends the game, once the present moment is kept and a save made just before is finished, which
@@ -626,7 +670,8 @@ impl Session {
             .is_some())
     }
 
-    /// Restarts the game from there. If that cannot be, brings the game back to `present`.
+    /// Restarts the game, which is paused, from there. If that cannot be, brings the game back to
+    /// `present`.
     fn restart(&self, to: To, present: State) -> Result<(), Error> {
         // Whatever was saved gets its entry while the game only waits: without space for it, the
         // game just goes on.
@@ -636,15 +681,7 @@ impl Session {
             let (_, trouble) = self.timeline.adopt(Some(&self.emulator), &pictures);
             trouble.map_or(Ok(()), Err)
         });
-        if let Err(e) = ready {
-            if !self.paused.load(Ordering::Acquire) {
-                let _ = self.with_player(|player| {
-                    player.resume();
-                    Ok(())
-                });
-            }
-            return Err(e);
-        }
+        ready?;
         let launch = self.launch.as_ref().ok_or_else(stopped)?;
         let mut player = self.player.write().unwrap_or_else(PoisonError::into_inner);
         // The pause wrote all there was to write.

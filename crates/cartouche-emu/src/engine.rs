@@ -289,12 +289,18 @@ impl<O: Output> Engine<O> {
         self.pacer.restart();
     }
 
-    pub fn reset(&mut self, now: Instant) -> Result<(), Error> {
+    /// See [`crate::Player::reset`].
+    pub fn reset(&mut self, now: Instant) -> Result<bool, Error> {
         self.flush(now)?;
+        if let Some(memory) = self.core.save_memory()
+            && self.keeper.is_part_of_finished(memory)
+        {
+            return Ok(false);
+        }
         self.keep()?;
         self.core.reset();
         self.stray();
-        Ok(())
+        Ok(true)
     }
 
     /// Before the game leaves the present moment: what it saved and `<save>` does not hold yet is put

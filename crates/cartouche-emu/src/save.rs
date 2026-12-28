@@ -408,6 +408,9 @@ pub(crate) struct Keeper<D = RealDisk> {
     /// The game runs on ahead of the player: the files stay what they were when they left, until
     /// the save is finished.
     ahead: bool,
+    /// The game ran on ahead from the memory as it is, and `<save>` is where that led: what is in
+    /// memory may be only a part of it.
+    led_to_finished: bool,
     /// The first silence of a save has just lasted long enough: see [`Keeper::wants_state`].
     wants_state: bool,
     help: Help,
@@ -488,6 +491,7 @@ impl<D: Disk> Keeper<D> {
             pending: None,
             strayed,
             ahead: false,
+            led_to_finished: false,
             wants_state: false,
             help,
         };
@@ -523,6 +527,7 @@ impl<D: Disk> Keeper<D> {
             self.finished = memory.to_vec();
             self.pending = None;
             self.strayed = false;
+            self.led_to_finished = self.ahead;
             self.forget_state();
             return Ok(Some(Finished { kept }));
         }
@@ -562,13 +567,18 @@ impl<D: Disk> Keeper<D> {
     }
 
     /// Before a state or a reset replaces the present moment: puts the memory aside if `<save>` does not hold
-    /// it, and says where.
+    /// it, nor the whole of what it is a part of, and says where.
     pub fn keep(&mut self, memory: &[u8]) -> io::Result<Option<PathBuf>> {
-        if !changed(memory, &self.finished) {
+        if !changed(memory, &self.finished) || self.led_to_finished {
             return Ok(None);
         }
         let save = self.given.as_deref().unwrap_or(memory);
         self.files.keep(save).map(Some)
+    }
+
+    /// Whether `<save>` holds the whole of a save that `memory` has only a part of.
+    pub fn is_part_of_finished(&self, memory: &[u8]) -> bool {
+        self.led_to_finished && changed(memory, &self.finished)
     }
 
     /// After a reset or a state, `memory` is not what the game was writing any more, and nobody
@@ -576,6 +586,7 @@ impl<D: Disk> Keeper<D> {
     pub fn stray(&mut self, memory: &[u8]) {
         if changed(memory, &self.seen) {
             self.given = None;
+            self.led_to_finished = false;
         }
         self.seen = memory.to_vec();
         self.pending = None;
@@ -664,6 +675,7 @@ impl<D: Disk> Keeper<D> {
             return;
         }
         self.given = None;
+        self.led_to_finished = false;
         self.seen.clear();
         self.seen.extend_from_slice(memory);
         let before = self.pending.as_ref();

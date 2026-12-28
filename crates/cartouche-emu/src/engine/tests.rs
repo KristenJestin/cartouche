@@ -950,6 +950,45 @@ fn a_half_is_never_finished_by_running_the_same_frames_again_and_again() {
     assert!(!game.engine.finish_save(device.now, LONG).unwrap(), "again");
 }
 
+#[test]
+fn a_part_whose_whole_was_finished_is_not_put_aside_nor_reset_with() {
+    for goes_back in [false, true] {
+        let mut device = Device::new();
+        device.has_save(&[1; 300]);
+        // Two parts, with a silence between them.
+        let script = "save=300\nwrite=0-200\nquiet=10-150\nscreen=ds";
+        let setup = device.game("a.nds", script);
+        let mut game = device.start(setup);
+        let before = game.engine.state().unwrap();
+        device.play(&mut game, 20);
+        let part = game.engine.core.save_memory().unwrap().to_vec();
+        game.engine.flush(device.now).unwrap();
+        assert!(game.engine.finish_save(device.now, LONG).unwrap());
+        let whole = device.save().unwrap();
+        assert_ne!(part, whole);
+        // The core would go on with the part it has.
+        assert!(!game.engine.reset(device.now).unwrap());
+        assert!(!device.log().contains("reset"));
+        let mut kept = Vec::new();
+        if goes_back {
+            game.engine.load_state(&before, device.now).unwrap();
+            assert!(device.kept().is_empty());
+            // The save of that time is no part of anything.
+            assert!(game.engine.reset(device.now).unwrap());
+            kept.push(vec![1; 300]);
+        }
+        assert_eq!(device.save(), Some(whole));
+
+        // What the game writes from there is of its own.
+        game.engine.core.save_memory().unwrap().fill(7);
+        device.play(&mut game, 1);
+        let changed = game.engine.core.save_memory().unwrap().to_vec();
+        assert!(game.engine.reset(device.now).unwrap());
+        kept.push(changed);
+        assert_eq!(device.kept(), kept, "went back: {goes_back}");
+    }
+}
+
 /// One save, in four parts with the silences of a real game between them: 1.1, 3.3 and 2.2 seconds.
 const FOUR_PARTS: &str = "save=600\nwrite=60-496\n\
                           quiet=70-136\nquiet=146-344\nquiet=354-486";

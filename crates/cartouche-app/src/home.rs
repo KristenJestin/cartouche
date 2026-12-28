@@ -18,6 +18,7 @@ use rune::{
 use crate::add::{ADDRESS_FIELD, Add};
 use crate::brush::{Brush, Grid, Sheet};
 use crate::controls::Controls;
+use crate::curtain::{Curtain, Door};
 use crate::games::Games;
 use crate::invented;
 use crate::layout::{GRID_FROM, Layout, Place};
@@ -109,6 +110,11 @@ pub struct State {
     pub(crate) screen: Screen,
     /// From the home to a game, or back: only what is drawn of it.
     pub(crate) passage: Option<Passage>,
+    /// From one screen to another: likewise.
+    pub(crate) curtain: Option<Curtain>,
+    /// Whether there may be one: the graphics card can draw it, and the system does not ask for
+    /// less motion. As the view last heard it.
+    pub(crate) has_curtains: Cell<bool>,
     /// The window of the home when a game was last started from it, with the system's bars.
     pub(crate) left_home: Option<Window>,
     /// The button in pixels the keyboard or the gamepad is on, by its key.
@@ -216,6 +222,8 @@ impl State {
             looks: None,
             screen: Screen::Home,
             passage: None,
+            curtain: None,
+            has_curtains: Cell::new(false),
             left_home: None,
             focused: None,
             sheet: Sheet::default(),
@@ -582,6 +590,7 @@ impl State {
             changed |= play.look_at_offer(waker);
         }
         changed |= self.poll_passage(now, tx);
+        changed |= self.poll_curtain(now, tx);
         changed |= self.poll_saves(tx);
         changed | self.poll_measure(now, tx)
     }
@@ -885,23 +894,41 @@ impl State {
 
     /// The games, with the keyboard in the field.
     pub(crate) fn open_search(&mut self, tx: &mut Tx) {
-        self.show_all();
+        self.show_all(tx);
         tx.focus_when_shown(SEARCH_FIELD, false);
     }
 
     /// The games, without a phone's keyboard over them.
     pub(crate) fn open_all(&mut self, tx: &mut Tx) {
-        self.show_all();
+        self.show_all(tx);
         tx.focus_when_shown(CLOSE_ALL, tx.by_keys() || self.controls.by_pad);
     }
 
-    fn show_all(&mut self) {
-        self.query = TextEdit::new("");
-        self.searched.clear();
-        self.placed_results = Placed::default();
-        self.search();
+    fn show_all(&mut self, tx: &mut Tx) {
+        // One that is still going away comes back as it was.
+        if !self.is_leaving(&Screen::Search) {
+            self.query = TextEdit::new("");
+            self.searched.clear();
+            self.placed_results = Placed::default();
+            self.search();
+        }
         self.notice = None;
-        self.screen = Screen::Search;
+        self.open_curtain(Screen::Search, self.door_to_all(), tx);
+    }
+
+    /// The button of the home that opens all the games, in the colours of the game beside it.
+    fn door_to_all(&self) -> Door {
+        let key = if self.has_grid() {
+            "search"
+        } else {
+            "all-games"
+        };
+        Door {
+            key: key.into(),
+            palette: self
+                .shown()
+                .map_or_else(Palette::house, |game| self.palette_of(game)),
+        }
     }
 
     fn search(&mut self) {
@@ -912,7 +939,11 @@ impl State {
 
     pub(crate) fn close(&mut self, tx: &mut Tx) {
         self.recorder.borrow_mut().stop();
-        self.screen = Screen::Home;
+        if matches!(self.screen, Screen::Search) {
+            self.close_curtain(Screen::Home, self.door_to_all(), tx);
+        } else {
+            self.screen = Screen::Home;
+        }
         if self.controls.by_pad {
             // Its next press does something.
             tx.focus_when_shown("resume", true);

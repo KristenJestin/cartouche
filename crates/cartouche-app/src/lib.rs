@@ -4,6 +4,7 @@ mod accounts;
 mod add;
 mod brush;
 mod controls;
+mod curtain;
 mod games;
 /// The fake GitHub of the tests, for those that are inside the crate.
 #[cfg(test)]
@@ -104,6 +105,7 @@ fn started(
         .color_scheme(ColorScheme::Dark)
         .on_frame_encoded(move |frame| encoded.borrow_mut().encoded(frame))
         .on_frame_presented(move |frame| presented.borrow_mut().presented(frame))
+        .prewarm_shaders([curtain::WAVE.clone()])
         .settle_ready(Duration::from_secs(60), State::is_settled)
 }
 

@@ -7,6 +7,7 @@ use rune::{Cx, El, FileHandle, ScrollPos, ScrollSpec, Tx, col, row, text};
 
 use crate::add::{self, EXTENSIONS};
 use crate::brush::{Button, HIGH};
+use crate::curtain::{Curtain, WAVE};
 use crate::home::{MEASURED, Measure, Screen, State};
 use crate::layout::Layout;
 use crate::measure::Pass;
@@ -24,6 +25,8 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let safe @ [top, right, bottom, left] = cx.safe_area();
     let (width, height) = cx.window_size();
     s.is_still.set(cx.is_reduced_motion());
+    s.has_curtains
+        .set(cx.is_shader_ready(&WAVE) && !cx.is_reduced_motion());
     let window = Window {
         layout: Layout::new((width, height), left + right, cx.env().scale),
         safe,
@@ -57,17 +60,20 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pr(right)
         .pl(left)
         .motion(motion::MOVE);
+    let curtain = s.curtain();
+    let left = curtain.map(Curtain::left);
+    let is_leaving_home = matches!(left, Some(Screen::Home));
     let home_shows = match passage {
         Some(passage) => passage.home_seen() != HomeSeen::Nothing,
-        None => matches!(s.screen, Screen::Home),
+        None => matches!(s.screen, Screen::Home) || is_leaving_home,
     } && !s.is_covered();
     let is_played = matches!(s.screen, Screen::Play(_));
     let mut home = pages::home(s, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1);
     if let Some(passage) = passage {
         home = passage.over_home(home, play::square((width, height), layout.scale));
     }
-    if home_shows && is_played {
-        // The game has the keys and the fingers.
+    if home_shows && (is_played || is_leaving_home) {
+        // The game, or the screen that arrives, has the keys and the fingers.
         home = home.inert().a11y_hidden();
     }
     root = root
@@ -81,7 +87,13 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
                 left.absolute(at.0, at.1)
             }));
         }
-        Screen::Search => root = root.child(pages::all(s, &window).hidden(s.is_covered())),
+        Screen::Search => {
+            let all = pages::all(s, &window).hidden(s.is_covered());
+            root = root.child(match curtain {
+                Some(curtain) => curtain.over(all),
+                None => all,
+            });
+        }
         Screen::Add(add) => {
             root = root.child(add::view::add(s, add, &window, s.brush(Palette::house())))
         }
@@ -89,6 +101,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Play(play) => {
             root = root.child(play::view::play(s, play, &window, passage).hidden(s.is_covered()))
         }
+    }
+    if let (Some(curtain), Some(Screen::Search)) = (curtain, left) {
+        root = root.child(curtain.over(pages::all(s, &window)));
     }
     if let Some(screen) = &s.controls.screen {
         let palette = match &s.screen {

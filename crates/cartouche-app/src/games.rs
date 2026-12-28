@@ -128,6 +128,24 @@ struct Page {
     new: Option<Library>,
 }
 
+impl State {
+    /// What this source said, for the home, unless there is another one since.
+    fn answered(&mut self, source: &Arc<dyn Source>, answer: Result<(), Error>) {
+        if !(self.source.as_ref()).is_some_and(|now| Arc::ptr_eq(now, source)) {
+            return;
+        }
+        self.look.server = match answer {
+            Ok(()) => Server::Reached,
+            Err(Error::SignedOut) => Server::SignedOut,
+            Err(error @ (Error::DiskFull | Error::Disk(_))) => {
+                self.failed.push(error);
+                Server::Reached
+            }
+            Err(_) => Server::Unreachable,
+        };
+    }
+}
+
 /// A clone is another handle on the same games.
 #[derive(Clone)]
 pub struct Games(Arc<Shared>);
@@ -426,20 +444,14 @@ impl Games {
             (library.clone(), source.clone())
         };
         self.ask_account();
-        let refreshed = library.refresh(&*source);
+        let mut refreshed = library.refresh_list(&*source).map(drop);
+        if refreshed.is_ok() {
+            // It is there, however long the covers take.
+            self.change(|state| state.answered(&source, Ok(())));
+            refreshed = library.refresh_covers(&*source);
+        }
         let again = self.change(|state| {
-            let is_current = |now: &Arc<dyn Source>| Arc::ptr_eq(now, &source);
-            if state.source.as_ref().is_some_and(is_current) {
-                state.look.server = match refreshed.and_then(|refreshed| refreshed.covers) {
-                    Ok(()) => Server::Reached,
-                    Err(Error::SignedOut) => Server::SignedOut,
-                    Err(error @ (Error::DiskFull | Error::Disk(_))) => {
-                        state.failed.push(error);
-                        Server::Reached
-                    }
-                    Err(_) => Server::Unreachable,
-                };
-            }
+            state.answered(&source, refreshed);
             state.refreshing = state.again;
             state.again
         });

@@ -386,16 +386,25 @@ impl Library {
     ///
     /// It waits for the network: not from the thread of the interface.
     pub fn refresh(&self, source: &dyn Source) -> Result<Refreshed, Error> {
+        let refused = self.refresh_list(source)?;
+        let covers = self.refresh_covers(source);
+        Ok(Refreshed { refused, covers })
+    }
+
+    /// The first half of [`Library::refresh`]. Returns the files Cartouche does not play.
+    pub fn refresh_list(&self, source: &dyn Source) -> Result<Vec<Refused>, Error> {
         let listing = source.list()?;
         self.state().list(listing.games);
         self.write()?;
         self.changed();
+        Ok(listing.refused)
+    }
+
+    /// The second one, which takes as long as there are covers: see [`Refreshed::covers`].
+    pub fn refresh_covers(&self, source: &dyn Source) -> Result<(), Error> {
         let covers = self.fetch_covers(source);
         let written = self.write();
-        Ok(Refreshed {
-            refused: listing.refused,
-            covers: covers.and(written),
-        })
+        covers.and(written)
     }
 
     /// Copies every game of the source to the device, one after the other: the files the player

@@ -118,6 +118,9 @@ pub struct Save {
     /// The md5 of its bytes, or something else when it is a zip.
     pub content_hash: Option<String>,
     pub emulator: Option<String>,
+    /// Of a state: the libretro core that wrote it.
+    #[serde(default)]
+    pub core: Option<String>,
     pub origin_device_id: Option<String>,
     #[serde(default)]
     pub device_syncs: Vec<DeviceSync>,

@@ -779,6 +779,7 @@ fn the_moments_say_when_they_were_made_and_where() {
     let server = FakeRomm::start();
     server.has(7, "Comet Drift.nds", &game_bytes(1));
     server.has_state(3, 7, "Comet Drift.state", b"of another app");
+    server.state().states[0].0["core"] = json!("DeSmuME");
     let romm = romm(&server);
     let game = romm.list().unwrap().games[0].key;
     romm.send_moment(&game, &moment(9, b"PK ours")).unwrap();
@@ -788,6 +789,7 @@ fn the_moments_say_when_they_were_made_and_where() {
     assert_eq!(moments[0].id, None);
     assert_eq!(moments[0].origin.as_deref(), Some("A handheld"));
     assert_eq!(moments[0].emulator.as_deref(), Some("melonds"));
+    assert_eq!(moments[0].core.as_deref(), Some("DeSmuME"));
     let bytes = romm.moment(&game, &moments[0].key).unwrap();
     assert_eq!(bytes, b"of another app");
     assert_eq!(moments[1].id, Some(id(9)));

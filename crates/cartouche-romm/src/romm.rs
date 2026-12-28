@@ -25,6 +25,10 @@ const PAGES: usize = 200;
 const LARGEST_COVER: u64 = 16 << 20;
 /// A DS save is 8 MB at most, and a zip may hold a few files.
 const LARGEST_SAVE: u64 = 64 << 20;
+/// The saves made meanwhile wait: what a snapshot takes is counted, however slow the network is.
+const LONGEST_LIST: Duration = Duration::from_secs(15);
+/// Enough for the 20 MB another app sends at 3 Mbit/s.
+const LONGEST_MOMENT: Duration = Duration::from_secs(60);
 /// What this app says it is, where the server asks for an emulator.
 const OURS: &str = "cartouche";
 /// What marks the name of a save or of a snapshot this app sent.
@@ -262,11 +266,11 @@ impl Romm {
     }
 
     /// The bytes of a save or of a snapshot, as it was in the last list.
-    fn fetch(&self, path: &str, stored: &Stored) -> Result<Vec<u8>, Error> {
+    fn fetch(http: &Http, path: &str, stored: &Stored) -> Result<Vec<u8>, Error> {
         if stored.size > LARGEST_SAVE {
             return Err(Error::TooLarge);
         }
-        let answer = self.http.get(path)?;
+        let answer = http.get(path)?;
         let bytes = read(answer, LARGEST_SAVE)?;
         // Another device may have written in its place since the list.
         let is_it = stored.md5.as_ref().is_none_or(|md5| *md5 == md5_of(&bytes));
@@ -278,10 +282,11 @@ impl Romm {
 
     /// The snapshots there, of every emulator.
     fn read_moments(&self, places: &[Place]) -> Result<Found, Error> {
+        let http = self.http.within(LONGEST_LIST);
         let mut moments = Vec::new();
         for place in places {
             let path = format!("/api/states?rom_id={}", place.rom);
-            let found: Vec<wire::Save> = self.http.json(&path)?;
+            let found: Vec<wire::Save> = http.json(&path)?;
             moments.extend(found.into_iter().filter(|moment| !moment.missing_from_fs));
         }
         self.know_devices(&moments);
@@ -303,7 +308,8 @@ impl Romm {
         if is_known {
             return;
         }
-        if let Ok(found) = self.http.json::<Vec<wire::Device>>("/api/devices") {
+        let http = self.http.within(LONGEST_LIST);
+        if let Ok(found) = http.json::<Vec<wire::Device>>("/api/devices") {
             let named = |device: wire::Device| Some((device.id, plain_text(&device.name?)));
             *lock(&self.devices) = found.into_iter().filter_map(named).collect();
         }
@@ -369,7 +375,8 @@ impl Source for Romm {
             }
         };
         // Without our device in the request, reading changes nothing on the server.
-        self.fetch(&format!("/api/saves/{}/content", stored.id), &stored)
+        let path = format!("/api/saves/{}/content", stored.id);
+        Romm::fetch(&self.http, &path, &stored)
     }
 
     fn send_save(&self, game: &Key, save: &NewSave) -> Result<Save, Error> {
@@ -438,7 +445,8 @@ impl Source for Romm {
                 known(self).ok_or(Error::NotFound)?
             }
         };
-        self.fetch(&format!("/api/states/{}/content", stored.id), &stored)
+        let path = format!("/api/states/{}/content", stored.id);
+        Romm::fetch(&self.http.within(LONGEST_MOMENT), &path, &stored)
     }
 
     fn send_moment(&self, game: &Key, moment: &NewMoment) -> Result<Save, Error> {
@@ -469,7 +477,8 @@ impl Source for Romm {
             in_a_query(version),
         );
         let send = Send::Form { kind: &kind, bytes };
-        let answer = status(self.http.ask(Method::POST, &path, send)?);
+        let http = self.http.within(LONGEST_MOMENT);
+        let answer = status(http.ask(Method::POST, &path, send)?);
         let answer = answer.map_err(|error| self.forget_if_gone(error))?;
         let sent: wire::Save = read_json(answer)?;
         let (sent, stored) = read_moment(sent, &lock(&self.devices))?;
@@ -586,6 +595,7 @@ fn read_save(save: wire::Save) -> Result<(Save, Stored), Error> {
         size: save.file_size_bytes,
         origin: origin.map(plain_text),
         emulator: save.emulator.as_deref().map(plain_text),
+        core: save.core.as_deref().map(plain_text),
         file_name: plain_text(&save.file_name).replace(['/', '\\'], "_"),
     };
     let stored = Stored {

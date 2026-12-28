@@ -33,6 +33,9 @@ pub trait Source: Send + Sync {
 
     /// The snapshots it has of this game, in any order, whatever emulator made them. None from a
     /// source that keeps none.
+    ///
+    /// This and the two below come after the saves, which wait meanwhile: they give up with
+    /// [`Error::Cut`] rather than take their time, however little by little the answer comes.
     fn moments(&self, _game: &Key) -> Result<Vec<Save>, Error> {
         Ok(Vec::new())
     }
@@ -106,6 +109,8 @@ pub struct Save {
     pub origin: Option<String>,
     /// The emulator that wrote it, when the source says so.
     pub emulator: Option<String>,
+    /// The libretro core that wrote it, when it is a snapshot and the source says so.
+    pub core: Option<String>,
     /// The name of its file: its end tells how it is made. Never a path.
     pub file_name: String,
 }

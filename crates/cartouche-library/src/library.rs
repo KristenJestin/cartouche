@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::disk::{self, PART};
 use crate::download::{Download, fetch};
+use crate::picture;
 use crate::rom::{self, Console, Format, Rom};
 use crate::source::{Listed, Refused, Source};
 use crate::{Error, GameId, Key, Progress, Sha1};
@@ -17,6 +18,11 @@ use crate::{Error, GameId, Key, Progress, Sha1};
 const INDEX: &str = "library.json";
 const GAMES: &str = "games";
 const COVERS: &str = "covers";
+const LOGOS: &str = "logos";
+/// How many logos in a row may fail to arrive before the others are left for the next time.
+const FAILED_LOGOS: usize = 3;
+/// What a source may give for a logo, before it is reduced.
+const LARGEST_LOGO: usize = 16 << 20;
 /// How many covers in a row may fail before the source is left alone.
 const FAILED_COVERS: usize = 3;
 /// Larger than any cover a server keeps, small enough for a phone's memory.
@@ -27,7 +33,8 @@ const LARGEST_COVER: usize = 16 << 20;
 /// - `library.json`: what is known of each game;
 /// - `games/<sha256 of the game>.<gba, nds or zip>`: whole games, checked;
 /// - `games/<key>.part`: a download that is not finished;
-/// - `covers/<what the source calls this version of it>.<png, jpg or webp>`.
+/// - `covers/<what the source calls this version of it>.<png, jpg or webp>`;
+/// - `logos/<what the source calls this version of it>.png`, reduced to what a screen needs.
 ///
 /// No name given by a source is ever the name of a file. A clone is another handle on the same
 /// library.
@@ -52,6 +59,8 @@ struct State {
     running: HashMap<Key, Download>,
     /// The versions of covers that failed last time: asked for after the others.
     failed_covers: HashSet<Key>,
+    /// The same of logos.
+    failed_logos: HashSet<Key>,
 }
 
 /// A game as the interface sees it.
@@ -63,6 +72,9 @@ pub struct Game {
     pub console: Console,
     /// An image on the device.
     pub cover: Option<PathBuf>,
+    /// A PNG on the device, on a transparent ground, fit for a screen. Without one the game goes
+    /// by its title.
+    pub logo: Option<PathBuf>,
     pub last_played: Option<SystemTime>,
     pub place: Place,
     /// What the source of the last [`Library::refresh`] calls it, to ask it for its saves. `None`
@@ -114,6 +126,10 @@ struct Entry {
     listed: Option<Listed>,
     local: Option<Local>,
     cover: Option<Cover>,
+    /// The version of the logo kept.
+    logo: Option<Key>,
+    /// The version that was no picture, or too large: it is not fetched again.
+    no_logo: Option<Key>,
     /// In seconds since 1970.
     last_played: Option<u64>,
 }
@@ -240,6 +256,8 @@ impl Entry {
             listed: None,
             local: None,
             cover: None,
+            logo: None,
+            no_logo: None,
             last_played: None,
         }
     }
@@ -276,6 +294,8 @@ impl State {
             twin.keys.append(&mut own.keys);
             twin.listed = twin.listed.take().or(own.listed);
             twin.cover = twin.cover.or(own.cover);
+            twin.logo = twin.logo.or(own.logo);
+            twin.no_logo = twin.no_logo.or(own.no_logo);
             twin.last_played = twin.last_played.max(own.last_played);
             twin.local = twin.local.or(Some(local));
             return twin.key;
@@ -328,6 +348,7 @@ impl Library {
     pub fn open(folder: &Path) -> Result<Library, Error> {
         fs::create_dir_all(folder.join(GAMES))?;
         fs::create_dir_all(folder.join(COVERS))?;
+        fs::create_dir_all(folder.join(LOGOS))?;
         let index = folder.join(INDEX);
         let (entries, is_whole) = match fs::read(&index) {
             Ok(bytes) => {
@@ -348,7 +369,8 @@ impl Library {
         // What no game wants may belong to one that could not be read: it stays, this time.
         find_games(&folder.join(GAMES), &mut state, is_whole)?;
         if is_whole {
-            clean_covers(&folder.join(COVERS), &state)?;
+            clean_pictures(&folder.join(COVERS), &state.covers())?;
+            clean_pictures(&folder.join(LOGOS), &state.logos())?;
         }
         let changed = !is_whole || state.entries != before;
         let library = Library(Arc::new(Shared {
@@ -381,7 +403,7 @@ impl Library {
         games
     }
 
-    /// Asks the source for its list, then for the covers that are missing. When it does not
+    /// Asks the source for its list, then for the covers and logos that are missing. When it does not
     /// answer, everything stays as it was, and that is the error.
     ///
     /// It waits for the network: not from the thread of the interface.
@@ -400,9 +422,12 @@ impl Library {
         Ok(listing.refused)
     }
 
-    /// The second one, which takes as long as there are covers: see [`Refreshed::covers`].
+    /// The second one, which takes as long as there are covers: see [`Refreshed::covers`]. The
+    /// logos follow them. A logo that does not come is not said: only what stops the device from
+    /// keeping it.
     pub fn refresh_covers(&self, source: &dyn Source) -> Result<(), Error> {
         let covers = self.fetch_covers(source);
+        let covers = covers.and_then(|()| self.fetch_logos(source));
         let written = self.write();
         covers.and(written)
     }
@@ -508,6 +533,10 @@ impl Library {
         self.0.folder.join(COVERS).join(cover.file_name())
     }
 
+    fn logo_file(&self, version: &Key) -> PathBuf {
+        self.0.folder.join(LOGOS).join(format!("{version}.png"))
+    }
+
     fn shown(&self, state: &State, entry: &Entry) -> Option<Game> {
         let place = match (&entry.local, &entry.listed) {
             (Some(local), _) => Place::OnDevice {
@@ -536,6 +565,7 @@ impl Library {
             title: entry.title.clone(),
             console: entry.console,
             cover: entry.cover.map(|cover| self.cover_file(&cover)),
+            logo: entry.logo.map(|version| self.logo_file(&version)),
             last_played: entry.last_played.and_then(played),
             place,
             listed: entry.listed.as_ref().map(|listed| listed.key),
@@ -681,6 +711,75 @@ impl Library {
     }
 }
 
+impl Library {
+    fn fetch_logos(&self, source: &dyn Source) -> Result<(), Error> {
+        let wanted: Vec<(Key, Key, Option<Key>)> = {
+            let state = self.state();
+            let listed = state.entries.iter().filter_map(|entry| {
+                let listed = entry.listed.as_ref()?;
+                let is_due = entry.logo != listed.logo
+                    && (listed.logo.is_none() || entry.no_logo != listed.logo);
+                is_due.then_some((entry.key, listed.key, listed.logo))
+            });
+            let mut wanted: Vec<_> = listed.collect();
+            wanted.sort_by_key(|(.., version)| {
+                version.is_some_and(|version| state.failed_logos.contains(&version))
+            });
+            wanted
+        };
+        let mut in_a_row = 0;
+        for (key, listed, version) in wanted {
+            let logo = match version {
+                Some(version) => match self.fetch_logo(source, &listed, &version) {
+                    Ok(()) => {
+                        in_a_row = 0;
+                        self.state().failed_logos.remove(&version);
+                        Ok(Some(version))
+                    }
+                    // Where logos are kept may not be where the games are: its silence says
+                    // nothing of the source.
+                    Err(Error::Offline | Error::Cut | Error::Unavailable) => {
+                        self.state().failed_logos.insert(version);
+                        in_a_row += 1;
+                        if in_a_row == FAILED_LOGOS {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(error @ (Error::SignedOut | Error::DiskFull | Error::Disk(_))) => {
+                        return Err(error);
+                    }
+                    // What the file is will not change under the same version.
+                    Err(Error::TooLarge | Error::Nonsense(_)) => Err(version),
+                    Err(_) => continue,
+                },
+                None => Ok(None),
+            };
+            if let Some(entry) = self.state().entry(&key) {
+                match logo {
+                    Ok(logo) => (entry.logo, entry.no_logo) = (logo, None),
+                    // The last one stays.
+                    Err(refused) => entry.no_logo = Some(refused),
+                }
+            }
+            self.changed();
+        }
+        Ok(())
+    }
+
+    fn fetch_logo(&self, source: &dyn Source, listed: &Key, version: &Key) -> Result<(), Error> {
+        let file = self.logo_file(version);
+        if file.is_file() {
+            return Ok(());
+        }
+        let bytes = source.logo(listed)?;
+        if bytes.len() > LARGEST_LOGO {
+            return Err(Error::TooLarge);
+        }
+        Ok(disk::write_atomic(&file, &picture::reduce(&bytes)?)?)
+    }
+}
+
 enum Start {
     OnDevice,
     Running(Download),
@@ -740,18 +839,35 @@ fn find_games(folder: &Path, state: &mut State, clean: bool) -> Result<(), Error
     Ok(())
 }
 
-/// Forgets the covers of no game, and those that were cut.
-fn clean_covers(folder: &Path, state: &State) -> Result<(), Error> {
-    let shown = state.entries.iter().filter_map(|entry| entry.cover);
-    // Fetched, but the app was killed before the index said so: the next refresh finds it.
-    let listed = state
-        .entries
-        .iter()
-        .filter_map(|entry| entry.listed.as_ref());
-    let versions: HashSet<Key> = shown
-        .map(|cover| cover.version)
-        .chain(listed.filter_map(|listed| listed.cover))
-        .collect();
+impl State {
+    /// The versions of the covers some game shows or could: one that was fetched when the app was
+    /// killed, before the index said so, is found by the next refresh.
+    fn covers(&self) -> HashSet<Key> {
+        let listed = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.listed.as_ref());
+        let shown = self.entries.iter().filter_map(|entry| entry.cover);
+        let shown = shown.map(|cover| cover.version);
+        shown
+            .chain(listed.filter_map(|listed| listed.cover))
+            .collect()
+    }
+
+    fn logos(&self) -> HashSet<Key> {
+        let listed = self
+            .entries
+            .iter()
+            .filter_map(|entry| entry.listed.as_ref());
+        let shown = self.entries.iter().filter_map(|entry| entry.logo);
+        shown
+            .chain(listed.filter_map(|listed| listed.logo))
+            .collect()
+    }
+}
+
+/// Forgets the pictures of no game, and those that were cut.
+fn clean_pictures(folder: &Path, versions: &HashSet<Key>) -> Result<(), Error> {
     for (path, name) in disk::files_of(folder)? {
         let version = name.split_once('.').and_then(|(key, _)| key.parse().ok());
         let is_whole = !name.ends_with(PART);

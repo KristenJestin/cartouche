@@ -18,6 +18,13 @@ pub trait Source: Send + Sync {
     /// The game's cover, whole. What it holds is checked by who asks.
     fn cover(&self, game: &Key) -> Result<Vec<u8>, Error>;
 
+    /// The game's logo, its title as drawn by its makers, as a PNG on a transparent ground, whole
+    /// and of any size. [`Listed::logo`] says which games have one: none, from a source that does
+    /// not know logos.
+    fn logo(&self, _game: &Key) -> Result<Vec<u8>, Error> {
+        Err(Error::NotFound)
+    }
+
     /// The saves it has of this game, in any order.
     fn saves(&self, game: &Key) -> Result<Vec<Save>, Error>;
 
@@ -71,6 +78,8 @@ pub struct Listed {
     pub sha1: Option<Sha1>,
     /// Changes when the cover does. `None`: it has no cover.
     pub cover: Option<Key>,
+    /// Changes when the logo does. `None`: it has no logo.
+    pub logo: Option<Key>,
 }
 
 /// A file that Cartouche does not play.

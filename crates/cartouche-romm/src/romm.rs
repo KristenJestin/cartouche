@@ -16,7 +16,7 @@ use ureq::http::{HeaderValue, Method, StatusCode};
 use crate::address::Address;
 use crate::http::{Http, Send, read, read_json, status};
 use crate::kept::{Kept, Who};
-use crate::{time, wire};
+use crate::{logo, time, wire};
 
 /// How many games are asked for at once: RomM gives a thousand at most.
 const PAGE: usize = 500;
@@ -48,6 +48,9 @@ pub struct Romm {
     moments: Mutex<HashMap<SaveKey, Stored>>,
     /// What the player calls each device.
     devices: Mutex<HashMap<String, String>>,
+    /// Lets the tests, whose servers speak without encryption, lead to another one. Never set
+    /// otherwise.
+    pub(crate) plain_elsewhere: bool,
 }
 
 /// Where a game is on the server. The same one may be there several times.
@@ -59,6 +62,7 @@ struct Place {
     stem: String,
     size: u64,
     cover: Option<String>,
+    logo: Option<String>,
 }
 
 type Found = Vec<(Save, Stored)>;
@@ -151,6 +155,7 @@ impl Romm {
             saves: Mutex::default(),
             moments: Mutex::default(),
             devices: Mutex::default(),
+            plain_elsewhere: false,
         })
     }
 
@@ -169,7 +174,7 @@ impl Romm {
                     continue;
                 }
                 let name = plain_text(&rom.fs_name);
-                match listed(&rom, console) {
+                match listed(&rom, console, self.plain_elsewhere) {
                     Ok((game, place)) => match places.entry(game.key) {
                         // The same game twice: one to show, two places to look for its saves.
                         Entry::Occupied(mut known) => known.get_mut().push(place),
@@ -195,7 +200,7 @@ impl Romm {
             let page: wire::Page = self.http.json(&format!(
                 "/api/roms?platform_ids={platform}&limit={PAGE}&offset={offset}\
                  &order_by=created_at&order_dir=asc&with_files=true&with_total=false\
-                 &with_char_index=false&with_rom_id_index=false&with_provider_metadata=false"
+                 &with_char_index=false&with_rom_id_index=false&with_provider_metadata=true"
             ))?;
             let count = page.items.len();
             for rom in page.items {
@@ -355,6 +360,11 @@ impl Source for Romm {
         read(self.http.anonymous().get(&cover)?, LARGEST_COVER)
     }
 
+    fn logo(&self, game: &Key) -> Result<Vec<u8>, Error> {
+        let logo = self.place(game)?.logo.ok_or(Error::NotFound)?;
+        logo::fetch(&self.http, &logo)
+    }
+
     fn saves(&self, game: &Key) -> Result<Vec<Save>, Error> {
         let (_, saves) = self.places_and_saves(game)?;
         let mut known = lock(&self.saves);
@@ -507,7 +517,7 @@ fn first_byte(range: Option<&HeaderValue>) -> Option<u64> {
 }
 
 /// The one file of a rom that is a game, and what the library needs to know of it.
-fn listed(rom: &wire::Rom, console: Console) -> Result<(Listed, Place), Error> {
+fn listed(rom: &wire::Rom, console: Console, plain: bool) -> Result<(Listed, Place), Error> {
     let is_game = |file: &&wire::File| {
         let category = file.category.as_deref();
         !file.missing_from_fs
@@ -538,6 +548,7 @@ fn listed(rom: &wire::Rom, console: Console) -> Result<(Listed, Place), Error> {
     let name = rom.name.as_deref().map(plain_text).unwrap_or_default();
     let stem = plain_text(&rom.fs_name_no_ext);
     let cover = rom.path_cover_large.clone().filter(|path| !path.is_empty());
+    let logo = logo::pick(rom, plain);
     let game = Listed {
         key,
         title: if name.is_empty() { stem.clone() } else { name },
@@ -547,6 +558,7 @@ fn listed(rom: &wire::Rom, console: Console) -> Result<(Listed, Place), Error> {
         sha1,
         // Its path says when it was last changed.
         cover: cover.as_deref().map(|path| Key::of_place(&["cover", path])),
+        logo: logo.as_deref().map(|url| Key::of_place(&["logo", url])),
     };
     let place = Place {
         rom: rom.id,
@@ -554,6 +566,7 @@ fn listed(rom: &wire::Rom, console: Console) -> Result<(Listed, Place), Error> {
         stem,
         size: file.file_size_bytes,
         cover,
+        logo,
     };
     Ok((game, place))
 }

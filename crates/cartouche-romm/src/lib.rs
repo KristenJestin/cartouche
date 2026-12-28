@@ -27,8 +27,14 @@
 //! ```
 
 mod address;
+#[cfg(test)]
+#[path = "../tests/fake/mod.rs"]
+mod fake;
 mod http;
 mod kept;
+mod logo;
+#[cfg(test)]
+mod logo_tests;
 mod romm;
 mod server;
 mod time;

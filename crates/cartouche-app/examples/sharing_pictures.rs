@@ -234,4 +234,16 @@ fn main() {
     screen.click("server-action");
     screen.rest(1500);
     screen.draw("home-refused");
+
+    // What plays the game is not there any more.
+    drop(screen);
+    let core = format!("{DLL_PREFIX}melondsds_libretro{DLL_SUFFIX}");
+    std::fs::remove_file(device.path().join(core)).unwrap();
+    server.instead(|_| None);
+    let mut screen = launch();
+    screen.until("resume");
+    screen.rest(1500);
+    screen.click("resume");
+    screen.until("failed");
+    screen.draw("failed");
 }

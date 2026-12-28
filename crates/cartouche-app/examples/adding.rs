@@ -119,6 +119,7 @@ fn main() {
     screen.until("add-first");
     screen.draw("first-launch");
     screen.click("add-first");
+    screen.rest();
     screen.draw("choice");
     screen.click("from-server");
     screen.draw("address");

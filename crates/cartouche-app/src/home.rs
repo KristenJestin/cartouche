@@ -15,7 +15,7 @@ use rune::{
     Key, KeyEvent, LiveRegion, NetworkStatus, PhysicalInput, ScrollPos, TextEdit, Tx, Waker,
 };
 
-use crate::add::Add;
+use crate::add::{ADDRESS_FIELD, Add};
 use crate::brush::{Brush, Grid, Sheet};
 use crate::controls::Controls;
 use crate::games::Games;
@@ -726,6 +726,15 @@ impl State {
     /// Before anything on the screen: the arrows, which are also a gamepad's directions, go from
     /// game to game, and along the buttons of the one that is shown.
     pub(crate) fn key_first(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        // A field keeps the arrows for its words, and a gamepad could not leave it.
+        if tx.focused() == Some(ADDRESS_FIELD) {
+            match key.key {
+                Key::Up => tx.focus("back", true),
+                Key::Down => tx.focus_next_in("add-screen", true),
+                _ => return false,
+            }
+            return true;
+        }
         let shows_pages = matches!(self.screen, Screen::Home) && !self.is_covered();
         if !shows_pages || self.has_grid() || self.shown().is_none() {
             return false;

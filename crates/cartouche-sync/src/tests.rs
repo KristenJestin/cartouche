@@ -1007,6 +1007,7 @@ impl Output for Silent {
 
 /// Plays a game that never saves, and keeps this many snapshots of it.
 fn plays_without_saving(device: &Device, snapshots: usize) {
+    let _one = crate::moments_tests::one_at_a_time();
     let folder = device.0.path().join("program");
     std::fs::create_dir_all(&folder).unwrap();
     let (prefix, suffix) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);

@@ -1541,3 +1541,39 @@ fn a_moment_that_cannot_be_loaded_here_is_known_by_its_bytes() {
         assert!(read(bad, &plays).is_err());
     }
 }
+
+#[test]
+fn a_save_cut_by_a_kill_between_two_parts_gets_the_entry_of_the_whole() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nwrite=2-230\nquiet=10-220\nscreen=ds");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    let state = "game.sav.unsettled-state";
+    until("the first silence", || device.saves().join(state).exists());
+    assert_eq!(causes(&timeline), []);
+    // What a kill would leave there.
+    let killed = folder.path().join("killed");
+    std::fs::create_dir(&killed).unwrap();
+    for name in ["game.sav.unsettled", state] {
+        std::fs::copy(device.saves().join(name), killed.join(name)).unwrap();
+    }
+    session.leave().unwrap();
+    drop(timeline);
+
+    let timeline = Timeline::open(&killed, System::Ds).unwrap();
+    assert_eq!(causes(&timeline), [Cause::Unfinished]);
+    let session = device.start(&timeline, None).unwrap();
+    until("the whole save", || entries(&timeline).len() == 2);
+    session.leave().unwrap();
+    let mut whole = vec![0xff; 512];
+    whole[..8].fill(0x5a);
+    whole[218..228].fill(0x5a);
+    let saves: Vec<_> = entries(&timeline)
+        .into_iter()
+        .filter(|e| e.kind == Kind::Save)
+        .map(|e| (e.cause, timeline.export(&e.id).unwrap() == whole))
+        .collect();
+    assert_eq!(saves, [(Cause::Saved, true), (Cause::Unfinished, false)]);
+}

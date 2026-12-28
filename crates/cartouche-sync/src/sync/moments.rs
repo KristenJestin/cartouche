@@ -26,8 +26,7 @@ struct Wanted {
 /// What the answers and the timeline take away.
 struct Refused<'a> {
     stayed: &'a std::collections::BTreeSet<(SaveKey, u64)>,
-    /// The entries of those, which the server may call something else since, and the last one played
-    /// from.
+    /// The entries of those, which the server may call something else since.
     entries: HashSet<SaveId>,
 }
 
@@ -149,12 +148,7 @@ impl Sync {
                 _ => None,
             }
         };
-        let mut entries: HashSet<SaveId> = answers.stayed.iter().filter_map(entry).collect();
-        entries.extend(
-            self.timeline
-                .last_chosen()
-                .map(|chosen| save_id(&chosen.id)),
-        );
+        let entries = answers.stayed.iter().filter_map(entry).collect();
         Refused {
             stayed: &answers.stayed,
             entries,
@@ -231,31 +225,45 @@ impl Sync {
         }
         let last_left = ours().rfind(is_left).map(|entry| entry.order);
         let last_saved = ours().rfind(|entry| is_ours(entry));
-        let last_saved = last_saved.map_or(0, |entry| entry.order);
-        let state = lock(&self.state);
-        let has_its_save = |moment: &Entry| {
-            let before = |entry: &&Entry| is_ours(entry) && entry.order < moment.order;
-            // What was made before the player went to the save of the server never leaves.
-            let save = ours().rfind(before).filter(|save| save.order > after);
-            save.is_none_or(|save| state.sent.contains(&save_id(&save.id)))
-        };
-        let leaves = |entry: &&Entry| {
-            let id = save_id(&entry.id);
-            let is_wanted = match entry.cause {
-                Cause::Leaving => Some(entry.order) == last_left && entry.order > last_saved,
-                Cause::Asked => true,
-                _ => false,
+        let mut leaving: Vec<&Entry> = {
+            let state = lock(&self.state);
+            let leaves = |entry: &&Entry| {
+                let id = save_id(&entry.id);
+                let is_wanted = match entry.cause {
+                    Cause::Leaving => Some(entry.order) == last_left,
+                    Cause::Asked => true,
+                    _ => false,
+                };
+                is_wanted
+                    && entry.kind == Kind::Snapshot
+                    // What was made before the player went to the save of the server never leaves.
+                    && entry.order > after
+                    && !state.moments.sent.contains(&id)
+                    // The next one the player leaves goes instead.
+                    && !state.moments.unsent.get(&id).is_some_and(Failed::is_late)
+                    && (self.may_leave)(entry)
             };
-            is_wanted
-                && entry.kind == Kind::Snapshot
-                && entry.order > after
-                && !state.moments.sent.contains(&id)
-                // The next one the player leaves goes instead.
-                && !state.moments.unsent.get(&id).is_some_and(Failed::is_late)
-                && (self.may_leave)(entry)
-                && has_its_save(entry)
+            ours().filter(leaves).collect()
         };
-        let mut leaving: Vec<_> = ours().filter(leaves).collect();
+        if leaving.is_empty() {
+            return Ok(None);
+        }
+        let has_saved =
+            entries.iter().any(|entry| entry.kind == Kind::Save) || self.timeline.has_save()?;
+        let is_there = |sha256: &str| there_now(&lock(&self.state), &entries).contains(sha256);
+        // What it holds is looked at, not its place in the list: a game that is left finishes its
+        // save after the moment was kept, which may hold all of it, or half.
+        leaving.retain(|moment| {
+            let save = self.timeline.save_with(&moment.id);
+            let save = entries
+                .iter()
+                .find(|entry| Some(&entry.id) == save.as_ref());
+            let is_past = moment.cause == Cause::Leaving
+                && last_saved.is_some_and(|last| {
+                    last.order > moment.order && save.is_none_or(|save| save.sha256 != last.sha256)
+                });
+            !is_past && save.map_or(!has_saved, |save| is_there(&save.sha256))
+        });
         let left = leaving.len();
         Ok(leaving.pop().map(|entry| (entry.clone(), left)))
     }

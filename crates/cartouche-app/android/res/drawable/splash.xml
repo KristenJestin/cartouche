@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Made by tools/icons.py from assets/icon/cartouche.svg: change it there. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/icon_ground" />
+    <item android:drawable="@drawable/ic_launcher_foreground"
+        android:width="288dp" android:height="288dp" android:gravity="center" />
+</layer-list>

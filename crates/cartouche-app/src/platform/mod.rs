@@ -10,6 +10,8 @@ mod around;
 mod desktop;
 #[cfg(not(target_os = "android"))]
 mod gilrs;
+#[cfg(not(target_os = "android"))]
+mod icon;
 mod keychain;
 #[cfg(target_os = "android")]
 mod pads;
@@ -25,9 +27,15 @@ pub(crate) use around::{called, playing};
 pub(crate) use desktop::{GameThread, HAS_TOUCH, called, cores, game_to_open, playing, speakers};
 #[cfg(not(target_os = "android"))]
 pub(crate) use gilrs::gamepads;
+#[cfg(not(target_os = "android"))]
+pub(crate) use icon::window_icon;
 pub(crate) use keychain::Keychain;
 #[cfg(target_os = "android")]
 pub(crate) use pads::gamepads;
+
+/// Android takes it from the APK.
+#[cfg(target_os = "android")]
+pub(crate) fn window_icon() {}
 
 /// On a computer a new version is downloaded by hand.
 #[cfg(not(target_os = "android"))]

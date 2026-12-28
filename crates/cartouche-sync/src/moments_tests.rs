@@ -16,7 +16,7 @@ use cartouche_library::{
 use super::*;
 
 /// There is one core at a time in the program.
-fn one_at_a_time() -> MutexGuard<'static, ()> {
+pub(crate) fn one_at_a_time() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -282,7 +282,12 @@ fn a_moment_goes_from_a_device_to_another_and_back() {
     let offer = computer.offer().unwrap();
     assert!(offer.is_moment && offer.is_first);
     let entry = offer.entry.unwrap();
-    computer.plays(Some(&entry));
+    let session = computer.start(Some(&entry));
+    computer.sync().played_from(&entry).unwrap();
+    // Should the app be killed from here on, it is where the game goes on already.
+    assert_eq!(computer.offer(), None);
+    session.leave().unwrap();
+    later();
     assert_eq!(computer.game_save(), save(1), "never behind the moment");
     assert_eq!(computer.offer(), None, "it was taken");
     // Nothing was saved in the game there: the moment alone comes back.
@@ -549,4 +554,219 @@ fn a_save_waits_for_its_moment_only_while_that_one_is_on_its_way() {
     sync.run(&server, &game(), &cuts).unwrap();
     let offer = sync.newer().unwrap().unwrap();
     assert!(!offer.is_moment && offer.entry.is_some());
+}
+
+/// Another app's save and its state, sent together, this long ago.
+fn has_both(server: &Server, name: &str, ago: u64, n: u8) {
+    let made = SystemTime::now() - Duration::from_secs(ago);
+    server.has_save(&format!("{name}.srm"), made, &save(n));
+    let state = state_of_another_app(14, &save(n));
+    server.has_moment(&format!("{name}.state"), made, &state);
+}
+
+#[test]
+fn a_moment_left_in_the_middle_of_a_save_never_goes_ahead_of_it() {
+    let _one = one_at_a_time();
+    // The game writes for longer than it is played: leaving it lets it finish, unseen, after the
+    // moment was kept.
+    let writes = "save=512\nscreen=ds\nwrite=2-300";
+    for goes_away in [false, true] {
+        let (server, device) = (Server::default(), Device::with(writes));
+        let session = device.start(None);
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = session.snapshot().unwrap();
+        if goes_away {
+            session.away().unwrap();
+        } else {
+            session.leave().unwrap();
+        }
+        let left = device.moments();
+        assert!(left.iter().any(|entry| entry.cause == Cause::Leaving));
+        device.shares(&server);
+        device.shares(&server);
+        // The whole save leaves alone: neither moment holds it.
+        assert_eq!(server.inner().asked, ["send save"]);
+
+        // Were they there all the same, nobody would be offered them in place of the save.
+        for entry in &left {
+            let file = device.timeline.file_of(&entry.id).unwrap();
+            let id = entry.id.to_string().parse().unwrap();
+            server.has_moment(&entry.id.to_string(), entry.time, &file);
+            server.inner().moments.last_mut().unwrap().0.id = Some(id);
+        }
+        assert!(left.iter().any(|entry| entry.id == asked));
+        let other = Device::with(writes);
+        other.shares(&server);
+        assert!(!other.offers_a_moment());
+        assert_eq!(other.moments(), []);
+    }
+}
+
+#[test]
+fn a_moment_kept_just_before_its_save_was_known_leaves_with_it() {
+    let _one = one_at_a_time();
+    let (server, device) = (
+        Server::default(),
+        Device::with("save=512\nscreen=ds\nwrite=2-20"),
+    );
+    let session = device.start(None);
+    // It wrote everything, and the silence that says so has not lasted.
+    std::thread::sleep(Duration::from_millis(1000));
+    session.leave().unwrap();
+    device.shares(&server);
+    assert_eq!(server.inner().asked, ["send save", "send moment"]);
+}
+
+#[test]
+fn a_moment_goes_with_no_other_save_than_its_own() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    has_both(&server, "a", 120, 1);
+    device.shares(&server);
+    assert!(device.offers_a_moment());
+    // Another save comes at nearly the same time, without its moment.
+    let made = SystemTime::now() - Duration::from_secs(60);
+    server.has_save("b.srm", made, &save(2));
+    device.shares(&server);
+    let offer = device.offer().unwrap();
+    assert!(!offer.is_moment);
+    let bytes = device.timeline.export(&offer.entry.unwrap()).unwrap();
+    assert_eq!(bytes, save(2));
+    // And one of the save before is not even kept.
+    let state = state_of_another_app(14, &save(1));
+    server.has_moment("late.state", SystemTime::now(), &state);
+    device.shares(&server);
+    assert!(!device.offers_a_moment());
+    assert_eq!(device.moments().len(), 1);
+}
+
+#[test]
+fn only_a_moment_later_than_all_that_is_here_is_offered_with_the_same_save() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    let made = SystemTime::now() - Duration::from_secs(120);
+    server.has_save("a.srm", made, &save(1));
+    device.shares(&server);
+    let entry = device.offer().unwrap().entry.unwrap();
+    device.plays(Some(&entry));
+    let state = || state_of_another_app(14, &[save(1), vec![0]].concat());
+    // It arrives after, and was made before.
+    let before = SystemTime::now() - Duration::from_secs(30);
+    server.has_moment("before.state", before, &state());
+    device.shares(&server);
+    assert_eq!(device.offer(), None);
+    // By a clock that is an hour ahead.
+    let ahead = SystemTime::now() + Duration::from_secs(3600);
+    server.has_moment("ahead.state", ahead, &state());
+    device.shares(&server);
+    assert!(device.offers_a_moment());
+    // The player went on here since: it is no news any more, whatever its clock says.
+    device.plays(None);
+    assert_eq!(device.offer(), None);
+    device.shares(&server);
+    assert_eq!(device.offer(), None);
+}
+
+#[test]
+fn a_fresh_start_does_not_send_where_it_was_left_before_the_answer_nor_after() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    let session = device.start(None);
+    session.snapshot().unwrap();
+    session.leave().unwrap();
+    let made = SystemTime::now() - Duration::from_secs(120);
+    server.has_save("a.srm", made, &save(1));
+    device.shares(&server);
+    assert_eq!(server.asked("send moment"), 0);
+    // They go to the server's: what was made before never passes for the newest there.
+    let entry = device.offer().unwrap().entry.unwrap();
+    later();
+    device.plays(Some(&entry));
+    device.shares(&server);
+    device.shares(&server);
+    assert_eq!(server.asked("send moment"), 1);
+}
+
+#[test]
+fn no_to_a_moment_is_no_to_it_alone() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    let made = SystemTime::now() - Duration::from_secs(120);
+    server.has_save("a.srm", made, &save(1));
+    device.shares(&server);
+    let entry = device.offer().unwrap().entry.unwrap();
+    device.plays(Some(&entry));
+    let state = |n: u8| state_of_another_app(14, &[save(1), vec![n]].concat());
+    server.has_moment("b.state", SystemTime::now(), &state(1));
+    device.shares(&server);
+    let offer = device.offer().unwrap();
+    device.sync().stay(&offer).unwrap();
+    assert_eq!(device.offer(), None);
+    device.shares(&server);
+    assert_eq!(device.offer(), None);
+    later();
+    server.has_moment("c.state", SystemTime::now(), &state(2));
+    device.shares(&server);
+    assert!(device.offers_a_moment(), "a newer one is another");
+}
+
+#[test]
+fn a_fresh_start_of_a_game_that_never_saves_waits_for_the_answer_too() {
+    let _one = one_at_a_time();
+    let (server, phone, computer) = (Server::default(), Device::new(), Device::new());
+    phone.plays(None);
+    phone.shares(&server);
+    assert_eq!(server.asked("send moment"), 1);
+    let session = computer.start(None);
+    session.snapshot().unwrap();
+    session.leave().unwrap();
+    computer.shares(&server);
+    let entry = computer.offer().unwrap().entry.unwrap();
+    computer.shares(&server);
+    assert_eq!(server.asked("send moment"), 1);
+    // They go where the phone is: what was made before does not leave, what follows does.
+    later();
+    computer.plays(Some(&entry));
+    computer.shares(&server);
+    computer.shares(&server);
+    assert_eq!(server.asked("send moment"), 2);
+}
+
+#[test]
+fn where_the_player_left_before_a_later_save_does_not_leave() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    device.saves(&save(1));
+    // They play again, the game saves, and the program is killed.
+    let Device {
+        folder,
+        timeline,
+        plays,
+    } = device;
+    drop(timeline);
+    std::fs::write(folder.path().join("game/game.sav"), save(2)).unwrap();
+    let device = Device {
+        timeline: Timeline::open(&folder.path().join("game"), System::Ds).unwrap(),
+        folder,
+        plays,
+    };
+    device.shares(&server);
+    assert_eq!(server.inner().asked, ["send save", "send save"]);
+}
+
+#[test]
+fn a_moment_the_server_calls_something_else_is_still_refused() {
+    let _one = one_at_a_time();
+    let (server, device) = (Server::default(), Device::new());
+    has_both(&server, "a", 120, 1);
+    device.shares(&server);
+    let offer = device.offer().unwrap();
+    assert!(offer.is_moment);
+    device
+        .sync()
+        .does_not_open(offer.entry.as_ref().unwrap())
+        .unwrap();
+    server.inner().moments[0].0.key = SaveKey::of(&["another name"]);
+    device.shares(&server);
+    assert!(!device.offers_a_moment());
 }

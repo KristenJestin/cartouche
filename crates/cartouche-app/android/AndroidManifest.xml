@@ -17,7 +17,8 @@
     <!-- No backup: Android would send the saves to a server the player did not choose. -->
     <application
         android:label="Cartouche"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@style/Cartouche"
         android:allowBackup="false"
         android:hasCode="true">
         <!-- No screenOrientation: the app follows the phone. What configChanges lists reaches the

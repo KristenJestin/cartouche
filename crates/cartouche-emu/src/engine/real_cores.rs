@@ -289,10 +289,10 @@ impl Seen {
         }
     }
 
-    /// Plays a while, with a tap on a button. Says what the game then sees of its save, and how the memory that is written
+    /// Plays until a save is finished, with a tap on a button. Says what the game then sees of its save, and how the memory that is written
     /// to the disk begins.
     fn play(&mut self, tap: Option<Buttons>) -> (Option<u8>, Vec<u8>) {
-        let seen = self.frames(tap);
+        let seen = self.some_frames(320, tap);
         let memory = self.engine.core.save_memory().expect("a save memory");
         (seen, memory[..5].to_vec())
     }
@@ -470,6 +470,42 @@ fn the_pinned_cores_finish_on_leaving_a_save_made_after_a_state() {
         drop(there);
         std::fs::remove_dir_all(setup.save.parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn melonds_ds_finishes_at_the_next_start_a_save_cut_by_a_kill() {
+    let device = Device::new();
+    let setup = with_pinned_core(&device, "a.nds", &ds_save_rom());
+    let beside = |suffix: &str| setup.save.with_file_name(format!("game.sav{suffix}"));
+    let mut first = Seen::from(&setup, Beginning::Newest);
+    first.some_frames(330, None);
+    assert_eq!(std::fs::read(&setup.save).unwrap()[0], 0x5a);
+    // A save, then a silence of a second and a half: long enough to be copied, no more.
+    let started = Instant::now();
+    first.some_frames(95, Some(Buttons::A));
+    println!("95 frames, the state among them: {:?}", started.elapsed());
+    first.engine.keeper.wait_for_the_disk();
+    let left = ["", UNSETTLED, ".unsettled-state"].map(|suffix| {
+        let path = beside(suffix);
+        (std::fs::read(&path).unwrap(), path)
+    });
+    assert_eq!((left[0].0[0], left[1].0[0]), (0x5a, 0xa5));
+    drop(first);
+    std::fs::remove_dir_all(setup.save.parent().unwrap()).unwrap();
+    std::fs::create_dir(setup.save.parent().unwrap()).unwrap();
+    for (bytes, path) in left {
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    let started = Instant::now();
+    let mut next = Seen::from(&setup, Beginning::Newest);
+    println!("started, the save finished, in {:?}", started.elapsed());
+    assert_eq!(std::fs::read(&setup.save).unwrap()[0], 0xa5);
+    assert!(!beside(UNSETTLED).exists());
+    // The game begins anew, with the whole save: it writes its own first byte over it.
+    assert_eq!(next.engine.core.save_memory().unwrap()[0], 0xa5);
+    assert_eq!(next.play(None).1[0], 0x5a);
 }
 
 #[test]

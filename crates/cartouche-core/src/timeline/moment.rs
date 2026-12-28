@@ -121,10 +121,11 @@ impl Timeline {
         .map(drop)
     }
 
-    /// The save that goes with a snapshot made elsewhere, for when that one does not open.
+    /// The save that goes with a snapshot. `None` when there is none, or when the snapshot was made
+    /// while the game was writing one: it only holds a part of it.
     pub fn save_with(&self, id: &EntryId) -> Option<EntryId> {
         let entry = self.entry(id).ok()?;
-        if entry.kind != Kind::Snapshot || entry.from.is_none() {
+        if entry.kind != Kind::Snapshot {
             return None;
         }
         Some(self.save_within(&entry.content().ok()?)?.0)

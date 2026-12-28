@@ -30,6 +30,8 @@ if [ "$system" = linux-x86_64 ]; then
   cp assets/linux/org.cartouche.app.desktop "$stage/share/applications/"
   cp assets/linux/org.cartouche.app.svg "$stage/share/icons/hicolor/scalable/apps/"
 fi
+# Beside the program until there is a real package. Windows has its icon inside the program.
+if [ "$system" = macos-arm64 ]; then cp assets/icon/cartouche.icns "$stage/"; fi
 if [ "$system" = windows-x86_64 ]; then
   archive=$name.zip
   (cd target/archive-stage && 7z a -bso0 "../archive/$archive" "$name")

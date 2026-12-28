@@ -49,6 +49,10 @@ case "$badging" in
   *"versionCode='$code' versionName='$version'"*) ;;
   *) echo "$apk: it does not say $version ($code)" >&2; exit 1 ;;
 esac
+case "$badging" in
+  *"application: label='Cartouche' icon='res/"*) ;;
+  *) echo "$apk: it declares no icon" >&2; exit 1 ;;
+esac
 
 # The licences travel with the emulators they are about. Added before the cores, whose script
 # signs the APK again.

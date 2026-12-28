@@ -83,10 +83,20 @@ pub struct Look {
     pub image: rune::Image,
     pub palette: Palette,
     pub next: Option<Palette>,
+    /// The game's own screen, whole, when that is what it is shown with.
+    pub picture: Option<Picture>,
+}
+
+/// The screen of a game where the player left it.
+#[derive(Clone)]
+pub struct Picture {
+    pub image: rune::Image,
+    pub size: (usize, usize),
 }
 
 struct Made {
     art: Art,
+    picture: Option<Art>,
     palette: Palette,
     next: Option<Palette>,
 }
@@ -244,6 +254,13 @@ impl Looks {
             .map(|(_, look)| look.clone())
     }
 
+    /// Whether this one is what is shown, and not the same game as it was before.
+    pub(crate) fn is_shown(&self, wanted: &Wanted) -> bool {
+        let shelf = self.shelf.borrow();
+        let kept = shelf.looks.get(wanted);
+        kept.is_some_and(|kept| matches!(kept.look, Some((_, Stage::Shown { .. }))))
+    }
+
     /// The colours of a game, if one of its images was made.
     pub fn palette(&self, game: &Subject) -> Option<Palette> {
         let shelf = self.shelf.borrow();
@@ -268,16 +285,24 @@ impl Looks {
             let Some(kept) = shelf.looks.get_mut(&wanted) else {
                 continue;
             };
-            let (width, height) = (made.art.width as u32, made.art.height as u32);
-            let image = self.images.rgba(width, height, made.art.into_rgba());
-            // With the smaller copies Rune makes of it.
-            let bytes = (width * height * 4) as usize * 4 / 3;
+            let mut bytes = 0;
+            let mut image = |art: Art| {
+                let size = (art.width, art.height);
+                // With the smaller copies Rune makes of it.
+                bytes += size.0 * size.1 * 4 * 4 / 3;
+                let image = self
+                    .images
+                    .rgba(size.0 as u32, size.1 as u32, art.into_rgba());
+                Picture { image, size }
+            };
+            let (look, picture) = (image(made.art), made.picture.map(image));
             let before = std::mem::replace(&mut kept.bytes, bytes);
             kept.look = Some((
                 Look {
-                    image,
+                    image: look.image,
                     palette: made.palette,
                     next: made.next,
+                    picture,
                 },
                 Stage::Decoding,
             ));
@@ -368,6 +393,10 @@ fn make(shared: &Shared, waker: &Waker) {
         let beside = next.as_ref().map(|(image, palette)| (image, palette));
         let made = Made {
             art: compose(wanted.frame, (&image, &palette), beside),
+            picture: match image {
+                Image::Picture(art) if wanted.frame.fade != Fade::Tile => Some(art),
+                _ => None,
+            },
             palette,
             next: next.map(|(_, palette)| palette),
         };
@@ -432,6 +461,7 @@ mod tests {
         let deliver = || {
             let made = Made {
                 art: Art::new(12, 9, [0; 3]),
+                picture: Some(Art::new(12, 9, [0; 3])),
                 palette: Palette::house(),
                 next: None,
             };

@@ -2,6 +2,7 @@
 //! device, and how long each frame took.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -20,9 +21,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The console's screens, each a texture of its own, written in place. A new picture redraws the
 /// window without building the view again.
 #[derive(Clone, Default)]
-pub struct Screens(pub [NativeSurface; 2]);
+pub struct Screens(pub [NativeSurface; 2], Arc<AtomicU32>);
+
+/// Pictures of one colour after which it is what the game shows.
+const BLANK: u32 = 30;
 
 impl Screens {
+    /// Whether the game showed something. An emulator may give a black picture, or a few, before
+    /// the first one of the game.
+    pub fn has_come(&self) -> bool {
+        self.1.load(Ordering::Acquire) >= BLANK
+    }
+
+    /// How many blank pictures there were with this one, or [`BLANK`] when it is not.
+    fn blanks(&self, picture: &Picture) -> u32 {
+        if self.has_come() {
+            return BLANK;
+        }
+        let mut pixels = picture.rgba.as_chunks::<4>().0.iter();
+        let first = pixels.next();
+        if pixels.any(|pixel| Some(pixel) != first) {
+            BLANK
+        } else {
+            self.1.load(Ordering::Relaxed) + 1
+        }
+    }
+
     pub fn set_waker(&self, waker: &Waker) {
         for surface in &self.0 {
             surface.set_waker(waker.clone());
@@ -101,6 +125,7 @@ impl ToDevice {
 impl Output for ToDevice {
     fn frame(&mut self, screens: Vec<Picture>) {
         self.picture += 1;
+        let blanks = screens.first().map(|top| self.screens.blanks(top));
         for (surface, picture) in self.screens.0.iter().zip(screens) {
             let frame = ByteFrame::new(
                 picture.width,
@@ -114,6 +139,10 @@ impl Output for ToDevice {
             {
                 eprintln!("a picture was refused: {error}");
             }
+        }
+        // Once they are there to be shown.
+        if let Some(blanks) = blanks {
+            self.screens.1.store(blanks, Ordering::Release);
         }
     }
 
@@ -151,6 +180,43 @@ impl Output for ToDevice {
 mod tests {
     use super::*;
     use crate::play::sound::Pipe;
+
+    #[test]
+    fn a_black_picture_is_not_the_first_of_the_game_unless_it_stays() {
+        let screens = Screens::default();
+        let feed = Feed::new(Pipe::default());
+        let mut output = ToDevice::new(screens.clone(), feed, Computed::default(), Arc::default());
+        let mut show = |lit: u8| {
+            let mut rgba = vec![0; 240 * 160 * 4];
+            rgba[400] = lit;
+            output.frame(vec![Picture {
+                width: 240,
+                height: 160,
+                rgba,
+            }]);
+            screens.has_come()
+        };
+        assert!(!show(0) && !show(0));
+        assert!(show(9));
+        assert!(show(0), "a black one later is the game's");
+
+        let screens = Screens::default();
+        let mut stays = ToDevice::new(
+            screens.clone(),
+            Feed::new(Pipe::default()),
+            Computed::default(),
+            Arc::default(),
+        );
+        for _ in 0..BLANK {
+            assert!(!screens.has_come());
+            stays.frame(vec![Picture {
+                width: 240,
+                height: 160,
+                rgba: vec![0; 240 * 160 * 4],
+            }]);
+        }
+        assert!(screens.has_come());
+    }
 
     #[test]
     fn the_memory_of_a_picture_that_was_replaced_is_used_again() {

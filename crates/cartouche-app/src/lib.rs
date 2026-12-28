@@ -12,6 +12,7 @@ pub mod looks;
 mod measure;
 mod pages;
 pub mod palette;
+mod passage;
 pub mod pixel;
 mod platform;
 pub mod play;

@@ -11,6 +11,7 @@ use super::measure::{Case, Figures};
 use super::menu::{self, Room};
 use super::{Mode, Offer, Play};
 use crate::home::State;
+use crate::passage::Passage;
 use crate::saves::list::moment;
 use crate::strings;
 use crate::theme::{colour, motion, size, type_};
@@ -21,7 +22,8 @@ pub(crate) const STAY: &str = "stay-here";
 pub(crate) const WITHOUT: &str = "start-without";
 pub(crate) const BACK_TO_GAMES: &str = "back-to-games";
 
-pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
+/// `passage`: the game comes, or goes.
+pub(crate) fn play(play: &Play, cx: &Cx<State>, passage: Option<&Passage>) -> El {
     let window = cx.window_size();
     let safe = cx.safe_area();
     let scale = cx.env().scale;
@@ -29,7 +31,6 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
         .key(PLAY)
         .absolute(0.0, 0.0)
         .size(window.0, window.1)
-        .fill(colour::rgb(play.palette.ground))
         .focusable(true)
         .no_focus_ring()
         .on_touch(|s: &mut State, event: TouchEvent, tx: &mut Tx| {
@@ -62,17 +63,29 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
         })
         .on_escape(|s: &mut State, tx: &mut Tx| s.playing(tx, Play::back));
 
+    let has_picture = passage.is_some_and(Passage::has_picture);
+    let is_seen = passage.is_none_or(Passage::sees_game);
+    if is_seen && !has_picture {
+        screen = screen.fill(colour::rgb(play.palette.ground));
+    }
     let room = Room {
         window,
         covered: safe,
         grid: Grid::new(window, scale),
     };
     let mut placed = None;
-    // With the menu open there is nothing else to press.
-    let has_menu =
-        matches!(play.mode, Mode::Paused | Mode::AskingReset) && play.stopped().is_none();
+    // With the menu open there is nothing else to press. A game that is left goes with it.
+    let has_menu = match play.mode {
+        Mode::Paused | Mode::AskingReset => play.stopped().is_none(),
+        Mode::Leaving => has_picture,
+        _ => false,
+    };
     if let Some(console) = play.console {
         let (fitted, hold) = play.place(console, window, safe);
+        if !is_seen {
+            // Its buttons are where they will be seen: a finger finds them.
+            return screen;
+        }
         let is_covered = has_menu && menu::covers_second(&fitted, window);
         if !has_menu {
             screen = screen.children(seams(play, &room, hold, &fitted));
@@ -83,6 +96,10 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
                     continue;
                 }
                 let at = play.shown_at(*part);
+                if at == 0 && has_picture {
+                    // It is on its way, under this.
+                    continue;
+                }
                 let place = on_pixels(*place, scale);
                 screen = screen.child(
                     put(["top-screen", "bottom-screen"][at], place)
@@ -103,6 +120,9 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
 
     if let Some(error) = play.failure() {
         let card = over_for_good(window.0, strings::GAME_FAILED, error.to_owned());
+        if !is_seen {
+            screen = screen.child(veil(window));
+        }
         return screen.child(over(window, card));
     }
     if let Some(why) = play.stopped() {
@@ -112,6 +132,12 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
             strings::stopped_by_itself(why),
         );
         return screen.child(veil(window)).child(over(window, card));
+    }
+    if let (Some(passage), true) = (passage, is_seen) {
+        if let (true, Some((fitted, hold))) = (has_menu, &placed) {
+            screen = screen.child(play.menu(&room, *hold, fitted));
+        }
+        return passage.over_game(screen, room.grid.unit);
     }
     match (&play.mode, &placed) {
         (Mode::Paused | Mode::AskingReset, Some((fitted, hold))) => {
@@ -141,7 +167,7 @@ pub(crate) fn play(play: &Play, cx: &Cx<State>) -> El {
 }
 
 /// On whole pixels of the device, or the edge of a game's picture would be blurred.
-fn on_pixels(place: Rect, scale: f32) -> Rect {
+pub(super) fn on_pixels(place: Rect, scale: f32) -> Rect {
     let snap = |at: f32| (at * scale).round() / scale;
     let (x, y) = (snap(place.x), snap(place.y));
     Rect::new(x, y, snap(place.right()) - x, snap(place.bottom()) - y)

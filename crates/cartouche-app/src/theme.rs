@@ -262,6 +262,12 @@ pub(crate) mod motion {
     /// A direction held on a gamepad moves again after the first, then after each of the others.
     pub(crate) const HELD_FIRST: f64 = 0.4;
     pub(crate) const HELD_NEXT: f64 = 0.1;
+    /// From a step to the next of a game that comes or goes.
+    pub(crate) const STEP: f64 = 1.0 / 15.0;
+    /// A start that takes longer is said.
+    pub(crate) const PATIENCE: f64 = 0.4;
+    /// The home is awaited this long under the picture of a game that was left.
+    pub(crate) const LEFT: f64 = 1.5;
     /// How long a new key is awaited.
     pub(crate) const KEY_AWAITED: f64 = 5.0;
     /// The stylus of the right stick is seen this long after it moved.

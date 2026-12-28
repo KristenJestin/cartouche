@@ -134,6 +134,8 @@ struct Shared {
     answer: Mutex<Option<Answer>>,
     /// It did not start where it was left.
     elsewhere: AtomicBool,
+    /// It goes on from the moment of its last picture.
+    from_picture: AtomicBool,
 }
 
 /// Dropping it ends the game and waits for its save to be on the disk.
@@ -212,6 +214,7 @@ impl Game {
                         session,
                         chosen,
                         elsewhere,
+                        from_picture,
                     }) => {
                         if is_paused && let Err(error) = session.pause() {
                             not_saved(error);
@@ -223,6 +226,7 @@ impl Game {
                             share.look_again(&opened.lent);
                         }
                         theirs.elsewhere.store(elsewhere, Ordering::Release);
+                        theirs.from_picture.store(from_picture, Ordering::Release);
                         *lock(&theirs.timeline) = Some(session.timeline().clone());
                         *theirs
                             .session
@@ -277,6 +281,19 @@ impl Game {
     /// Whether the game started from its save because where it was left could not be opened, once.
     pub fn take_elsewhere(&self) -> bool {
         self.shared.elsewhere.swap(false, Ordering::AcqRel)
+    }
+
+    /// Whether the game, once it runs, went on from the moment its last picture shows.
+    pub fn is_from_picture(&self) -> bool {
+        self.shared.from_picture.load(Ordering::Acquire)
+    }
+
+    /// Ends the game and waits for its save to be on the disk. Nothing can be asked any more.
+    pub fn end(&mut self) {
+        drop(self.orders.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 
     pub fn input(&self, buttons: Buttons, stylus: Option<(u8, u8)>) {
@@ -345,10 +362,7 @@ impl Game {
 
 impl Drop for Game {
     fn drop(&mut self) {
-        drop(self.orders.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.end();
     }
 }
 
@@ -550,6 +564,8 @@ struct Started {
     chosen: Option<EntryId>,
     /// It could not start from where the player wanted: it did from the save.
     elsewhere: bool,
+    /// It goes on from the moment of its last picture, which the home shows.
+    from_picture: bool,
 }
 
 fn start(
@@ -575,6 +591,7 @@ fn start(
                     session,
                     chosen: Some(chosen),
                     elsewhere: false,
+                    from_picture: false,
                 });
             }
             Err(error) => error,
@@ -594,6 +611,7 @@ fn start(
                 session: start(Some(&save))?,
                 chosen: Some(save),
                 elsewhere: true,
+                from_picture: false,
             },
             None => Started {
                 elsewhere: true,
@@ -615,18 +633,33 @@ fn start_where_left(
 ) -> Result<Started, Error> {
     // Another version of the emulator may refuse where the game was left: its save remains.
     let left = left(timeline);
+    // Before the game adds to them.
+    let from_picture = left
+        .as_ref()
+        .is_some_and(|id| is_last_picture(timeline, id));
     if let Some(session) = left.as_ref().and_then(|id| start(Some(id)).ok()) {
         return Ok(Started {
             session,
             chosen: None,
             elsewhere: false,
+            from_picture,
         });
     }
     Ok(Started {
         session: start(None)?,
         chosen: None,
         elsewhere: left.is_some(),
+        from_picture: false,
     })
+}
+
+/// Whether the last picture of the game is the one of this entry.
+fn is_last_picture(timeline: &Timeline, id: &EntryId) -> bool {
+    let last = cartouche_core::last_picture(timeline.folder())
+        .ok()
+        .flatten();
+    let here = timeline.picture(id).unwrap_or_default().into_iter().next();
+    last.is_some() && last == here
 }
 
 /// A save this much newer than where the game was left was made by leaving it.

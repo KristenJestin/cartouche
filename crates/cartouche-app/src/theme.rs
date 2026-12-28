@@ -1,4 +1,6 @@
-//! The "Étagère" look: every colour, size, text style and motion of the app.
+//! Every colour, size, text style and motion of the app. The home, its grid and its search are drawn
+//! in pixels, in the colours of each game (`palette.rs`); the other screens still have the
+//! "Étagère" look, whose tokens are kept for them.
 
 use rune::tok::TextStyle;
 use rune::{Color, Family, Icon, Spring, SpringPair, Transition};
@@ -9,13 +11,41 @@ pub(crate) const FONTS: &[&[u8]] = &[
     include_bytes!("../fonts/figtree/Figtree-SemiBold.ttf"),
     include_bytes!("../fonts/figtree/Figtree-Bold.ttf"),
     TITLE_FONT,
+    WORDS_FONT,
+    include_bytes!("../fonts/sofia-sans-extra-condensed/SofiaSansExtraCondensed.ttf"),
 ];
 pub(crate) const TITLE_FONT: &[u8] = include_bytes!("../fonts/bricolage/BricolageGrotesque.ttf");
 pub(crate) const FAMILIES: (&str, &str) = ("Figtree", "ui-monospace");
 pub(crate) const TITLE_FAMILY: &str = "Bricolage Grotesque";
+/// Of the screens drawn in pixels: the words, then the name of a game.
+pub(crate) const WORDS_FONT: &[u8] = include_bytes!("../fonts/sofia-sans/SofiaSans.ttf");
+pub(crate) const WORDS_FAMILY: &str = "Sofia Sans";
+const NAME_FAMILY: &str = "Sofia Sans Extra Condensed";
 
 pub(crate) mod colour {
     use super::Color;
+
+    use crate::palette::{DIM, Rgb, TEXT};
+
+    /// Of a game, or over it: see `palette.rs`.
+    pub(crate) fn rgb([red, green, blue]: Rgb) -> Color {
+        Color::srgb(u32::from_be_bytes([0, red, green, blue]))
+    }
+    /// Over the ground of any game.
+    pub(crate) fn words() -> Color {
+        rgb(TEXT)
+    }
+    pub(crate) fn words_dim() -> Color {
+        rgb(DIM)
+    }
+    /// Something is not as it should be.
+    pub(crate) fn warning() -> Color {
+        Color::srgb(0xffd7a3)
+    }
+    /// Behind the name of a key.
+    pub(crate) fn key() -> Color {
+        words().alpha(0.16)
+    }
 
     pub(crate) fn background() -> Color {
         Color::srgb(0x14120f)
@@ -95,7 +125,47 @@ pub(crate) mod colour {
 }
 
 pub(crate) mod type_ {
-    use super::{Family, TITLE_FAMILY, TextStyle};
+    use super::{Family, NAME_FAMILY, TITLE_FAMILY, TextStyle, WORDS_FAMILY};
+
+    const fn sofia(
+        size: f32,
+        weight: f32,
+        variations: &'static str,
+        line_height: f32,
+    ) -> TextStyle {
+        TextStyle {
+            family: Family::Named(WORDS_FAMILY),
+            variations,
+            line_height,
+            ..TextStyle::new(size, weight)
+        }
+    }
+    /// The name of a game, as large as it goes.
+    pub(crate) fn name(size: f32) -> TextStyle {
+        TextStyle {
+            family: Family::Named(NAME_FAMILY),
+            tracking: -0.01 * size,
+            variations: "'wght' 800",
+            line_height: (size * 0.84).round(),
+            ..TextStyle::new(size, 800.0)
+        }
+    }
+    /// The same on a tile.
+    pub(crate) const TILE: TextStyle = TextStyle {
+        family: Family::Named(NAME_FAMILY),
+        variations: "'wght' 750",
+        line_height: 16.0,
+        ..TextStyle::new(18.0, 750.0)
+    };
+    pub(crate) const LINE: TextStyle = sofia(17.0, 500.0, "'wght' 500", 22.0);
+    pub(crate) const LINE_SMALL: TextStyle = sofia(15.0, 500.0, "'wght' 500", 19.0);
+    pub(crate) const LINE_WIDE: TextStyle = sofia(25.0, 500.0, "'wght' 500", 32.0);
+    pub(crate) const MAIN: TextStyle = sofia(21.0, 750.0, "'wght' 750", 26.0);
+    pub(crate) const MAIN_SMALL: TextStyle = sofia(19.0, 750.0, "'wght' 750", 24.0);
+    pub(crate) const MAIN_WIDE: TextStyle = sofia(27.0, 750.0, "'wght' 750", 34.0);
+    pub(crate) const LINK: TextStyle = sofia(17.0, 650.0, "'wght' 650", 22.0);
+    pub(crate) const SAID: TextStyle = sofia(15.0, 650.0, "'wght' 650", 19.0);
+    pub(crate) const KEY: TextStyle = sofia(15.0, 700.0, "'wght' 700", 18.0);
 
     const fn figtree(size: f32, weight: f32, line_height: f32) -> TextStyle {
         TextStyle {
@@ -104,10 +174,6 @@ pub(crate) mod type_ {
         }
     }
 
-    pub(crate) const APP: TextStyle = TextStyle {
-        tracking: 0.17,
-        ..figtree(17.0, 600.0, 24.0)
-    };
     /// The title of the last game, alone in the display face.
     pub(crate) const TITLE: TextStyle = TextStyle {
         family: Family::Named(TITLE_FAMILY),
@@ -140,6 +206,12 @@ pub(crate) mod type_ {
 
 /// Points. What a finger touches is at least `TOUCH` on both sides.
 pub(crate) mod size {
+    /// Between two tiles of the grid, and the height of one over its width.
+    pub(crate) const TILE_GAP: f32 = 3.0;
+    pub(crate) const TILE_RATIO: f32 = 1.1;
+    /// What a corner of a button lacks on both sides.
+    pub(crate) const NOTCH: f32 = 4.0;
+
     pub(crate) const TOUCH: f32 = 48.0;
     pub(crate) const ICON: f32 = 24.0;
     pub(crate) const PLAY_ICON: f32 = 22.0;
@@ -153,27 +225,13 @@ pub(crate) mod size {
     pub(crate) const BAR_BOTTOM: f32 = 10.0;
 
     pub(crate) const CARD_RADIUS: f32 = 16.0;
-    pub(crate) const PICTURE: f32 = 186.0;
     pub(crate) const CARD_PADDING_TOP: f32 = 14.0;
     pub(crate) const CARD_PADDING: f32 = 16.0;
     pub(crate) const BUTTON: f32 = 52.0;
     pub(crate) const BUTTON_GAP: f32 = 10.0;
-    /// The card under its picture: title, line, buttons.
-    pub(crate) const CARD_BODY: f32 =
-        CARD_PADDING_TOP + 25.0 + 4.0 + 20.0 + 14.0 + BUTTON + CARD_PADDING;
-
-    pub(crate) const SHELF_TOP: f32 = 22.0;
-    pub(crate) const SHELF_NAME: f32 = 24.0;
-    pub(crate) const SHELF_NAME_BOTTOM: f32 = 10.0;
 
     pub(crate) const COVER_GAP: f32 = 12.0;
     pub(crate) const COVER_RADIUS: f32 = 8.0;
-    /// Height over width.
-    pub(crate) const COVER_RATIO: f32 = 4.0 / 3.0;
-    pub(crate) const COVER: f32 = 100.0;
-    pub(crate) const COVER_NAME_TOP: f32 = 6.0;
-    /// Two lines.
-    pub(crate) const COVER_NAME: f32 = 32.0;
 
     /// The button `type_::TOUCH_FACE` is for; the letter of a larger one is larger.
     pub(crate) const FACE: f32 = 52.0;
@@ -183,17 +241,10 @@ pub(crate) mod size {
     pub(crate) const SHEET: f32 = 420.0;
     /// Between a button and the end of the line it is in.
     pub(crate) const PILL_EDGE: f32 = 2.0;
-    pub(crate) const SWITCH_WIDTH: f32 = 44.0;
-    pub(crate) const SWITCH_HEIGHT: f32 = 26.0;
-    pub(crate) const SWITCH_KNOB: f32 = 18.0;
 
     /// What a screen that asks one thing has at most.
     pub(crate) const PAGE: f32 = 460.0;
     pub(crate) const CHOICE: f32 = 84.0;
-    /// A line that says something of the server, above the shelves.
-    pub(crate) const LINE_BUTTON: f32 = 36.0;
-    /// On a cover: what a game that is not here says.
-    pub(crate) const BADGE: f32 = 24.0;
     pub(crate) const BADGE_ICON: f32 = 14.0;
     pub(crate) const BADGE_EDGE: f32 = 6.0;
     pub(crate) const PROGRESS: f32 = 4.0;
@@ -241,8 +292,6 @@ pub(crate) mod motion {
     pub(crate) const MOVE: Spring = rune::tok::motion::GLIDE;
     const FADE: Spring = Spring::new(0.2, 0.0);
     pub(crate) const PRESSED: f32 = 0.96;
-    /// Of the cover of a game that is not on the device.
-    pub(crate) const ELSEWHERE: f32 = 0.45;
     /// Something is awaited.
     pub(crate) const BREATHES: &[Beat] =
         &[Beat::new(0.0), Beat::new(0.8).opacity(0.45), Beat::new(1.6)];
@@ -287,10 +336,6 @@ pub(crate) mod icon {
     pub(crate) static ADD: Icon = line(
         "add",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></g>"#,
-    );
-    pub(crate) static CLOSE: Icon = line(
-        "close",
-        r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></g>"#,
     );
     pub(crate) static BACK: Icon = line(
         "back",
@@ -354,6 +399,15 @@ pub(crate) mod icon {
     pub(crate) static EXPORT: Icon = line(
         "export",
         r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15.5V4M6.5 9.5L12 4l5.5 5.5M5 20h14"/></g>"#,
+    );
+    pub(crate) static GRID: Icon = line(
+        "grid",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z"/></g>"#,
+    );
+    /// The server does not answer.
+    pub(crate) static AWAY: Icon = line(
+        "away",
+        r#"<g fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 8.5a12 12 0 0 1 16 0M7 12.5a7 7 0 0 1 10 0M12 17.5h.01M4 4l16 16"/></g>"#,
     );
     const fn arrow(name: &'static str, body: &'static str) -> Icon {
         Icon {

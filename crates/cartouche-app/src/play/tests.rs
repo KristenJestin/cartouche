@@ -382,17 +382,16 @@ fn leaving_from_the_pause_writes_the_save_and_goes_back_to_the_games() {
 #[test]
 fn a_game_of_the_library_plays_and_is_then_the_one_the_home_resumes() {
     let mut phone = Phone::with(("Comet Drift.gba", GBA.1), PORTRAIT, true, true);
-    phone.until("the home", |phone| phone.shows("GBA"));
-    assert!(!phone.shows("resume"), "nothing was played yet");
-    let library = phone.screen.state.library.clone().unwrap();
-    let key = library.games()[0].key.unwrap();
-    phone.screen.click(&format!("GBA/line/{key}"));
+    phone.until("the home", |phone| phone.shows("resume"));
+    let named = |phone: &Phone, name| phone.screen.find_by_role("button", name).is_ok();
+    assert!(named(&phone, "Play, Comet Drift"), "nothing was played yet");
+    phone.screen.click("resume");
     phone.until("the game runs", |phone| phone.shows("top-screen"));
     assert_eq!(phone.play().unwrap().title, "Comet Drift");
     phone.back();
     phone.screen.click("leave-game");
     phone.until("the home resumes it", |phone| {
-        phone.play().is_none() && phone.shows("resume")
+        phone.play().is_none() && named(phone, "Continue, Comet Drift")
     });
     phone.settle();
     phone.screen.click("resume");

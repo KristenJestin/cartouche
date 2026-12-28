@@ -96,6 +96,26 @@ pub fn few(cache: &Path) -> io::Result<Library> {
     Ok(Library::new(games))
 }
 
+/// Thirty of them, some without a cover, some on a server.
+pub fn thirty(cache: &Path) -> io::Result<Library> {
+    let mut games = few(cache)?.games().to_vec();
+    let all = many(cache, |_| {})?;
+    games.extend(all.games()[20..36].iter().cloned());
+    for (i, game) in games.iter_mut().enumerate().skip(3) {
+        if i % 6 == 0 {
+            game.cover = None;
+        }
+        if i % 5 == 0 {
+            game.place = Place::Elsewhere {
+                done: 0,
+                total: (i as u64) << 20,
+                downloading: false,
+            };
+        }
+    }
+    Ok(Library::new(games))
+}
+
 /// `MANY` games, half per console, each cover different. `drawn` hears how many are ready.
 pub fn many(cache: &Path, mut drawn: impl FnMut(usize)) -> io::Result<Library> {
     let folder = cache.join(FOLDER);

@@ -470,9 +470,18 @@ fn the_home_offers_the_update_and_the_switch() {
             line[0] >= 0.0 && line[0] + line[2] <= PHONE.0,
             "it is cut: {line:?}"
         );
+        // With a few games it is under all of them.
+        if games > 0 {
+            screen.click("all-games");
+            frames(&mut screen);
+        }
         screen.click("betas");
         assert!(!updates.betas());
         frames(&mut screen);
+        if games > 0 {
+            screen.click("close-search");
+            frames(&mut screen);
+        }
         assert_eq!(screen.find("update"), None);
         updates.set_betas(true);
         reaches(&updates, &offered);
@@ -492,12 +501,13 @@ fn the_offer_leaves_the_buttons_of_the_last_game_free() {
         let mut screen = home(Some(updates.clone()), 1);
         screen.set_viewport(window, 1.0);
         frames(&mut screen);
-        let rect = |name| screen.find_by_role("button", name).unwrap().rect;
-        let (saves, install) = (rect(strings::EARLIER_SAVES), rect(strings::UPDATE_INSTALL));
-        let words = screen.find("update").unwrap().0 * 2.0 - (install[0] + install[2]);
+        let install = screen.find_by_role("button", strings::UPDATE_INSTALL);
+        let [_, y, _, height] = install.expect("no button").rect;
+        let (title, _) = screen.presented("title").expect("the game's name");
         assert!(
-            saves[0] + saves[2] <= words || saves[1] + saves[3] <= install[1],
-            "in {window:?} the offer, from {words}, covers {saves:?}"
+            y >= 0.0 && y + height <= title[1],
+            "in {window:?} the offer, down to {}, covers {title:?}",
+            y + height
         );
     }
 }

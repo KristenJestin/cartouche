@@ -14,15 +14,7 @@ pub enum Console {
 }
 
 impl Console {
-    /// In the order of the shelves.
     pub const ALL: [Console; 2] = [Console::Ds, Console::Gba];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Console::Ds => strings::DS,
-            Console::Gba => strings::GBA,
-        }
-    }
 
     pub fn short_name(self) -> &'static str {
         match self {
@@ -40,7 +32,7 @@ pub struct Game {
     pub console: Console,
     pub cover: Option<PathBuf>,
     pub last_played: Option<SystemTime>,
-    /// The game's screen when the player left it.
+    /// The game's screen when the player left it: a file, or the folder of its saves, which hold it.
     pub picture: Option<PathBuf>,
     pub place: Place,
 }
@@ -67,41 +59,18 @@ impl Game {
 
 #[derive(Clone, Debug, Default)]
 pub struct Library {
+    /// The last played first, then those that never were, as they came.
     games: Vec<Game>,
-    /// One shelf per console that has games: their places in `games`.
-    shelves: Vec<(Console, Vec<usize>)>,
 }
 
 impl Library {
-    pub fn new(games: Vec<Game>) -> Self {
-        let shelves = Console::ALL
-            .into_iter()
-            .map(|console| {
-                let on_it = |(i, game): (usize, &Game)| (game.console == console).then_some(i);
-                (
-                    console,
-                    games.iter().enumerate().filter_map(on_it).collect(),
-                )
-            })
-            .filter(|(_, games): &(_, Vec<usize>)| !games.is_empty())
-            .collect();
-        Library { games, shelves }
+    pub fn new(mut games: Vec<Game>) -> Self {
+        games.sort_by_key(|game| std::cmp::Reverse(game.last_played));
+        Library { games }
     }
 
     pub fn games(&self) -> &[Game] {
         &self.games
-    }
-
-    pub fn shelves(&self) -> &[(Console, Vec<usize>)] {
-        &self.shelves
-    }
-
-    /// The game to resume.
-    pub fn last_played(&self) -> Option<&Game> {
-        self.games
-            .iter()
-            .filter(|game| game.last_played.is_some())
-            .max_by_key(|game| game.last_played)
     }
 
     /// The games whose title holds the words typed, whatever the case and the accents. All of
@@ -148,20 +117,18 @@ mod tests {
     }
 
     #[test]
-    fn a_console_without_a_game_has_no_shelf() {
-        let library = Library::new(vec![game("Comètes !", Console::Gba, None)]);
-        assert_eq!(library.shelves(), [(Console::Gba, vec![0])]);
-        assert!(library.last_played().is_none());
-    }
-
-    #[test]
-    fn the_game_to_resume_is_the_last_one_played() {
+    fn the_last_played_come_first_then_the_others_as_they_are() {
         let library = Library::new(vec![
-            game("Marée Basse", Console::Ds, Some(10)),
-            game("Comètes !", Console::Gba, Some(20)),
             game("Petit Potager", Console::Ds, None),
+            game("Marée Basse", Console::Ds, Some(10)),
+            game("Phare Perdu", Console::Ds, None),
+            game("Comètes !", Console::Gba, Some(20)),
         ]);
-        assert_eq!(library.last_played().unwrap().title, "Comètes !");
+        let titles: Vec<_> = library.games().iter().map(|game| &game.title).collect();
+        assert_eq!(
+            titles,
+            ["Comètes !", "Marée Basse", "Petit Potager", "Phare Perdu"]
+        );
     }
 
     #[test]

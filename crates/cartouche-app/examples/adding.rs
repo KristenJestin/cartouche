@@ -188,22 +188,26 @@ fn main() {
     };
     server.instead(with_covers.clone());
     let mut screen = Screen::open(games("both", server.signed_in()), &folder, window);
-    screen.until("card");
+    screen.until("resume");
     screen.rest();
     screen.rest();
     // The second and the third are not here: one is cut on its way, the other is under way.
-    let cover = |i: u32| format!("{}", key_of(&bytes(i, 700_000 + 90_000 * i)));
-    server.state().cut_next_file = Some(1_300_000);
-    let find = |screen: &Screen, i: u32| {
-        let shelves = ["home/content/grid", "DS/line", "GBA/line"];
-        let keys = shelves.map(|shelf| format!("{shelf}/{}", cover(i)));
-        let found = keys.into_iter();
-        let mut found = found.filter(|key| screen.stepper.runtime().find(key).is_some());
-        found.next().expect("the cover is on the screen")
+    let cover = |i: u32| {
+        let key = key_of(&bytes(i, 700_000 + 90_000 * i));
+        format!("home/content/grid/{key}")
     };
+    // On a phone on its side they are under the edge of the window.
+    let scroll = |screen: &mut Screen, by: f32| {
+        if window.1 < 480.0 {
+            let at = (window.0 / 2.0, window.1 * 0.9);
+            screen.stepper.runtime_mut().wheel(at.0, at.1, by);
+            screen.wait(0.6);
+        }
+    };
+    scroll(&mut screen, -260.0);
     for (i, cut) in [(1, 1_300_000), (2, 1_900_000)] {
         server.state().cut_next_file = Some(cut);
-        let key = find(&screen, i);
+        let key = cover(i);
         screen.click(&key);
         screen.rest();
     }
@@ -213,11 +217,17 @@ fn main() {
         }
         with_covers(request)
     });
-    let key = find(&screen, 2);
+    let key = cover(2);
     screen.click(&key);
+    scroll(&mut screen, 1000.0);
     // Until the notice of the connection leaves.
     screen.wait(4.0);
     screen.draw("home-both");
+    screen.click("search");
+    screen.rest();
+    screen.draw("all-games");
+    screen.types("zz");
+    screen.draw("no-match");
     drop(screen);
 
     server.instead(|_| Some(Answer::detail(503, "Busy")));

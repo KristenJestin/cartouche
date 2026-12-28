@@ -207,6 +207,11 @@ impl State {
             tx.send_key(KeyEvent::from(arrow(way)));
             return false;
         }
+        if let Some(Action::Button(button)) = action
+            && self.home_button(button, tx)
+        {
+            return true;
+        }
         let is_paused = matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Paused | Mode::AskingReset));
         let key = match action {
             Some(Action::Button(Button::A)) => Key::Enter,

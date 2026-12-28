@@ -82,7 +82,7 @@ fn signing_in_shows_the_code_opens_its_page_and_brings_the_games() {
 
     server.state().player = Who::Accepts;
     player.until_said("You are signed in.");
-    player.until_said("Comet Drift, not on this device");
+    player.until_said("Get this game, Comet Drift");
     assert!(vault.0.lock().unwrap().is_some());
     assert!(!device.holds(TOKEN.as_bytes()));
 }
@@ -323,7 +323,7 @@ fn without_network_the_games_are_there_with_one_line_until_it_is_back() {
     let vault = server.signed_in();
     server.instead(|_| Some(Answer::detail(503, "Busy")));
     let mut player = device.open(vault, PORTRAIT);
-    player.until_said("Your server cannot be reached.");
+    player.until_said("Server away");
     assert!(player.says("Tide Runner"));
     player.0.set_network_status(NetworkStatus::OFFLINE);
     player.wait_a_little();
@@ -358,30 +358,29 @@ fn a_download_is_shown_stopped_and_goes_on_from_where_it_was() {
     // Over a megabyte, so that a part of it has reached the disk.
     let bytes = game_bytes(1, 500_000);
     server.has(7, "Comet Drift.gba", &bytes);
-    let cover = format!("GBA/line/{}", key_of(&bytes));
     let device = Device::new();
     let mut player = device.open(server.signed_in(), PORTRAIT);
-    player.until_said("Comet Drift, not on this device, 2 MB");
+    player.until_said("Get this game, Comet Drift");
+    assert!(player.says("2 MB"));
 
     server.state().cut_next_file = Some(1_200_000);
-    player.click(&cover);
+    player.click("resume");
     player.until_said("The connection was cut. Tap the game to go on.");
-    player.until_said("Comet Drift, not on this device, 60%");
+    player.until_said("Get the rest, Comet Drift");
+    assert!(player.says("60%"));
 
     let gate = Gate::on(&server, "/content/");
-    player.click(&cover);
+    player.click("resume");
     player.until("the request", |_| gate.is_reached.load(Ordering::SeqCst));
-    player.until_said("Comet Drift, downloading, 60%");
+    player.until("the way", |player| player.has("Stop, Comet Drift"));
+    assert!(player.says("60%"));
     // The network says nothing yet: it is shown as stopped all the same.
-    player.click(&cover);
-    player.until_said("Comet Drift, not on this device, 60%");
+    player.click("resume");
+    player.until("the stop", |player| player.has("Get the rest, Comet Drift"));
     gate.opens();
 
-    player.click(&cover);
-    player.until("the game", |player| {
-        !player.says("not on this device") && !player.says("downloading")
-    });
-    assert!(player.says("Comet Drift"));
+    player.click("resume");
+    player.until("the game", |player| player.has("Play, Comet Drift"));
     let state = server.state();
     let of_file = state.requests.iter().rev();
     let last = of_file
@@ -404,7 +403,7 @@ fn a_game_tapped_while_signed_out_says_to_sign_in_first() {
     vault.forget().unwrap();
     let mut player = device.open(vault, PORTRAIT);
     player.until_said("Your server asks you to sign in again.");
-    player.click(&format!("GBA/line/{}", key_of(&bytes)));
+    player.click("resume");
     assert!(player.says("Sign in to your server to get this game."));
 }
 
@@ -418,12 +417,12 @@ fn a_refresh_of_a_large_library_keeps_the_place_in_the_grid() {
     let device = Device::new();
     let vault = server.signed_in();
     let mut player = device.open(vault.clone(), DESKTOP);
-    player.until("the games", |player| player.says("300 games"));
+    player.until("the games", |player| player.says("M 010"));
     drop(player);
 
     server.instead(|_| Some(Answer::detail(503, "Busy")));
     let mut player = device.open(vault, DESKTOP);
-    player.until_said("Your server cannot be reached.");
+    player.until_said("Server away");
     player.0.wheel(1000.0, 600.0, -3000.0);
     player.wait();
     let place = |player: &Player, i: u32| {
@@ -451,5 +450,5 @@ fn a_refresh_of_a_large_library_keeps_the_place_in_the_grid() {
     assert!((after[1] - before[1]).abs() < 60.0, "{before:?} {after:?}");
     player.0.wheel(1000.0, 600.0, 100_000.0);
     player.wait();
-    assert!(player.says("340 games") && player.says("A 000"));
+    assert!(player.says("A 000"));
 }

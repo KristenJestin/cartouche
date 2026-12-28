@@ -443,7 +443,7 @@ fn listed_in(library: &kept::Library, key: &Key) -> Option<Key> {
     games.iter().find(|game| game.key == *key)?.listed
 }
 
-fn folder_of(game: &kept::Game, folders: &Folders) -> Option<std::path::PathBuf> {
+pub(crate) fn folder_of(game: &kept::Game, folders: &Folders) -> Option<std::path::PathBuf> {
     match &game.place {
         kept::Place::OnDevice { game, .. } => Some(folders.saves_of(&game.to_string())),
         kept::Place::Elsewhere { .. } => None,

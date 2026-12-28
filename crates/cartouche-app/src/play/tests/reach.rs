@@ -213,3 +213,24 @@ fn a_long_list_goes_to_a_day_at_one_press_and_says_which_one_it_is_at() {
         assert!(day(&phone) > 2, "in {window:?}");
     }
 }
+
+#[test]
+fn a_save_that_arrives_does_not_take_the_place_of_the_open_one() {
+    let mut phone = Phone::playing(("Comet Drift.gba", "save=512\nwrite=20-28"), PORTRAIT);
+    phone.until("it saved", |phone| {
+        let timeline = phone.play().and_then(Play::timeline);
+        timeline.is_some_and(|timeline| !timeline.list().is_empty())
+    });
+    phone.back();
+    phone.screen.click(SAVES_IN_GAME);
+    phone.until("the list", |phone| phone.focus().starts_with("go-"));
+    phone.settle();
+    let (before, open) = (phone.ids(), phone.focus());
+    // The app leaves the screen: where the player is becomes an entry.
+    phone.seen(false);
+    phone.until("it arrived", |phone| phone.ids().len() > before.len());
+    phone.settle();
+    assert_ne!(phone.ids()[0], before[0]);
+    assert!(phone.shows(&open));
+    assert_eq!(phone.focus(), open);
+}

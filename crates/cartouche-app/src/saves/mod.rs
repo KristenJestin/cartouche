@@ -95,6 +95,8 @@ impl Saves {
                         told = Some(Told::Shown);
                     }
                     self.rows = Some(Rc::new(rows));
+                    // One that arrives later must not come under the finger in its place.
+                    self.chosen = self.chosen().cloned();
                 }
                 Did::Imported { result, was_there } => {
                     self.doing = None;
@@ -115,7 +117,7 @@ impl Saves {
         (changed, told)
     }
 
-    /// The entry that is open: the newest one until the player chooses.
+    /// The entry that is open: the newest one at first, until the player chooses.
     pub(crate) fn chosen(&self) -> Option<&EntryId> {
         let rows = self.rows.as_ref()?;
         let chosen = self.chosen.as_ref();

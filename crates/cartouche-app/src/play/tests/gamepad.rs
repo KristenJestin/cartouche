@@ -530,7 +530,7 @@ fn the_keys_of_the_keyboard_change_too() {
 fn the_screen_of_the_keys_opens_from_the_home() {
     for window in [PORTRAIT, LANDSCAPE, DESKTOP] {
         let mut phone = Phone::with(("Comet Drift.gba", GBA.1), window, true, true);
-        phone.until("the home", |phone| phone.shows("home-screen"));
+        phone.until("the home", |phone| phone.shows("change-keys"));
         phone.screen.click("change-keys");
         phone.settle();
         assert!(phone.shows("keys-screen") && phone.place("home-screen")[2] == 0.0);

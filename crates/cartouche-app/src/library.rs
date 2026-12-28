@@ -59,13 +59,17 @@ impl Game {
 
 #[derive(Clone, Debug, Default)]
 pub struct Library {
-    /// The last played first, then those that never were, as they came.
+    /// The last played first, then those that never were, as they came: the ones that are here
+    /// before the others, so that what a server has never takes the place of a game to play.
     games: Vec<Game>,
 }
 
 impl Library {
     pub fn new(mut games: Vec<Game>) -> Self {
-        games.sort_by_key(|game| std::cmp::Reverse(game.last_played));
+        games.sort_by_key(|game| {
+            let is_elsewhere = matches!(game.place, Place::Elsewhere { .. });
+            (std::cmp::Reverse(game.last_played), is_elsewhere)
+        });
         Library { games }
     }
 
@@ -114,6 +118,18 @@ mod tests {
             picture: None,
             place: Place::OnDevice(None),
         }
+    }
+
+    #[test]
+    fn a_game_of_the_server_does_not_take_the_place_of_one_that_is_here() {
+        let mut elsewhere = game("Another", Console::Gba, None);
+        elsewhere.place = Place::Elsewhere {
+            done: 0,
+            total: 1,
+            downloading: false,
+        };
+        let library = Library::new(vec![elsewhere, game("Comet Drift", Console::Gba, None)]);
+        assert_eq!(library.games()[0].title, "Comet Drift");
     }
 
     #[test]

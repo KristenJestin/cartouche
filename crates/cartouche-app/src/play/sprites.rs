@@ -178,16 +178,33 @@ pub(super) fn button(
     let glow = GLOW as i32;
     let (w, h) = (width as i32, height as i32);
     if is_held {
+        // How far each square is from what is lit. Only its edge is looked from: this is made while
+        // a game runs.
+        let wide = width + 2 * GLOW;
+        let mut far = vec![i32::MAX; wide * (height + LIP + 2 * GLOW)];
+        let at = |x: i32, y: i32| (y + glow) as usize * wide + (x + glow) as usize;
+        let shines = |x: i32, y: i32| covers(x, y) && is_lit(x, y);
+        for y in 0..h {
+            for x in (0..w).filter(|x| shines(*x, y)) {
+                far[at(x, y + 1)] = 0;
+                let next = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+                if next.iter().all(|(i, j)| shines(x + i, y + j)) {
+                    continue;
+                }
+                for j in -glow..=glow {
+                    for i in -glow..=glow {
+                        let near = &mut far[at(x + i, y + 1 + j)];
+                        *near = (*near).min(i * i + j * j);
+                    }
+                }
+            }
+        }
         for y in -glow..h + glow + LIP as i32 {
             for x in -glow..w + glow {
-                let near = (-glow..=glow).flat_map(|j| (-glow..=glow).map(move |i| (i, j)));
-                let nearest = near
-                    .filter(|(i, j)| covers(x + i, y - 1 + j) && is_lit(x + i, y - 1 + j))
-                    .map(|(i, j)| i * i + j * j)
-                    .min();
-                let Some(far) = nearest.filter(|far| *far > 0 && *far <= glow * glow) else {
+                let far = far[at(x, y)];
+                if far == 0 || far > glow * glow {
                     continue;
-                };
+                }
                 let amount = 1.05 - (far as f32).sqrt() / (glow as f32 + 0.6);
                 if amount > bayer((x + 8) as usize % 8, (y + 8) as usize % 8) {
                     sprite.set((x + glow) as usize, (y + glow) as usize, held);

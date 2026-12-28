@@ -192,7 +192,7 @@ a_first_install_puts_every_file_in_its_place() {
   check "the icon" cmp -s "$root/assets/linux/org.cartouche.app.svg" \
     "$prefix/share/icons/hicolor/scalable/apps/org.cartouche.app.svg"
   # The app updates itself only in a folder that holds these and nothing else.
-  expect "nothing else in the folder" "cartouche cores licenses" "$(ls -A "$lib" | xargs)"
+  expect "nothing else in the folder" "cartouche cores licenses" "$(find "$lib" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort | xargs)"
   check "nothing half made" test -z "$(find "$prefix" -mindepth 1 -name '.*')"
   expect_in "it says the version" "Cartouche 0.1.0-beta.1 is installed" "$out"
   expect_in "it says about the PATH" "$prefix/bin is not in your PATH" "$out"

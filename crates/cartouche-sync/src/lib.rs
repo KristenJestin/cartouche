@@ -2,7 +2,7 @@
 //! timeline, and what the game saves here is sent.
 //!
 //! Nothing is ever erased or replaced, here or there. Reading changes nothing on the server: only
-//! `Source::send_save` writes, and it only adds.
+//! `Source::send_save` and `Source::send_moment` write, and they only add.
 //!
 //! **What leaves**: each save the game made on this device ([`Cause::Saved`]), in order. Not:
 //! - [`Cause::Unfinished`]: it may be half a save ([`Status::unfinished`] counts them), nothing there could say so, and another device
@@ -10,9 +10,20 @@
 //! - [`Cause::Imported`]: all that is known of its time is when the file was brought, so that an old
 //!   save would pass for the newest on every other device. Once the player goes back to it and the
 //!   game saves, that save leaves;
-//! - snapshots: they load in one version of one emulator only;
+//! - snapshots, unless the app says what plays the game ([`Sync::with_moments`]);
 //! - what came from another device: it is there already;
 //! - what was made for another player or another server ([`Sync::sending`]).
+//!
+//! **The snapshots** load in one version of one emulator only, but there they go on from the exact
+//! moment. Those that leave are where the player last left the game, and those they asked for: after
+//! every save, never while the game runs in front of them, and none before the save it goes with. A
+//! snapshot the server refuses changes nothing for the saves.
+//!
+//! Of those that are there, one is offered in place of a save only when its bytes say that it loads
+//! here, and *hold that save*: a snapshot brings the game's memory of that time, so that any other one
+//! would take the player back behind their save. When there is no newer save, it has to hold the one
+//! the game is at, and be later than all that was made here. No other is kept, and most are never
+//! fetched. Should it not open all the same ([`Sync::does_not_open`]), its save is offered.
 //!
 //! **Before the first answer** nothing leaves while the server has a save that can be offered: a
 //! game opened here from nothing may have saved by itself, and would pass for the newest on the
@@ -61,6 +72,8 @@
 //! [`Cause::Imported`]: cartouche_core::Cause::Imported
 
 mod error;
+#[cfg(test)]
+mod moments_tests;
 mod state;
 mod sync;
 #[cfg(test)]

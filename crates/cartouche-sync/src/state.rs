@@ -23,6 +23,45 @@ pub struct State {
     pub again: BTreeSet<SaveId>,
     /// Those that could not be sent yet.
     pub unsent: BTreeMap<SaveId, Failed>,
+    #[serde(default)]
+    pub moments: Moments,
+}
+
+/// The same for the snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Moments {
+    pub there: BTreeMap<SaveKey, Snapshot>,
+    pub sent: BTreeSet<SaveId>,
+    /// Those the server refused.
+    pub unsent: BTreeMap<SaveId, Failed>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub from: String,
+    /// In seconds since 1970.
+    pub made: u64,
+    /// Whether the last list still had it.
+    pub listed: bool,
+    /// The place of the newest entry here when it was first seen with that time.
+    pub after: u64,
+    pub known: Known,
+}
+
+/// What is known of a snapshot of the server.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Known {
+    /// It was not fetched: only one that may be offered is.
+    Nothing,
+    /// It is of no use to this version of this emulator, and why.
+    Useless { why: String, emulator: String },
+    Here {
+        entry: SaveId,
+        /// The sha256 of the save it goes with. `None`: the game had none.
+        save: Option<String>,
+    },
+    /// This device sent it.
+    Ours,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

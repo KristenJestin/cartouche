@@ -6,7 +6,7 @@ use std::io::{self, Cursor, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cartouche_emu::{Emulator, Picture, State};
+use cartouche_emu::{Emulator, Picture, State, System};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
@@ -126,6 +126,19 @@ const HEADER: &str = "entry.txt";
 const RECEIVED: &str = "received.bin";
 /// More than any file that is brought: a damaged entry announces any size.
 const LARGEST_RECEIVED: u64 = 64 << 20;
+
+/// More screens than any console has, and larger ones: a damaged file, or one of a server, announces
+/// any size, and as many as it likes.
+const MOST_SCREENS: usize = 2;
+const LARGEST_SCREEN: u32 = 256;
+
+/// The screens of a console, as its emulator draws them.
+fn screens_of(system: System) -> &'static [(u32, u32)] {
+    match system {
+        System::Gba => &[(240, 160)],
+        System::Ds => &[(256, 192); 2],
+    }
+}
 
 fn file_of(kind: Kind) -> &'static str {
     match kind {
@@ -295,8 +308,10 @@ fn describe<R: Read + Seek>(
     let screens = pairs.iter().filter(|(key, _)| *key == "screen");
     let screens = screens.map(|(_, size)| {
         let (width, height) = size.split_once('x')?;
-        Some((width.parse().ok()?, height.parse().ok()?))
+        let size: (u32, u32) = (width.parse().ok()?, height.parse().ok()?);
+        (size.0.max(size.1) <= LARGEST_SCREEN).then_some(size)
     });
+    let screens: Option<Vec<_>> = screens.take(MOST_SCREENS + 1).collect();
     Ok(Entry {
         id: EntryId::parse(need("id")?).ok_or("its id is not one")?,
         order,
@@ -312,7 +327,9 @@ fn describe<R: Read + Seek>(
         sha256: need("sha256")?.to_owned(),
         size: u64::try_from(parsed("size")?).map_err(|_| "its size is not one")?,
         // An entry whose picture is lost is still an entry.
-        screens: screens.collect::<Option<_>>().unwrap_or_default(),
+        screens: screens
+            .filter(|screens| screens.len() <= MOST_SCREENS)
+            .unwrap_or_default(),
         game: find("game").map(str::to_owned),
         line: find("line").map(str::to_owned),
         path: path.to_owned(),
@@ -320,14 +337,22 @@ fn describe<R: Read + Seek>(
 }
 
 /// The entry of another device in the bytes of its file: what it is, its content and its picture.
-pub(super) fn unpack(file: &[u8], largest: u64) -> Result<(Entry, Vec<u8>, Vec<Picture>), String> {
+/// Nothing is read that is larger than what this console has.
+pub(super) fn unpack(
+    file: &[u8],
+    system: System,
+    largest: u64,
+) -> Result<(Entry, Vec<u8>, Vec<Picture>), String> {
     let mut zip = ZipArchive::new(Cursor::new(file)).map_err(|e| e.to_string())?;
-    let entry = describe(&mut zip, Path::new(""), 0)?;
+    let mut entry = describe(&mut zip, Path::new(""), 0)?;
     if entry.size > largest {
         return Err("it is larger than any snapshot".into());
     }
     let content = entry.content_in(&mut zip)?;
     // Without its picture it is still the same moment.
+    if entry.screens != screens_of(system) {
+        entry.screens.clear();
+    }
     let pictures = entry.picture_in(&mut zip).unwrap_or_default();
     Ok((entry, content, pictures))
 }

@@ -1542,6 +1542,87 @@ fn a_moment_that_cannot_be_loaded_here_is_known_by_its_bytes() {
     }
 }
 
+/// The same file, which says something else of itself, with these pictures.
+fn rewritten(file: &[u8], says: impl Fn(&str) -> String, pictures: &[Vec<u8>]) -> Vec<u8> {
+    let mut from = zip::ZipArchive::new(io::Cursor::new(file)).unwrap();
+    let mut read = |name: &str| {
+        let mut bytes = Vec::new();
+        let mut file = from.by_name(name).unwrap();
+        io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+        bytes
+    };
+    let header = says(&String::from_utf8(read("entry.txt")).unwrap());
+    let state = read("snapshot.state");
+    let names = (1..).map(|n| format!("screen-{n}.rgba"));
+    let parts = [
+        ("entry.txt".to_owned(), header.into_bytes()),
+        ("snapshot.state".to_owned(), state),
+    ];
+    let mut to = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, bytes) in parts.into_iter().chain(names.zip(pictures.iter().cloned())) {
+        to.start_file(name, options).unwrap();
+        to.write_all(&bytes).unwrap();
+    }
+    to.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_moment_only_brings_the_pictures_its_console_has() {
+    let _one = one_at_a_time();
+    let (file, plays, _) = from_elsewhere(&save(5), |_| ());
+    let whole = |width: usize, height: usize| vec![7; width * height * 4];
+    let (screen, gba) = ("screen=256x192\n", "screen=240x160\n");
+    for (system, says, pictures, kept) in [
+        (System::Ds, screen.repeat(2), vec![whole(256, 192); 2], 2),
+        (System::Gba, gba.to_owned(), vec![whole(240, 160)], 1),
+        // More than there are, or of another size.
+        (System::Ds, screen.repeat(3), vec![whole(256, 192); 3], 0),
+        (System::Ds, screen.to_owned(), vec![whole(256, 192)], 0),
+        (System::Ds, gba.repeat(2), vec![whole(240, 160); 2], 0),
+        (System::Gba, screen.repeat(2), vec![whole(256, 192); 2], 0),
+        (
+            System::Ds,
+            "screen=1000x1000\n".repeat(2),
+            vec![whole(1000, 1000); 2],
+            0,
+        ),
+        // More than any number holds.
+        (
+            System::Ds,
+            "screen=4294967295x4294967295\n".into(),
+            vec![whole(1, 1)],
+            0,
+        ),
+        (System::Ds, screen.repeat(2), vec![whole(256, 191); 2], 0),
+    ] {
+        let without = |header: &str| {
+            let lines = header.lines().filter(|line| !line.starts_with("screen="));
+            lines.map(|line| format!("{line}\n")).collect::<String>()
+        };
+        let file = rewritten(&file, |header| without(header) + &says, &pictures);
+        let moment = Moment::read(file, system, &plays).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let timeline = Timeline::open(folder.path(), system).unwrap();
+        let (from, now) = ("a phone".to_owned(), SystemTime::now());
+        timeline.receive_moment(&moment, id(2), from, now).unwrap();
+        assert_eq!(timeline.picture(&id(2)).unwrap().len(), kept, "{says}");
+    }
+}
+
+#[test]
+fn a_moment_larger_than_any_of_its_console_is_refused_before_it_is_read() {
+    let _one = one_at_a_time();
+    let zeros = |system, size: usize| {
+        let (file, plays, _) = from_elsewhere(&save(5), |state| state.data = vec![0; size]);
+        Moment::read(file, system, &plays).err()
+    };
+    let larger = Some("it is larger than any snapshot".to_owned());
+    assert_eq!(zeros(System::Gba, 3 << 20), larger);
+    assert_eq!(zeros(System::Ds, 3 << 20), None);
+    assert_eq!(zeros(System::Ds, 33 << 20), larger);
+}
+
 #[test]
 fn a_save_cut_by_a_kill_between_two_parts_gets_the_entry_of_the_whole() {
     let _one = one_at_a_time();

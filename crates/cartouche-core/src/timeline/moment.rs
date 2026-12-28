@@ -15,8 +15,15 @@ use cartouche_emu::{Emulator, Picture, System, is_of_pinned_format};
 use super::{Cause, Entry, EntryId, Kind, Listed, New, Timeline, entry, lock};
 use crate::Error;
 
-/// More than any state: a file announces any size it likes.
-const LARGEST: u64 = 64 << 20;
+/// More than any state of the console: a file announces any size it likes. One of a DS game takes
+/// 20 MB, of which its save is 8 at most, and one of a GBA game half a megabyte.
+fn largest(system: System) -> u64 {
+    match system {
+        System::Gba => 2 << 20,
+        System::Ds => 32 << 20,
+    }
+}
+
 /// How many of the newest saves are looked for in a snapshot.
 const SAVES: usize = 16;
 
@@ -53,7 +60,7 @@ impl Moment {
                 pictures: Vec::new(),
             });
         }
-        let (entry, data, pictures) = entry::unpack(&file, LARGEST)?;
+        let (entry, data, pictures) = entry::unpack(&file, system, largest(system))?;
         if entry.kind != Kind::Snapshot {
             return Err("it is not a snapshot".into());
         }

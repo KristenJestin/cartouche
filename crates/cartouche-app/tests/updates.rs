@@ -1,19 +1,18 @@
 //! The updates, against a local server that stands for GitHub.
 
-use std::collections::HashMap;
+mod github;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use cartouche_app::library::{self, Console, Game, Library};
-use cartouche_app::update::{Installer, Place, Step, Updates, Version};
+use cartouche_app::update::{Installer, Place, Step, Updates, Version, Way};
 use cartouche_app::{Source, State, app_with, strings};
+use github::{Server, until};
 use rune::{Env, Runtime};
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const APK: &[u8] = b"a whole new version, made up";
@@ -22,83 +21,13 @@ fn version(text: &str) -> Version {
     text.parse().unwrap()
 }
 
-/// Answers what it is told to, and remembers what it was asked, head included.
-#[derive(Clone)]
-struct Server {
-    address: String,
-    pages: Arc<Mutex<HashMap<String, Vec<u8>>>>,
-    asked: Arc<Mutex<Vec<String>>>,
-}
-
 impl Server {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = Self {
-            address: format!("http://{}", listener.local_addr().unwrap()),
-            pages: Arc::default(),
-            asked: Arc::default(),
-        };
-        let shared = server.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = stream.unwrap();
-                let lines = BufReader::new(stream.try_clone().unwrap()).lines();
-                let head: Vec<String> = lines
-                    .map_while(Result::ok)
-                    .take_while(|line| !line.is_empty())
-                    .collect();
-                let path = head[0].split(' ').nth(1).unwrap().to_owned();
-                shared.asked.lock().unwrap().push(head.join("\n"));
-                let page = shared.pages.lock().unwrap().get(&path).cloned();
-                let status = if page.is_some() {
-                    "200 OK"
-                } else {
-                    "404 Not Found"
-                };
-                let body = page.unwrap_or_default();
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(&body);
-            }
-        });
-        server
-    }
-
-    fn serve(&self, path: &str, body: impl Into<Vec<u8>>) {
-        self.pages.lock().unwrap().insert(path.into(), body.into());
-    }
-
     /// Publishes these tags, each with its APK.
-    fn publish(&self, tags: &[&str]) {
-        let sum = format!("{:x}", Sha256::digest(APK));
-        self.publish_with(tags, &format!("\"sha256:{sum}\""));
+    fn publish_apks(&self, tags: &[&str]) {
+        self.publish(tags, ".apk", APK);
         for tag in tags {
             self.serve(&format!("/{tag}.apk"), APK);
         }
-    }
-
-    fn publish_with(&self, tags: &[&str], digest: &str) {
-        let releases: Vec<String> = tags
-            .iter()
-            .map(|tag| {
-                let name = format!("cartouche-{}.apk", tag.trim_start_matches('v'));
-                format!(
-                    r#"{{"tag_name":"{tag}","draft":false,"assets":[{{"name":"{name}","size":{},"digest":{digest},"browser_download_url":"{}/{tag}.apk"}}]}}"#,
-                    APK.len(),
-                    self.address
-                )
-            })
-            .collect();
-        self.serve("/releases", format!("[{}]", releases.join(",")));
-    }
-
-    fn asked(&self, path: &str) -> usize {
-        let asked = self.asked.lock().unwrap();
-        let start = format!("GET {path} ");
-        asked.iter().filter(|head| head.starts_with(&start)).count()
     }
 }
 
@@ -167,14 +96,6 @@ impl Phone {
     }
 }
 
-fn until(what: &str, done: impl Fn() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no {what}");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
 fn reaches(updates: &Updates, step: &Step) {
     until(&format!("{step:?}, but {:?}", updates.step()), || {
         updates.step() == *step
@@ -216,7 +137,7 @@ fn a_newer_beta_is_offered_downloaded_and_handed_to_the_system() {
     let phone = Phone::new();
     phone
         .server
-        .publish(&["v0.1.0-beta.4", "v0.1.0-beta.12", "v0.1.0-beta.5"]);
+        .publish_apks(&["v0.1.0-beta.4", "v0.1.0-beta.12", "v0.1.0-beta.5"]);
     let updates = phone.open("0.1.0-beta.4");
     let newest = version("0.1.0-beta.12");
     reaches(&updates, &Step::Offered(newest));
@@ -236,7 +157,7 @@ fn the_release_of_the_emulators_is_never_offered() {
     let phone = Phone::new();
     phone
         .server
-        .publish(&["cores-1", "vcores-1", "cores-0.9.0"]);
+        .publish_apks(&["cores-1", "vcores-1", "cores-0.9.0"]);
     let updates = phone.open("0.1.0-beta.4");
     phone.looked(1);
     assert_eq!(updates.step(), Step::UpToDate);
@@ -245,7 +166,7 @@ fn the_release_of_the_emulators_is_never_offered() {
 #[test]
 fn a_release_offers_no_beta_until_the_switch_is_on() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.2.0-beta.1", "v0.1.1"]);
+    phone.server.publish_apks(&["v0.2.0-beta.1", "v0.1.1"]);
     let updates = phone.open("0.1.0");
     assert!(!updates.betas());
     reaches(&updates, &Step::Offered(version("0.1.1")));
@@ -267,7 +188,7 @@ fn a_beta_gets_the_next_betas_from_the_first_one() {
 #[test]
 fn a_file_changed_on_the_way_is_never_handed_to_the_system() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     for wrong in [
         &b"a whole new version, by a thief"[..],
         &APK[..10],
@@ -291,7 +212,9 @@ fn a_file_changed_on_the_way_is_never_handed_to_the_system() {
 #[test]
 fn a_release_without_a_sum_is_not_offered() {
     let phone = Phone::new();
-    phone.server.publish_with(&["v0.1.0-beta.5"], "null");
+    phone
+        .server
+        .publish_with(&["v0.1.0-beta.5"], ".apk", APK, "null");
     let updates = phone.open("0.1.0-beta.4");
     phone.looked(1);
     assert_eq!(updates.step(), Step::UpToDate);
@@ -305,7 +228,7 @@ fn without_network_nothing_is_said_and_it_looks_again_at_the_next_launch() {
     thread::sleep(Duration::from_millis(50));
     assert_eq!(updates.step(), Step::UpToDate);
 
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     reaches(
         &phone.open("0.1.0-beta.4"),
         &Step::Offered(version("0.1.0-beta.5")),
@@ -315,7 +238,7 @@ fn without_network_nothing_is_said_and_it_looks_again_at_the_next_launch() {
 #[test]
 fn a_second_launch_does_not_look_again_but_remembers_the_offer() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     phone.open("0.1.0-beta.4");
     phone.looked(1);
 
@@ -331,7 +254,7 @@ fn a_second_launch_does_not_look_again_but_remembers_the_offer() {
 #[test]
 fn the_look_says_nothing_about_the_player() {
     let phone = Phone::new();
-    phone.server.publish(&[]);
+    phone.server.publish_apks(&[]);
     phone.open("0.1.0-beta.4");
     phone.looked(1);
     let head = phone.server.asked.lock().unwrap()[0].to_lowercase();
@@ -352,7 +275,7 @@ fn the_look_says_nothing_about_the_player() {
 #[test]
 fn an_update_waits_for_the_end_of_the_game() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     let next = version("0.1.0-beta.5");
     let updates = phone.open("0.1.0-beta.4");
     updates.set_playing(true);
@@ -380,7 +303,7 @@ fn an_update_waits_for_the_end_of_the_game() {
 #[test]
 fn an_update_refused_is_offered_again_and_not_downloaded_twice() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     let next = version("0.1.0-beta.5");
     let updates = phone.open("0.1.0-beta.4");
     reaches(&updates, &Step::Offered(next));
@@ -401,7 +324,7 @@ fn an_update_refused_is_offered_again_and_not_downloaded_twice() {
 fn a_system_that_cannot_take_the_update_says_so() {
     let mut phone = Phone::new();
     phone.system.broken = true;
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     let updates = phone.open("0.1.0-beta.4");
     reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
     updates.install();
@@ -414,7 +337,7 @@ fn an_update_never_touches_the_files_of_the_player() {
     let games = phone.folder.path().join("files/games");
     fs::create_dir_all(&games).unwrap();
     fs::write(games.join("made-up.save"), "a position").unwrap();
-    phone.server.publish(&["v0.1.0-beta.5"]);
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
     let updates = phone.open("0.1.0-beta.4");
     reaches(&updates, &Step::Offered(version("0.1.0-beta.5")));
     updates.install();
@@ -458,7 +381,7 @@ const PHONE: (f32, f32) = (360.0, 800.0);
 fn the_home_offers_the_update_and_the_switch() {
     for games in [0, 1] {
         let phone = Phone::new();
-        phone.server.publish(&["v0.1.0-beta.12"]);
+        phone.server.publish_apks(&["v0.1.0-beta.12"]);
         let updates = phone.open("0.1.0-beta.4");
         let offered = Step::Offered(version("0.1.0-beta.12"));
         reaches(&updates, &offered);
@@ -494,7 +417,7 @@ fn the_home_offers_the_update_and_the_switch() {
 #[test]
 fn the_offer_leaves_the_buttons_of_the_last_game_free() {
     let phone = Phone::new();
-    phone.server.publish(&["v0.1.0-beta.12"]);
+    phone.server.publish_apks(&["v0.1.0-beta.12"]);
     let updates = phone.open("0.1.0-beta.4");
     reaches(&updates, &Step::Offered(version("0.1.0-beta.12")));
     for window in [PHONE, (PHONE.1, PHONE.0), (1280.0, 800.0)] {
@@ -517,4 +440,156 @@ fn an_app_that_does_not_update_itself_shows_nothing_about_it() {
     let screen = home(None, 1);
     assert_eq!(screen.find("betas"), None);
     assert_eq!(screen.find("update"), None);
+}
+
+/// Stands for a computer: a version that puts itself in place, or that may not.
+#[derive(Clone)]
+struct Computer {
+    way: Way,
+    did: Arc<Mutex<Vec<&'static str>>>,
+    /// Those of an app in which a game starts while the new version is prepared.
+    interrupted: Arc<Mutex<Option<Updates>>>,
+}
+
+impl Computer {
+    fn new(way: Way) -> Self {
+        Self {
+            way,
+            did: Arc::default(),
+            interrupted: Arc::default(),
+        }
+    }
+
+    fn did(&self) -> Vec<&'static str> {
+        self.did.lock().unwrap().clone()
+    }
+}
+
+impl Installer for Computer {
+    fn way(&self) -> Way {
+        self.way
+    }
+
+    fn prepare(&self, _: &Path) -> Result<(), String> {
+        self.did.lock().unwrap().push("prepare");
+        if let Some(updates) = self.interrupted.lock().unwrap().take() {
+            updates.set_playing(true);
+        }
+        Ok(())
+    }
+
+    fn install(&self, _: &Path) -> Result<(), String> {
+        self.did.lock().unwrap().push("install");
+        Ok(())
+    }
+
+    fn restart(&self) {
+        self.did.lock().unwrap().push("restart");
+    }
+}
+
+fn open_on(phone: &Phone, computer: &Computer) -> Updates {
+    let place = Place {
+        memory: phone.memory(),
+        download: phone.download(),
+    };
+    let releases = format!("{}/releases", phone.server.address);
+    let updates = Updates::new(version("0.1.0-beta.4"), releases, place, computer.clone());
+    updates.start();
+    updates
+}
+
+#[test]
+fn on_a_computer_update_then_restart_closes_the_app() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let computer = Computer::new(Way::Itself);
+    let updates = open_on(&phone, &computer);
+    let next = version("0.1.0-beta.5");
+    reaches(&updates, &Step::Offered(next));
+    assert!(!updates.restart(), "there is nothing to restart as");
+
+    let mut screen = home(Some(updates.clone()), 1);
+    assert!(screen.find_by_role("button", strings::UPDATE).is_ok());
+    assert_eq!(phone.server.asked("/v0.1.0-beta.5.apk"), 0);
+    screen.click("update-install");
+    reaches(&updates, &Step::Ready(next));
+    assert_eq!(computer.did(), ["prepare", "install"]);
+    assert!(!phone.download().exists(), "the archive stays");
+    // Neither the switch nor a look offers it again.
+    updates.set_betas(false);
+    phone.looked(2);
+    assert_eq!(updates.step(), Step::Ready(next));
+
+    frames(&mut screen);
+    let restart = screen.find_by_role("button", strings::UPDATE_RESTART);
+    assert!(restart.is_ok(), "it does not say how to use it");
+    screen.click("update-install");
+    assert_eq!(computer.did(), ["prepare", "install", "restart"]);
+    assert_eq!(
+        format!("{:?}", screen.take_shell_request()),
+        "Some(Quit)",
+        "the app stays open"
+    );
+}
+
+#[test]
+fn on_a_computer_nothing_is_put_in_place_during_a_game() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let computer = Computer::new(Way::Itself);
+    let updates = open_on(&phone, &computer);
+    let next = version("0.1.0-beta.5");
+    reaches(&updates, &Step::Offered(next));
+    updates.install();
+    updates.set_playing(true);
+    until("download", || {
+        phone.download().join("cartouche.apk").exists()
+    });
+    thread::sleep(Duration::from_millis(100));
+    assert!(!computer.did().contains(&"install"), "during the game");
+    assert!(!updates.restart(), "it restarts during the game");
+    updates.set_playing(false);
+    reaches(&updates, &Step::Ready(next));
+
+    updates.set_playing(true);
+    assert!(!updates.restart(), "it restarts during the game");
+}
+
+#[test]
+fn a_game_started_while_the_new_version_is_prepared_keeps_it_out_of_its_place() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let computer = Computer::new(Way::Itself);
+    let updates = open_on(&phone, &computer);
+    let next = version("0.1.0-beta.5");
+    reaches(&updates, &Step::Offered(next));
+    *computer.interrupted.lock().unwrap() = Some(updates.clone());
+    updates.install();
+    until("preparation", || computer.did() == ["prepare"]);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(computer.did(), ["prepare"], "put in place during the game");
+    updates.set_playing(false);
+    reaches(&updates, &Step::Ready(next));
+}
+
+#[test]
+fn a_program_that_may_not_replace_itself_opens_the_page_of_the_version() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let computer = Computer::new(Way::Page);
+    let updates = open_on(&phone, &computer);
+    let offered = Step::Offered(version("0.1.0-beta.5"));
+    reaches(&updates, &offered);
+    let mut screen = home(Some(updates.clone()), 1);
+    assert!(screen.find_by_role("button", strings::UPDATE_PAGE).is_ok());
+    screen.click("update-install");
+    assert_eq!(
+        screen.take_url_requests(),
+        ["https://github.com/KristenJestin/cartouche/releases/tag/v0.1.0-beta.5"]
+    );
+    updates.install();
+    assert_eq!(updates.step(), offered);
+    assert_eq!(phone.server.asked("/v0.1.0-beta.5.apk"), 0);
+    assert!(computer.did().is_empty());
 }

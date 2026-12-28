@@ -466,7 +466,7 @@ pub(crate) struct Core {
 }
 
 /// The library of a system's core, named like any library on this system.
-pub(crate) fn library_name(system: System) -> String {
+pub fn library_name(system: System) -> String {
     let core = match system {
         System::Gba => "mgba",
         System::Ds => "melondsds",

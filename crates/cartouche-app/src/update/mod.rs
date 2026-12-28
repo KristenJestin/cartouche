@@ -1,6 +1,5 @@
-//! The updates of the Android app: it looks for a newer version by itself, says so, and installs it
-//! when the player asks. Everything here but the installation itself (`Installer`) is common to the
-//! systems; only Android's starts it, a computer's version is replaced by hand.
+//! The updates of the app: it looks for a newer version by itself, says so, and installs it when the
+//! player asks. Everything here but the installation itself (`Installer`) is common to the systems.
 //!
 //! It writes in two places of its own, `Place`, and never where the games and the saves are.
 
@@ -28,18 +27,58 @@ const CHECK_EVERY: Duration = Duration::from_secs(4 * 60 * 60);
 /// How often an app left open, or without network, wonders whether it is time to look.
 const WONDER_EVERY: Duration = Duration::from_secs(15 * 60);
 
-/// Hands an APK to the system, which asks the player before it installs anything.
+/// A version's page, for the player to read or to download from.
+const PAGE: &str = "https://github.com/KristenJestin/cartouche/releases/tag";
+
+/// How a newer version gets in the place of this one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The system takes the file, asks the player, and stops the app.
+    System,
+    /// The app puts it in its own place, and only has to be started again.
+    Itself,
+    /// The app may not touch its own files: it leads to the version's page.
+    Page,
+}
+
+/// What differs from a system to another. What is not said is Android's.
 pub trait Installer: Send + Sync {
-    /// Returns once the system has the file. `Updates::not_installed` follows if the player
-    /// refuses; when they accept, the system stops the app.
-    fn install(&self, apk: &Path) -> Result<(), String>;
+    /// `Way::System`: hands the file to the system, and returns once it has it.
+    /// `Updates::not_installed` follows if the player refuses; when they accept, the system stops
+    /// the app.
+    /// `Way::Itself`: puts in place what `prepare` made. No game runs, and none starts before it
+    /// returns. When it fails, the version that runs is still whole in its place.
+    fn install(&self, file: &Path) -> Result<(), String>;
+
+    fn way(&self) -> Way {
+        Way::System
+    }
+
+    /// The end of the name of its file in a release, after `cartouche-<version>`.
+    fn suffix(&self) -> &str {
+        ".apk"
+    }
+
+    /// All that can be done before `install` without touching the version that runs. It may be
+    /// asked again for the same file.
+    fn prepare(&self, _file: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Once this app has ended, starts the version that was put in its place.
+    fn restart(&self) {}
+
+    /// Where the emulators of the version that runs are now, if its files were moved.
+    fn emulators(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Where the updates keep what they need.
 pub struct Place {
     /// The file that remembers the switch, the last look and what it found.
     pub memory: PathBuf,
-    /// The folder of the APK, emptied when it is no longer of use.
+    /// The folder of the file downloaded, emptied when it is no longer of use.
     pub download: PathBuf,
 }
 
@@ -52,6 +91,8 @@ pub enum Step {
     Downloading(Version, u8),
     /// The system has it, or is about to: it asks the player.
     Installing(Version),
+    /// In its place: the next start is this version.
+    Ready(Version),
     Failed(Version),
 }
 
@@ -69,7 +110,7 @@ struct State {
     memory: Memory,
     step: Step,
     playing: bool,
-    /// The APK is there, and waits for the end of the game.
+    /// The file is there, and waits for the end of the game.
     ready: bool,
     changed: bool,
     waker: Option<Waker>,
@@ -182,7 +223,7 @@ impl Updates {
             state.memory.betas = Some(betas);
             state.memory.offer = None;
             // What is already on its way goes on: the player asked for it.
-            if !matches!(state.step, Step::Downloading(..) | Step::Installing(_)) {
+            if !is_under_way(&state.step) {
                 self.offer(&mut state);
             }
             self.remember(&state.memory);
@@ -192,8 +233,35 @@ impl Updates {
         thread::spawn(move || updates.look());
     }
 
-    /// The player wants the version offered: downloads it, then hands it to the system.
+    /// How the version offered would get in.
+    pub fn way(&self) -> Way {
+        self.0.installer.way()
+    }
+
+    /// Where the emulators of the version that runs are now, if an update moved them.
+    pub fn emulators(&self) -> Option<PathBuf> {
+        self.0.installer.emulators()
+    }
+
+    /// The page of a version.
+    pub fn page(version: Version) -> String {
+        format!("{PAGE}/v{version}")
+    }
+
+    /// Whether the app has to quit now, to start again as the version put in its place.
+    pub fn restart(&self) -> bool {
+        let is_ready = matches!(self.step(), Step::Ready(_));
+        if is_ready {
+            self.0.installer.restart();
+        }
+        is_ready
+    }
+
+    /// The player wants the version offered: downloads it, then installs it.
     pub fn install(&self) {
+        if self.way() == Way::Page {
+            return;
+        }
         let release = {
             let mut state = self.state();
             if !matches!(state.step, Step::Offered(_) | Step::Failed(_)) {
@@ -258,8 +326,9 @@ impl Updates {
     fn look(&self) {
         let betas = self.betas();
         let shared = &self.0;
-        let found = releases::list(&shared.agent, &shared.releases)
-            .and_then(|list| releases::newest(shared.installed, betas, &list));
+        let found = releases::list(&shared.agent, &shared.releases).and_then(|list| {
+            releases::newest(shared.installed, betas, shared.installer.suffix(), &list)
+        });
         let Ok(found) = found else {
             return;
         };
@@ -270,7 +339,7 @@ impl Updates {
         }
         state.memory.looked = now();
         state.memory.offer = found;
-        if !matches!(state.step, Step::Downloading(..) | Step::Installing(_)) {
+        if !is_under_way(&state.step) {
             self.offer(&mut state);
             self.tell(&mut state);
         }
@@ -284,31 +353,61 @@ impl Updates {
         };
     }
 
-    fn apk(&self) -> PathBuf {
-        self.0.place.download.join("cartouche.apk")
+    fn file(&self) -> PathBuf {
+        let name = format!("cartouche{}", self.0.installer.suffix());
+        self.0.place.download.join(name)
     }
 
     fn fetch(&self, release: &Release) -> Result<(), String> {
-        let apk = self.apk();
+        let file = self.file();
         // Downloaded already, when the player had refused at the last moment.
-        if releases::is_whole(release, &apk) {
+        if releases::is_whole(release, &file) {
             return Ok(());
         }
         fs::create_dir_all(&self.0.place.download).map_err(|error| error.to_string())?;
         let mut shown = 0;
-        releases::download(&self.0.agent, release, &apk, |percent| {
+        releases::download(&self.0.agent, release, &file, |percent| {
             if percent != shown {
                 shown = percent;
                 self.set_step(Step::Downloading(release.version, percent));
             }
-        })
+        })?;
+        // Another copy of the app may have written there at the same time.
+        if releases::is_whole(release, &file) {
+            Ok(())
+        } else {
+            Err("the file changed once it was here".to_owned())
+        }
     }
 
     fn hand_over(&self) {
-        if let Err(error) = self.0.installer.install(&self.apk()) {
-            eprintln!("the update could not be handed to the system: {error}");
+        let done = match self.way() {
+            Way::Itself => self.put_in_place(),
+            _ => self.0.installer.install(&self.file()),
+        };
+        if let Err(error) = done {
+            eprintln!("the update could not be installed: {error}");
             self.not_installed(true);
         }
+    }
+
+    fn put_in_place(&self) -> Result<(), String> {
+        self.0.installer.prepare(&self.file())?;
+        // Held to the end: a game that starts waits, and finds its emulator where it then is.
+        let mut state = self.state();
+        if state.playing {
+            state.ready = true;
+            return Ok(());
+        }
+        let Step::Installing(version) = state.step else {
+            return Ok(());
+        };
+        self.0.installer.install(&self.file())?;
+        state.step = Step::Ready(version);
+        self.tell(&mut state);
+        drop(state);
+        let _ = fs::remove_dir_all(&self.0.place.download);
+        Ok(())
     }
 
     fn set_step(&self, step: Step) {
@@ -335,6 +434,14 @@ impl Updates {
             let _ = fs::rename(&part, file);
         }
     }
+}
+
+/// The player asked for it: neither a look nor the switch takes it back.
+fn is_under_way(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Downloading(..) | Step::Installing(_) | Step::Ready(_)
+    )
 }
 
 fn now() -> u64 {

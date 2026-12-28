@@ -124,7 +124,7 @@ pub struct State {
 
     pub(crate) notice: Option<Cow<'static, str>>,
     notice_until: f64,
-    /// None where the app does not update itself: on a computer, or in a local build.
+    /// None where nothing is said of a newer version: in a local build.
     pub(crate) updates: Option<Updates>,
 
     /// How many times in a row the name of a game was pressed, and when it last was.
@@ -247,15 +247,23 @@ impl State {
     }
 
     pub(crate) fn start_game(&mut self, start: Start, tx: &mut Tx) {
+        if self.machine.is_none() || self.waker.is_none() {
+            return;
+        }
+        // One game at a time: the one before ends first.
+        self.screen = Screen::Home;
+        // Before the game looks for its emulator, which an update may just have moved.
+        self.tell_updates(true);
+        let moved = self.updates.as_ref().and_then(Updates::emulators);
+        if let (Some(machine), Some(cores)) = (&mut self.machine, moved) {
+            machine.folders.cores = cores;
+        }
         let (Some(machine), Some(waker)) = (&self.machine, &self.waker) else {
             return;
         };
-        // One game at a time: the one before ends first.
-        self.screen = Screen::Home;
         let mut play = Play::new(start, machine, waker.clone(), self.recorder.clone());
         play.set_gamepad(self.controls.pads.any());
         self.screen = Screen::Play(Box::new(play));
-        self.tell_updates(true);
         tx.set_keep_awake(true);
         tx.focus_when_shown(play::view::PLAY, false);
     }

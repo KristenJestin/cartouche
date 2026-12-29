@@ -31,7 +31,7 @@ pub(super) struct Other {
 
 /// A card, and what is on it, from the top left of its face.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Card {
+pub(crate) struct Card {
     /// In the window, as long as nothing scrolled, with the base it stands on.
     pub place: Rect,
     pub cut: Cut,
@@ -55,6 +55,60 @@ pub(super) struct Places {
     pub tools: Rect,
     /// The keys, at the bottom of a computer's window.
     pub hints: Option<Rect>,
+}
+
+impl Card {
+    /// One of the grid of all the games: its name is written under its logo.
+    pub(crate) fn named(grid: Grid, width: f32, height: f32) -> Card {
+        const FOOT: f32 = 20.0;
+        let (mut card, wide, high) = cut(grid, Kind::Small, Rect::new(0.0, 0.0, width, height));
+        card.cut.foot = FOOT as u16;
+        card.cut.is_named_below = true;
+        card.cut.sign = [5.0, 17.0, wide - 10.0, high - FOOT - 19.0].map(|side| side as u16);
+        let dot = grid.dot;
+        card.line = Some(line(grid, 4.0 * dot, (wide - 8.0) * dot, high, 5.0 * dot));
+        card
+    }
+}
+
+/// On whole pixels of the screen, and as many whole squares as it holds.
+fn snapped(grid: Grid, place: Rect) -> Rect {
+    Rect::new(
+        grid.snap(place.x),
+        grid.snap(place.y),
+        grid.dots(place.width),
+        grid.dots(place.height),
+    )
+}
+
+/// A card without anything on it yet, and its face in squares.
+fn cut(grid: Grid, kind: Kind, place: Rect) -> (Card, f32, f32) {
+    let place = snapped(grid, place);
+    let dots = |side: f32| (side / grid.dot).round() as u16;
+    let (width, height) = (dots(place.width), dots(place.height) - BASE as u16);
+    let card = Card {
+        place,
+        cut: Cut {
+            kind,
+            width,
+            height,
+            picture: [0; 4],
+            sign: [0; 4],
+            foot: 0,
+            is_named_below: false,
+            dot: (grid.dot * grid.scale).round() as u16,
+        },
+        line: None,
+        buttons: None,
+    };
+    (card, f32::from(width), f32::from(height))
+}
+
+/// A line of words whose capitals end so many points above the bottom of the face.
+fn line(grid: Grid, x: f32, width: f32, high: f32, under: f32) -> Rect {
+    // A capital has ten squares of the sixteen of its line, and three under it.
+    let y = grid.snap(high * grid.dot - under - 13.0 * grid.dot);
+    Rect::new(x, y, width, 16.0 * grid.dot)
 }
 
 /// More games than this, and the home shows the first ones: the others are behind "All games".
@@ -119,7 +173,7 @@ impl Room {
         let rest = Rect::new(x, y, wide, (from + free - y).max(110.0));
         let (mut cards, mut slot) = (Vec::new(), None);
         match others.len() {
-            0 => slot = Some(self.snapped(rest)),
+            0 => slot = Some(snapped(self.grid, rest)),
             1 => {
                 let style = Style {
                     logo: 0.42,
@@ -199,7 +253,7 @@ impl Room {
         let rest = Rect::new(rx, y, rw, end_y - y);
         let (mut cards, mut slot) = (Vec::new(), None);
         match others.len() {
-            0 => slot = Some(self.snapped(rest)),
+            0 => slot = Some(snapped(self.grid, rest)),
             1 => {
                 let style = Style {
                     logo: 0.3,
@@ -284,49 +338,8 @@ impl Room {
         }
     }
 
-    /// On whole pixels of the screen, and as many whole squares as it holds.
-    fn snapped(&self, place: Rect) -> Rect {
-        let grid = self.grid;
-        Rect::new(
-            grid.snap(place.x),
-            grid.snap(place.y),
-            grid.dots(place.width),
-            grid.dots(place.height),
-        )
-    }
-
-    /// A card without anything on it yet, and its face in squares.
-    fn cut(&self, kind: Kind, place: Rect) -> (Card, f32, f32) {
-        let place = self.snapped(place);
-        let dots = |side: f32| (side / self.grid.dot).round() as u16;
-        let (width, height) = (dots(place.width), dots(place.height) - BASE as u16);
-        let card = Card {
-            place,
-            cut: Cut {
-                kind,
-                width,
-                height,
-                picture: [0; 4],
-                sign: [0; 4],
-                foot: 0,
-                dot: (self.grid.dot * self.grid.scale).round() as u16,
-            },
-            line: None,
-            buttons: None,
-        };
-        (card, f32::from(width), f32::from(height))
-    }
-
-    /// A line of words whose capitals end so many points above the bottom of the face.
-    fn line(&self, x: f32, width: f32, high: f32, under: f32) -> Rect {
-        let dot = self.grid.dot;
-        // A capital has ten squares of the sixteen of its line, and three under it.
-        let y = self.grid.snap(high * dot - under - 13.0 * dot);
-        Rect::new(x, y, width, 16.0 * dot)
-    }
-
     fn large(&self, place: Rect, style: &Style) -> Card {
-        let (mut card, wide, high) = self.cut(Kind::Large, place);
+        let (mut card, wide, high) = cut(self.grid, Kind::Large, place);
         let dot = self.grid.dot;
         let whole = |points: f32| (points / dot).round();
         let over = style.buttons.map_or(0.0, |buttons| buttons + 12.0);
@@ -347,7 +360,7 @@ impl Room {
         card.cut.picture = [0.0, 0.0, wide, picture].map(|side| side as u16);
         card.cut.sign = [pad - 2.0, high - words - logo, sign, logo].map(|side| side as u16);
         let (x, inside) = (pad * dot, (wide - 2.0 * pad) * dot);
-        card.line = Some(self.line(x, inside, high, style.foot + over));
+        card.line = Some(line(self.grid, x, inside, high, style.foot + over));
         card.buttons = style.buttons.map(|buttons| {
             let y = self.grid.snap(high * dot - style.foot - buttons);
             Rect::new(x, y, inside, buttons)
@@ -357,7 +370,7 @@ impl Room {
 
     fn side(&self, place: Rect) -> Card {
         const PICTURE: f32 = 0.58;
-        let (mut card, wide, high) = self.cut(Kind::Side, place);
+        let (mut card, wide, high) = cut(self.grid, Kind::Side, place);
         let dot = self.grid.dot;
         let whole = |points: f32| (points / dot).round();
         let picture = (wide * PICTURE / 2.0).round() * 2.0;
@@ -378,17 +391,18 @@ impl Room {
         let y = 18.0 + ((free - logo) / 2.0).floor();
         card.cut.picture = [wide - picture, 0.0, picture, high].map(|side| side as u16);
         card.cut.sign = [pad - 2.0, y, sign, logo].map(|side| side as u16);
-        card.line = has_line.then(|| self.line(pad * dot, (sign - 2.0) * dot, high, 11.0));
+        card.line = has_line.then(|| line(self.grid, pad * dot, (sign - 2.0) * dot, high, 11.0));
         card
     }
 
     fn small(&self, place: Rect) -> Card {
-        let (mut card, wide, high) = self.cut(Kind::Small, place);
+        let (mut card, wide, high) = cut(self.grid, Kind::Small, place);
         let foot = if high >= 84.0 { 21.0 } else { 0.0 };
         card.cut.foot = foot as u16;
         card.cut.sign = [5.0, 17.0, wide - 10.0, high - foot - 23.0].map(|side| side as u16);
         let dot = self.grid.dot;
-        card.line = (foot > 0.0).then(|| self.line(4.0 * dot, (wide - 8.0) * dot, high, 5.0 * dot));
+        card.line =
+            (foot > 0.0).then(|| line(self.grid, 4.0 * dot, (wide - 8.0) * dot, high, 5.0 * dot));
         card
     }
 }

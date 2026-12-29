@@ -12,7 +12,8 @@ use rune::{
     text,
 };
 
-use self::places::{Card, Other, Places, Room};
+pub(crate) use self::places::Card;
+use self::places::{Other, Places, Room};
 use crate::brush::{Brush, Button, lit, pressable};
 use crate::card::Kind;
 use crate::controls::CHANGE_KEYS;
@@ -60,7 +61,7 @@ pub(crate) fn mosaic(s: &State, window: &Window, games: &[Game], now: SystemTime
         inside.push((other(s, rank, &games[rank], card, now), place));
     }
     if let Some(place) = places.free {
-        inside.push((free(&brush, place), place));
+        inside.push((free(&brush, place, place.height > 90.0), place));
     }
     let list = places.list;
     let content = el()
@@ -230,11 +231,21 @@ fn front(s: &State, game: &Game, card: &Card, is_bare: bool, now: SystemTime) ->
         .label(label)
 }
 
-/// The card of another one, which is pressed whole.
+/// The card of another one, on the home.
 fn other(s: &State, rank: usize, game: &Game, card: &Card, now: SystemTime) -> El {
+    pressed_card(s, card_key(rank), game, card, now)
+}
+
+/// A card that is pressed whole, here and in the grid of all the games.
+pub(crate) fn pressed_card(
+    s: &State,
+    key: String,
+    game: &Game,
+    card: &Card,
+    now: SystemTime,
+) -> El {
     let (look, palette) = look(s, game, card);
     let brush = s.brush(palette);
-    let key = card_key(rank);
     let mut said = Said::of(game, now);
     let starting = s.passage.as_ref().and_then(Passage::starting);
     let is_starting = starting.is_some_and(|(is_front, of)| !is_front && of == game.key);
@@ -242,6 +253,9 @@ fn other(s: &State, rank: usize, game: &Game, card: &Card, now: SystemTime) -> E
         said.lines = vec![strings::STARTING.into()];
     }
     let label = said.whole(game);
+    if card.cut.is_named_below && !is_starting {
+        said.lines = vec![game.title.clone()];
+    }
     let pose = brush.pose_of(&key);
     let mut face = face(&brush, game, card, look.as_ref(), &said, false);
     let dot = brush.grid.dot;
@@ -354,7 +368,7 @@ fn face(
         // For a moment, while it is drawn.
         face = face.child(whole(el().key("ground")).fill(colour::rgb(brush.palette.card.tones[1])));
     }
-    if look.is_some_and(|look| !look.is_named) {
+    if !cut.is_named_below && look.is_some_and(|look| !look.is_named) {
         let [x, y, width, height] = cut.sign.map(|dots| f32::from(dots) * dot);
         let lines = (height / (16.0 * dot)).floor().max(1.0) as usize;
         let name = text(&game.title)
@@ -540,8 +554,8 @@ fn tools(brush: &Brush, window: &Window, room: f32) -> El {
         .child(row().gap(TOOL_GAP).child(second).child(third))
 }
 
-/// Where a second game will be.
-fn free(brush: &Brush, place: Rect) -> El {
+/// Where the next game will be. `says_from`: it has the room to say where from.
+pub(crate) fn free(brush: &Brush, place: Rect, says_from: bool) -> El {
     const KEY: &str = "add-card";
     let dot = brush.grid.dot;
     let pose = brush.pose_of(KEY);
@@ -563,7 +577,7 @@ fn free(brush: &Brush, place: Rect) -> El {
         .inert()
         .child(brush.icon(Mark::Add, ink))
         .child(words(strings::ADD_GAME, TEXT))
-        .children((place.height > 90.0).then(|| words(strings::FROM_WHERE, DIM)));
+        .children(says_from.then(|| words(strings::FROM_WHERE, DIM)));
     let what = lit(el().key(KEY), KEY.into())
         .role("button")
         .label(strings::ADD_GAME)

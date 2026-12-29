@@ -867,6 +867,9 @@ fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
             if let Some(open) = open {
                 screen.click(open);
                 frames(&mut screen);
+                // They are after the last game.
+                screen.wheel(window.0 / 2.0, window.1 * 0.7, -100_000.0);
+                frames(&mut screen);
             }
             {
                 for words in [
@@ -895,6 +898,14 @@ fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
             );
             assert!(height >= 44.0, "too low for a finger {at}");
 
+            // From the top of the list, as a player comes to it.
+            let switch_y = screen.find_by_role("switch", strings::GET_THE_BETAS);
+            let is_beside = (switch_y.expect("no switch").rect[1] - y).abs() < 20.0;
+            if open.is_some() {
+                screen.wheel(window.0 / 2.0, window.1 * 0.7, 100_000.0);
+                frames(&mut screen);
+            }
+
             // A gamepad's directions are the same keys: down to its line, then along it.
             let focused = |screen: &mut Runtime<State>, key: Key| {
                 screen.key(KeyEvent::from(key));
@@ -904,9 +915,7 @@ fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
                 focused.and_then(|each| each.key).unwrap_or_default()
             };
             // Beside the switch where both fit on one line, under it elsewhere.
-            let switch = screen.find_by_role("switch", strings::GET_THE_BETAS);
-            let beside = (switch.expect("no switch").rect[1] - y).abs() < 20.0;
-            let along = if beside { Key::Right } else { Key::Down };
+            let along = if is_beside { Key::Right } else { Key::Down };
             let (mut reached, mut last) = (false, String::new());
             for _ in 0..40 {
                 let mut now = focused(&mut screen, Key::Down);

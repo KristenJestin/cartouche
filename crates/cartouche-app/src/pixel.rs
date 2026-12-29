@@ -200,8 +200,6 @@ pub enum Fade {
     Side,
     /// A window of a computer, likewise.
     Wide,
-    /// One of a grid, with its name at the bottom.
-    Tile,
     /// Nothing covers it here: what shows it has its own edges.
     Bare,
 }
@@ -213,7 +211,6 @@ impl Fade {
             Fade::Tall => (0.5, 0.4),
             Fade::Side => (0.68, 0.38),
             Fade::Wide => (0.55, 0.45),
-            Fade::Tile => (0.5, 0.4),
             Fade::Bare => (0.5, 0.5),
         }
     }
@@ -257,8 +254,6 @@ fn ground_at(fade: Fade, x: f32, y: f32) -> f32 {
         Fade::Tall => ramp(0.475, 0.59).max(top(16.0 / 185.0)),
         Fade::Side => beside(1.25, -0.3, 0.2).max(ramp(0.93, 1.0).min(1.0)),
         Fade::Wide => beside(0.95, 0.1, 0.13).max(ramp(0.8, 0.88).min(2.5)),
-        // The lowest 54 of 130.
-        Fade::Tile => (y - 76.0 / 130.0) / (54.0 / 130.0) * 2.3 - 0.15,
         Fade::Bare => -1.0,
     }
 }
@@ -356,7 +351,6 @@ fn place(fade: Fade, art: (usize, usize), width: usize, height: usize) -> [i32; 
     // And up to where the image has to go, whatever its size.
     let bottom = match fade {
         Fade::Tall => 0.6,
-        Fade::Tile => 0.95,
         Fade::Side | Fade::Wide | Fade::Bare => 1.0,
     };
     let top = (y * height - h / 2.0).max(bottom * height - h).min(0.0);
@@ -379,7 +373,6 @@ fn letter_art(letter: char, fade: Fade, width: usize, height: usize, palette: &P
         Fade::Tall => ((w * 1.02).min(h * 0.48), 0.5, 0.3),
         Fade::Side => ((h * 0.85).min(w * 0.6), 0.7, 0.38),
         Fade::Wide => ((h * 0.8).min(w * 0.6), 0.62, 0.36),
-        Fade::Tile => (h * 0.74, 0.5, 0.36),
         Fade::Bare => ((h * 0.9).min(w * 0.9), 0.5, 0.48),
     };
     let on = letter_mask(letter, size, w * x, h * y, width, height);
@@ -642,7 +635,7 @@ mod tests {
         assert_eq!(first_letter("!"), '!');
         let palette = Palette::named("Moss Harbour");
         let colours = palette.letter();
-        for fade in [Fade::Tall, Fade::Side, Fade::Wide, Fade::Tile, Fade::Bare] {
+        for fade in [Fade::Tall, Fade::Side, Fade::Wide, Fade::Bare] {
             let art = letter_art('M', fade, 120, 110, &palette);
             let count = |colour| art.pixels.iter().filter(|p| **p == colour).count();
             assert!(count(colours.light) > 100, "{fade:?}");

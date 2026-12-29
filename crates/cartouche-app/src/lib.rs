@@ -2,6 +2,7 @@
 
 mod accounts;
 mod add;
+mod all_games;
 mod brush;
 mod card;
 mod controls;

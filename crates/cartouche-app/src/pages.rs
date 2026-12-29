@@ -1,24 +1,18 @@
-//! The home when it has no game, the grid of all the games, and what is said over them.
+//! The home when it has no game, and what is said over it and the other screens.
 
-use std::rc::Rc;
 use std::time::SystemTime;
 
-use cartouche_library::{Error, Key};
-use rune::{
-    Color, El, FocusGroupAxis, ImageFilter, PixelsWrap, ScrollPos, ScrollSpec, Tx, col, el, row,
-    text, text_input,
-};
+use cartouche_library::Error;
+use rune::{Color, El, ImageFilter, PixelsWrap, Tx, col, el, row, text};
 
 use crate::brush::{Brush, Button};
 use crate::controls::CHANGE_KEYS;
 use crate::games::Server;
-use crate::home::{CLOSE_ALL, RESULTS, SEARCH_FIELD, State};
+use crate::home::State;
 use crate::layout::{Layout, Shape};
-use crate::library::{Library, Place};
-use crate::looks::{Look, Looks, Room, Subject, Wanted};
+use crate::looks::{Look, Room, Subject, Wanted};
 use crate::mosaic::mosaic;
-use crate::palette::{DIM, Palette, Rgb, SlabColours, TEXT, WARNING};
-use crate::passage::Passage;
+use crate::palette::{DIM, Palette, Rgb, TEXT, WARNING};
 use crate::pixel::Frame;
 use crate::sprites::Mark;
 use crate::strings;
@@ -164,12 +158,6 @@ pub(crate) fn all_button(key: &str) -> Button {
     Button::new(key, Mark::Grid, strings::ALL_GAMES, State::open_all)
 }
 
-/// Its icon alone, as large as a finger needs.
-fn square(brush: &Brush, button: Button) -> El {
-    let side = brush.grid.dots(size::TOUCH);
-    brush.button(button.alone(), (side, side), (0.0, 0.0))
-}
-
 /// As wide as its words.
 fn small(brush: &Brush, button: Button) -> El {
     let size = (brush.needs(&button), brush.grid.dots(size::TOUCH));
@@ -238,235 +226,6 @@ pub(crate) fn edged(window: &Window, fill: Color) -> El {
     row()
         .child(part("across", 0.0, notch))
         .child(part("down", notch, 0.0))
-}
-
-/// Every game of `shown`, line after line.
-pub(crate) fn grid(s: &State, library: &Rc<Library>, shown: Rc<Vec<usize>>, window: &Window) -> El {
-    let grid = window.layout.grid;
-    let tiles = Tiles {
-        library: library.clone(),
-        looks: s.looks.clone(),
-        layout: window.layout,
-        starting: match s.passage.as_ref().and_then(Passage::starting) {
-            Some((false, key)) => key,
-            _ => None,
-        },
-    };
-    let (named, games) = (library.clone(), shown.clone());
-    col()
-        .key("grid")
-        .w_full()
-        .pl(window.safe[3])
-        .pr(window.safe[1])
-        .gap(size::TILE_GAP)
-        // Left and right go from game to game; up and down, which the group leaves to the root of
-        // the view, to what is on that side.
-        .focus_group()
-        .focus_group_axis(FocusGroupAxis::Horizontal)
-        .focus_group_wrap(false)
-        .virtual_grid(
-            shown.len(),
-            (grid.width, grid.height),
-            move |_: &State, i| named.games()[games[i]].name_in_list(games[i]).into(),
-            move |s: &State, i| tiles.tile(s, shown[i]),
-        )
-        .virtual_grid_cols(grid.columns)
-}
-
-/// What draws a game of a grid, wherever it is.
-struct Tiles {
-    library: Rc<Library>,
-    looks: Option<Rc<Looks>>,
-    layout: Layout,
-    /// The one that takes its time to start.
-    starting: Option<Key>,
-}
-
-/// In a corner of a tile.
-fn said(brush: &Brush, mark: Option<Mark>, words: String) -> El {
-    let palette = brush.palette;
-    row()
-        .key("badge")
-        .pin(None, Some(0.0), Some(0.0), None)
-        .px(7.0)
-        .py(2.0)
-        .gap(6.0)
-        .items_center()
-        .fill(colour::rgb(palette.ground))
-        .children(mark.map(|mark| brush.icon(mark, palette.ink)))
-        .child(text(words).font(brush.words()).color(colour::words()))
-}
-
-impl Tiles {
-    fn tile(&self, s: &State, index: usize) -> El {
-        let game = &self.library.games()[index];
-        let (width, height) = (self.layout.grid.width, self.layout.grid.height);
-        let (frame, unit) = self.layout.tile();
-        let subject = Subject::of(game).without_logo();
-        let wanted = Wanted {
-            game: subject.clone(),
-            room: Room::Frame(frame),
-        };
-        let look = self.looks.as_ref().and_then(|looks| looks.get(&wanted));
-        let palette = look
-            .as_ref()
-            .map_or_else(|| subject.first_palette(), |look| look.palette);
-        let brush = s.brush(palette);
-        let mut label = game.title.clone();
-        let mut badge = None;
-        if let Place::Elsewhere {
-            done,
-            total,
-            downloading,
-        } = game.place
-        {
-            let percent = percent(done, total);
-            let state = if done > 0 || downloading {
-                strings::percent(percent)
-            } else {
-                strings::megabytes(total)
-            };
-            label = if downloading {
-                strings::downloading(&game.title, &state)
-            } else {
-                strings::not_here(&game.title, &state)
-            };
-            let mark = if downloading { Mark::Stop } else { Mark::Get };
-            badge = Some(said(&brush, Some(mark), state));
-        }
-        if self.starting.is_some_and(|key| Some(key) == game.key) {
-            label = format!("{}, {}", game.title, strings::STARTING);
-            badge = Some(said(&brush, None, strings::STARTING.into()));
-        }
-        let library = self.library.clone();
-        el().size(width, height)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            // Inside: beside it are the others.
-            .focus_ring(4.0, -4.0, colour::words())
-            .fill(colour::rgb(palette.ground))
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.press_game(&library.games()[index], tx);
-            })
-            .children(look.as_ref().map(|look| image(look, frame, unit)))
-            .children(badge)
-            .child(
-                text(&game.title)
-                    .key("name")
-                    .pin(Some(8.0), None, Some(4.0), Some(7.0))
-                    .font(type_::name(19.0, self.layout.scale))
-                    .color(colour::words())
-                    .max_lines(3),
-            )
-    }
-}
-
-/// Every game, and the field that finds one.
-pub(crate) fn all(s: &State, window: &Window) -> El {
-    let palette = Palette::house();
-    let brush = s.brush(palette);
-    let (width, height) = window.layout.window;
-    let [top, right, _, left] = window.safe;
-    let edge = if window.is_wide() { 28.0 } else { 8.0 };
-    let bar = row()
-        .key("bar")
-        .w_full()
-        .pt(top + 6.0)
-        .pl(left + edge)
-        .pr(right + edge)
-        .gap(10.0)
-        .items_center()
-        .child(square(
-            &brush,
-            Button::new(CLOSE_ALL, Mark::Back, strings::BACK, State::close),
-        ))
-        .child(
-            text(strings::ALL_GAMES)
-                .key("all-title")
-                .ml(8.0)
-                .grow(1.0)
-                .font(rune::tok::TextStyle {
-                    line_height: 44.0,
-                    ..type_::title(window.layout.scale)
-                })
-                .color(colour::words()),
-        )
-        .child(square(&brush, keys_button(CHANGE_KEYS)))
-        .child(square(&brush, add_button("add")));
-    let field = edged(window, colour::rgb(SlabColours::neutral().base))
-        .w((width - left - right - 32.0).min(560.0))
-        .h(52.0)
-        .ml(left + if window.is_wide() { 36.0 } else { 16.0 })
-        .mt(8.0)
-        .mb(16.0)
-        .px(14.0)
-        .gap(10.0)
-        .items_center()
-        .child(brush.icon(Mark::Search, TEXT))
-        .child(
-            text_input(&s.query, brush.words())
-                .key(SEARCH_FIELD)
-                .label(strings::SEARCH)
-                .grow(1.0)
-                .color(colour::words())
-                .placeholder(strings::SEARCH_HINT, colour::words_dim())
-                .on_edit(|s: &mut State| &mut s.query)
-                // The results are already there: Return only puts the keyboard away.
-                .on_submit(|_: &mut State, tx: &mut Tx| tx.blur()),
-        );
-    let screen = col()
-        .key("search-screen")
-        .absolute(0.0, 0.0)
-        .size(width, height)
-        .fill(colour::rgb(palette.ground))
-        .transition(motion::fade())
-        // Android's back is Escape too.
-        .on_escape(|s: &mut State, tx: &mut Tx| s.close(tx))
-        .child(brush.slate((width, height)))
-        .child(bar)
-        .child(field)
-        // Here, and not at the end of the list, where nobody finds it on a phone.
-        .children(s.updates.as_ref().map(|u| {
-            let indent = if window.is_wide() { 36.0 } else { 16.0 };
-            about_updates(u, &brush, width - left - right - 2.0 * indent)
-                .ml(left + indent)
-                .mb(12.0)
-        }));
-    let Some(library) = &s.library else {
-        return screen;
-    };
-    if s.found.is_empty() {
-        let words = match s.query.text.trim() {
-            "" => strings::EMPTY_TITLE.into(),
-            query => strings::no_match(query),
-        };
-        return screen.child(
-            text(words)
-                .key("no-match")
-                .ml(left + if window.is_wide() { 36.0 } else { 16.0 })
-                .font(brush.words())
-                .color(colour::words_dim())
-                .transition(motion::fade()),
-        );
-    }
-    screen.child(
-        col()
-            .key(RESULTS)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .on_scroll_offset_state(|s: &mut State, at: ScrollPos, tx: &mut Tx| {
-                s.results_scrolled(at, tx);
-            })
-            .child(col().w_full().pb(window.bottom).child(grid(
-                s,
-                library,
-                s.found.clone(),
-                window,
-            ))),
-    )
 }
 
 /// What takes the whole home when there is no game to show.
@@ -555,7 +314,11 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
                 .flex_wrap()
                 .items_start()
                 .child(small(&brush, keys_button(CHANGE_KEYS)))
-                .children(s.updates.as_ref().map(|u| about_updates(u, &brush, room))),
+                .children(
+                    s.updates
+                        .as_ref()
+                        .map(|u| about_updates(u, &brush, room, false)),
+                ),
         );
     el().key(said.key)
         .absolute(0.0, 0.0)
@@ -565,7 +328,13 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
 }
 
 /// The switch of the betas, the look the player asks for, and the version that runs.
-fn about_updates(updates: &Updates, brush: &Brush, room: f32) -> El {
+/// `version_first`: at the end of a list, what a press answers stays over the button, and is seen.
+pub(crate) fn about_updates(
+    updates: &Updates,
+    brush: &Brush,
+    room: f32,
+    version_first: bool,
+) -> El {
     let answer = updates.check().map(|check| match check {
         Check::Looking => strings::CHECK_LOOKING.to_owned(),
         Check::Latest => strings::CHECK_LATEST.to_owned(),
@@ -584,6 +353,11 @@ fn about_updates(updates: &Updates, brush: &Brush, room: f32) -> El {
         text(words).key(key).font(brush.words()).color(color).wrap()
     };
     let version = strings::version(updates.installed());
+    let version = col()
+        .child(said("version", version, colour::words_dim()))
+        .children(answer.map(|words| said("check-answer", words, colour::words())));
+    let mut parts = vec![switch(updates, brush), small(brush, check)];
+    parts.insert(if version_first { 0 } else { parts.len() }, version);
     // On one line where there is room: a phone on its side has little height.
     row()
         // Its width is known: what wraps takes its height with it.
@@ -591,13 +365,7 @@ fn about_updates(updates: &Updates, brush: &Brush, room: f32) -> El {
         .gaps(6.0, 24.0)
         .flex_wrap()
         .items_center()
-        .child(switch(updates, brush))
-        .child(small(brush, check))
-        .child(
-            col()
-                .child(said("version", version, colour::words_dim()))
-                .children(answer.map(|words| said("check-answer", words, colour::words()))),
-        )
+        .children(parts)
 }
 
 fn switch(updates: &Updates, brush: &Brush) -> El {

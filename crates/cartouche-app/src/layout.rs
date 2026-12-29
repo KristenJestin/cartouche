@@ -2,7 +2,7 @@
 //! here draws.
 
 use crate::pixel::{Fade, Frame};
-use crate::theme::size;
+use crate::theme::type_;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
@@ -29,24 +29,34 @@ pub struct Grid {
     /// Of a tile. A whole number of the screen's pixels.
     pub width: f32,
     pub height: f32,
+    /// Between two of them, across and down.
+    pub gap: f32,
 }
 
 impl Grid {
-    /// As many tiles of at least `smallest` as `width` holds, enlarged to fill it.
-    fn new(width: f32, smallest: f32, scale: f32) -> Self {
-        let gap = size::TILE_GAP;
-        let columns = ((width + gap) / (smallest + gap)).floor().max(1.0);
-        let tile = (width - (columns - 1.0) * gap) / columns;
+    /// As many cards as `width` holds, at least two, enlarged to fill it: one size for all, in
+    /// whole squares of their words.
+    fn new(width: f32, shape: Shape, scale: f32) -> Self {
+        const NARROWEST: f32 = 95.0;
+        let dot = type_::dot(scale) / scale;
+        let (gap, height) = match shape {
+            Shape::Portrait => (11.0, 108.0),
+            Shape::Landscape => (12.0, 96.0),
+            Shape::Wide => (12.0, 134.0),
+        };
+        let whole = |side: f32| (side / dot + 0.01).floor() * dot;
+        let columns = ((width + gap) / (NARROWEST * dot + gap)).floor().max(2.0);
         Grid {
             columns: columns as usize,
-            width: (tile * scale).floor() / scale,
-            height: (tile * size::TILE_RATIO * scale).round() / scale,
+            width: whole((width - (columns - 1.0) * gap) / columns),
+            height: whole(height),
+            gap,
         }
     }
 
     /// From the top of a line to the top of the next.
     pub fn line(self) -> f32 {
-        self.height + size::TILE_GAP
+        self.height + self.gap
     }
 }
 
@@ -61,13 +71,18 @@ impl Layout {
         } else {
             Shape::Portrait
         };
-        let smallest = if shape == Shape::Wide { 160.0 } else { 112.0 };
+        let grid = Grid::new(width - sides - 2.0 * margin(shape, width), shape, scale);
         Layout {
             shape,
             window,
             scale,
-            grid: Grid::new(width - sides, smallest, scale),
+            grid,
         }
+    }
+
+    /// Beside the grid of the games, and what is over it.
+    pub fn margin(&self) -> f32 {
+        margin(self.shape, self.window.0)
     }
 
     /// The screen's pixels to a side of what is shown large.
@@ -122,20 +137,13 @@ impl Layout {
         };
         (frame, unit / self.scale)
     }
+}
 
-    /// One of the grid, likewise.
-    pub fn tile(&self) -> (Frame, f32) {
-        // On a computer's screen a cover at one pixel to one is no longer drawn in pixels.
-        let unit = self.scale.round().max(2.0);
-        let units = |side: f32| (self.pixels(side) / unit).ceil() as u16;
-        let frame = Frame {
-            width: units(self.grid.width),
-            height: units(self.grid.height),
-            pixel: 1,
-            dot: if self.shape == Shape::Wide { 2 } else { 3 },
-            fade: Fade::Tile,
-        };
-        (frame, unit / self.scale)
+fn margin(shape: Shape, width: f32) -> f32 {
+    match shape {
+        Shape::Portrait => 14.0,
+        Shape::Landscape if width < 700.0 => 14.0,
+        _ => 28.0,
     }
 }
 
@@ -182,18 +190,29 @@ mod tests {
     }
 
     #[test]
-    fn a_grid_fills_the_width_with_whole_pixels() {
+    fn the_grid_fills_the_width_with_cards_of_one_size_in_whole_squares() {
         for width in [360.0, 393.0, 411.0, 752.0, 1280.0, 1920.0] {
             for scale in [1.0, 1.25, 2.625, 3.0] {
-                let grid = Grid::new(width, 112.0, scale);
-                let used = grid.columns as f32 * (grid.width + size::TILE_GAP) - size::TILE_GAP;
-                assert!(used <= width + 0.01, "{width} at {scale}");
-                assert!((width - used) * scale <= grid.columns as f32 + 0.1);
-                assert!(grid.width >= 112.0 - 1.0);
-                assert!(((grid.width * scale).round() - grid.width * scale).abs() < 0.01);
+                let layout = Layout::new((width, 800.0), 0.0, scale);
+                let grid = layout.grid;
+                let free = width - 2.0 * layout.margin();
+                let used = grid.columns as f32 * (grid.width + grid.gap) - grid.gap;
+                let square = type_::dot(scale) / scale;
+                assert!(
+                    grid.columns >= 2 && used <= free + 0.01,
+                    "{width} at {scale}"
+                );
+                assert!(free - used <= grid.columns as f32 * square + 0.01);
+                for side in [grid.width, grid.height] {
+                    let squares = side / square;
+                    assert!((squares - squares.round()).abs() < 0.01, "{side}");
+                }
             }
         }
-        assert_eq!(Grid::new(360.0, 112.0, 3.0).columns, 3);
+        // Those of the mock-up.
+        let columns = |window, scale| Layout::new(window, 0.0, scale).grid.columns;
+        assert_eq!(columns(PORTRAIT, 3.0), 2);
+        assert_eq!(columns(LANDSCAPE, 3.0), 5);
     }
 
     #[test]
@@ -208,10 +227,11 @@ mod tests {
         ];
         for (window, scale) in windows {
             let layout = Layout::new(window, 0.0, scale);
-            let (tile, tile_unit) = layout.tile();
+            let part = (window.0 / 2.0, window.1 / 3.0);
+            let (small, small_unit) = layout.part(part);
             for (frame, unit, (width, height)) in [
                 (layout.page(), layout.cell(), window),
-                (tile, tile_unit, (layout.grid.width, layout.grid.height)),
+                (small, small_unit, part),
             ] {
                 let pixels = unit * scale;
                 assert!((pixels - pixels.round()).abs() < 0.001, "{pixels}");
@@ -236,7 +256,7 @@ mod tests {
             }
         }
         let grid = layouts[0].grid;
-        assert_eq!(Place::at(grid.line() * 20.0, grid).first, 60);
+        assert_eq!(Place::at(grid.line() * 20.0, grid).first, 20 * grid.columns);
         assert_eq!(Place::at(0.0, grid).y(grid), 0.0);
     }
 }

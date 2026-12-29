@@ -76,6 +76,16 @@ impl SlabColours {
             ink: [255; 3],
         }
     }
+
+    /// Of the one that is chosen among a few: light, its words dark.
+    pub fn chosen() -> SlabColours {
+        SlabColours {
+            light: [255; 3],
+            face: oklch(0.92, 0.012, SLATE_HUE),
+            base: oklch(0.72, 0.03, SLATE_HUE),
+            ink: oklch(0.2, 0.03, SLATE_HUE),
+        }
+    }
 }
 
 /// The ground outside a game, from its darkest: nearly black, neutral, the same for every game.

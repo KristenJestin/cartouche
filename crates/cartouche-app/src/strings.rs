@@ -27,6 +27,22 @@ pub const ALL_GAMES: &str = "All games";
 pub const ADD: &str = "Add";
 pub const EARLIER_SAVES: &str = "Earlier saves";
 pub const SEARCH: &str = "Search";
+pub const CLEAR_SEARCH: &str = "Clear the search";
+/// The filter that keeps every console.
+pub const EVERY_CONSOLE: &str = "All";
+/// A filter, with how many games it keeps.
+pub fn filter(name: &str, count: usize) -> String {
+    format!("{name} {count}")
+}
+/// The same, for a screen reader.
+pub fn filter_said(name: &str, count: usize) -> String {
+    let games = if count == 1 { "game" } else { "games" };
+    format!("{name}, {count} {games}")
+}
+/// The filter shows nothing.
+pub fn none_of(console: &str) -> String {
+    format!("No {console} game")
+}
 pub const SEARCH_HINT: &str = "Search your games";
 pub const ADD_GAME: &str = "Add a game";
 pub const FROM_WHERE: &str = "From this device or your server";
@@ -320,6 +336,10 @@ pub fn keyboard_key(code: &str) -> String {
 
 pub fn no_match(query: &str) -> String {
     format!("No game called “{query}”")
+}
+/// The same with a filter.
+pub fn no_match_of(console: &str, query: &str) -> String {
+    format!("No {console} game called “{query}”")
 }
 
 /// When a game was left: "Last night, 22:44".

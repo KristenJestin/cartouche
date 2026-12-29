@@ -95,9 +95,6 @@ pub(crate) mod type_ {
 
 /// Points. What a finger touches is at least `TOUCH` on both sides.
 pub(crate) mod size {
-    /// Between two tiles of the grid, and the height of one over its width.
-    pub(crate) const TILE_GAP: f32 = 3.0;
-    pub(crate) const TILE_RATIO: f32 = 1.1;
     /// What a corner of a button lacks on both sides.
     pub(crate) const NOTCH: f32 = 4.0;
 

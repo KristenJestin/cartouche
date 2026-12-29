@@ -22,7 +22,7 @@ use crate::curtain::{Curtain, Door};
 use crate::games::Games;
 use crate::invented;
 use crate::layout::{Layout, Place, Shape};
-use crate::library::{Game, Library, Place as Kept};
+use crate::library::{Console, Game, Library, Place as Kept};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
 use crate::mosaic::{self, BAND, CARD, RESUME};
@@ -131,6 +131,10 @@ pub struct State {
 
     pub(crate) query: TextEdit,
     pub(crate) found: Rc<Vec<usize>>,
+    /// The only console whose games are found. `None`: both.
+    pub(crate) filter: Option<Console>,
+    /// All games was the screen at the last image.
+    was_all: bool,
     searched: String,
 
     /// Of the player's server, as they type it.
@@ -229,6 +233,8 @@ impl State {
             placed_results: Placed::default(),
             query: TextEdit::new(""),
             found: Rc::default(),
+            filter: None,
+            was_all: false,
             searched: String::new(),
             notice: None,
             notice_until: 0.0,
@@ -576,6 +582,7 @@ impl State {
             tx.scroll_to_y(RESULTS, 0.0);
             changed = true;
         }
+        self.keep_the_place_in_all(tx);
         changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
         if let (Screen::Play(play), Some(waker)) = (&mut self.screen, &self.waker) {
@@ -585,6 +592,22 @@ impl State {
         changed |= self.poll_curtain(now, tx);
         changed |= self.poll_saves(tx);
         changed | self.poll_measure(now, tx)
+    }
+
+    /// Back from another screen, as the page of a game, the grid is where it was left.
+    fn keep_the_place_in_all(&mut self, tx: &mut Tx) {
+        let is_all = matches!(self.screen, Screen::Search);
+        if is_all
+            && !std::mem::replace(&mut self.was_all, true)
+            && let Some(layout) = self.layout.get()
+        {
+            let y = self.placed_results.place.y(layout.grid);
+            if y > 0.0 {
+                self.placed_results.putting = true;
+                tx.scroll_to_y(RESULTS, y);
+            }
+        }
+        self.was_all = is_all;
     }
 
     fn poll_looks(&self, now: f64, tx: &mut Tx) -> bool {
@@ -839,6 +862,7 @@ impl State {
         if !self.is_leaving(&Screen::Search) {
             self.query = TextEdit::new("");
             self.searched.clear();
+            self.filter = None;
             self.placed_results = Placed::default();
             self.search();
         }
@@ -858,8 +882,25 @@ impl State {
 
     fn search(&mut self) {
         if let Some(library) = &self.library {
-            self.found = Rc::new(library.search(&self.searched));
+            let mut found = library.search(&self.searched);
+            if let Some(console) = self.filter {
+                found.retain(|i| library.games()[*i].console == console);
+            }
+            self.found = Rc::new(found);
         }
+    }
+
+    pub(crate) fn filter_games(&mut self, console: Option<Console>, tx: &mut Tx) {
+        self.filter = console;
+        self.search();
+        self.placed_results = Placed::default();
+        tx.scroll_to_y(RESULTS, 0.0);
+    }
+
+    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
+        self.query = TextEdit::new("");
+        // Not the field: a phone's keyboard would open by itself.
+        tx.focus_when_shown(CLOSE_ALL, tx.by_keys() || self.controls.by_pad);
     }
 
     pub(crate) fn close(&mut self, tx: &mut Tx) {

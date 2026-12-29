@@ -17,11 +17,11 @@ use rune::{ImageCache, ImageLimits, Waker, raster_rgba_contain};
 use crate::card::{self, Cut, Has, Kind};
 use crate::library::Game;
 use crate::palette::{Palette, Rgb};
-use crate::pixel::{Art, Fade, Frame, Image, compose, first_letter};
+use crate::pixel::{Art, Frame, Image, compose, first_letter};
 use crate::play::Lent;
 use crate::sprites::Sprite;
 
-/// What they may take in memory: more than two hundred tiles of a phone, which weigh little.
+/// What they may take in memory: more than two hundred cards of the grid on a phone, which weigh little.
 pub const MOST_BYTES: usize = 16 << 20;
 /// Sent to the graphics card per image shown.
 const SENT_PER_FRAME: usize = 2;
@@ -73,11 +73,6 @@ impl Subject {
             picture: None,
             ..self
         }
-    }
-
-    /// With its name alone, where that is written.
-    pub fn without_logo(self) -> Subject {
-        Subject { logo: None, ..self }
     }
 
     /// Its logo comes after it: until it is drawn the name stays.
@@ -445,8 +440,7 @@ fn make(shared: &Shared, waker: &Waker) {
 
 fn framed(game: &Subject, frame: Frame) -> Made {
     let (image, palette) = if game.is_game {
-        // A tile is the cover of the game; anything else, where the player left it.
-        let seen = see(game, frame.fade != Fade::Tile);
+        let seen = see(game, true);
         let image = match (seen.picture, seen.cover) {
             (Some(art), _) => Image::Picture(art),
             (None, Some(art)) => Image::Cover(art),
@@ -570,7 +564,7 @@ mod tests {
         let looks = Looks::new(Arc::new(|| {}));
         let wanted = Wanted {
             game: Subject::default(),
-            room: Room::Frame(Layout::new((360.0, 800.0), 0.0, 3.0).tile().0),
+            room: Room::Frame(Layout::new((360.0, 800.0), 0.0, 3.0).part((120.0, 130.0)).0),
         };
         let deliver = || {
             let made = Made {
@@ -626,11 +620,18 @@ mod tests {
                     picture: [0, 0, 200, 90],
                     sign: [9, 60, 150, 50],
                     foot: 0,
+                    is_named_below: false,
                     dot: 2,
                 }),
             };
             let looks = Looks::new(Arc::new(|| {}));
-            let (named, drawn) = (card(with.clone().without_logo()), card(with.clone()));
+            let (named, drawn) = (
+                card(Subject {
+                    logo: None,
+                    ..with.clone()
+                }),
+                card(with.clone()),
+            );
             let before = shown(&looks, &named);
             // Until the logo is drawn, the card stays as it was.
             let meanwhile = looks.get(&drawn).expect("the card with its name");

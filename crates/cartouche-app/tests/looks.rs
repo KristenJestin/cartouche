@@ -33,9 +33,11 @@ fn tile(name: &str, cover: Option<&Path>) -> Wanted {
         picture: None,
         place: Place::OnDevice(None),
     };
+    // About as large as a card of the grid.
+    let part = Layout::new(PHONE, 0.0, SCALE).part((160.0, 108.0));
     Wanted {
         game: Subject::of(&game),
-        room: Room::Frame(Layout::new(PHONE, 0.0, SCALE).tile().0),
+        room: Room::Frame(part.0),
     }
 }
 

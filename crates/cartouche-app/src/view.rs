@@ -2,10 +2,12 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use rune::{Cx, El, FileHandle, ScrollPos, ScrollSpec, Tx, col, row, text};
 
 use crate::add::{self, EXTENSIONS};
+use crate::all_games;
 use crate::brush::{Button, HIGH};
 use crate::curtain::{Curtain, WAVE};
 use crate::home::{MEASURED, Measure, Screen, State};
@@ -88,7 +90,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }));
         }
         Screen::Search => {
-            let all = pages::all(s, &window).hidden(s.is_covered());
+            let all = all_games::all(s, &window, cx.wall_time()).hidden(s.is_covered());
             root = root.child(match curtain {
                 Some(curtain) => curtain.over(all),
                 None => all,
@@ -100,14 +102,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Measure(measure) => {
             root = root
                 .child(s.brush(Palette::house()).slate((width, height)))
-                .child(measured(s, measure, &window));
+                .child(measured(s, measure, &window, cx.wall_time()));
         }
         Screen::Play(play) => {
             root = root.child(play::view::play(s, play, &window, passage).hidden(s.is_covered()))
         }
     }
     if let (Some(curtain), Some(Screen::Search)) = (curtain, left) {
-        root = root.child(curtain.over(pages::all(s, &window)));
+        root = root.child(curtain.over(all_games::all(s, &window, cx.wall_time())));
     }
     if let Some(screen) = &s.controls.screen {
         let palette = match &s.screen {
@@ -145,7 +147,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     .on_drop_hover(|s: &mut State, over, _: &mut Tx| s.is_dropping = over)
 }
 
-fn measured(s: &State, measure: &Measure, window: &Window) -> El {
+fn measured(s: &State, measure: &Measure, window: &Window, now: SystemTime) -> El {
     let screen = col()
         .key("measure-screen")
         .w_full()
@@ -165,11 +167,12 @@ fn measured(s: &State, measure: &Measure, window: &Window) -> El {
                     tx.live_only();
                     s.measured_end = at.max[1];
                 })
-                .child(pages::grid(
-                    s,
+                .child(all_games::grid(
                     many,
                     Rc::new((0..invented::MANY).collect()),
+                    false,
                     window,
+                    now,
                 )),
         ),
         (Measure::Done { down, up }, _) => screen.child(results(s, down, up, window)),

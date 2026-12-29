@@ -31,6 +31,8 @@ pub struct Cut {
     pub sign: [u16; 4],
     /// The strip of a small one, for its words.
     pub foot: u16,
+    /// Those words are the name of the game: a cover is not written on too.
+    pub is_named_below: bool,
     /// The screen's pixels to a dot.
     pub dot: u16,
 }
@@ -80,7 +82,12 @@ pub(crate) fn draw(cut: &Cut, has: &Has, colours: &CardColours) -> (Sprite, bool
     let logo = has.logo.as_ref();
     let sign = logo
         .and_then(|logo| logo_in(logo, (wide, high), colours))
-        .or_else(|| name_in(&has.name, (wide, high), cut.kind, colours));
+        .or_else(|| {
+            let is_seen = cut.is_named_below && has.cover.is_some();
+            (!is_seen)
+                .then(|| name_in(&has.name, (wide, high), cut.kind, colours))
+                .flatten()
+        });
     let mut face = Sprite::new(cut.width.into(), cut.height.into());
     match cut.kind {
         Kind::Small => small(&mut face, cut, has, sign.as_ref(), colours),
@@ -552,6 +559,7 @@ mod tests {
             picture: [0, 0, 252, 180],
             sign: [9, 140, 190, 60],
             foot: 0,
+            is_named_below: false,
             dot: 4,
         }
     }
@@ -564,6 +572,7 @@ mod tests {
             picture: [0; 4],
             sign: [5, 17, width - 10, height - 23],
             foot: 0,
+            is_named_below: false,
             dot: 4,
         }
     }

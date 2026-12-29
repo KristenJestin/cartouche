@@ -577,6 +577,9 @@ pub(crate) fn notice(words: &str, window: &Window, top: f32) -> El {
                 .items_center()
                 .child(
                     text(words)
+                        .key("notice-words")
+                        // It wraps at its own width, not at the one of the frame.
+                        .max_w(width - 44.0 - 2.0 * 18.0)
                         .font(type_::words(window.layout.scale))
                         .color(colour::rgb(palette.ground))
                         .wrap(),
@@ -600,4 +603,40 @@ pub(crate) fn drop_here(window: &Window) -> El {
                 .font(type_::name(50.0, window.layout.scale))
                 .color(colour::words()),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::Env;
+
+    use crate::library::Library;
+    use crate::{Source, app, strings};
+
+    #[test]
+    fn a_long_notice_stays_in_its_frame() {
+        let long = "Your server no longer has this game, nor the other one.";
+        for (window, scale) in [
+            ((320.0, 640.0), 2.0),
+            ((360.0, 800.0), 3.0),
+            ((800.0, 360.0), 3.0),
+            ((1280.0, 800.0), 1.0),
+        ] {
+            for words in [strings::NO_PLAY_YET, long] {
+                let source = Source::Library(Library::new(Vec::new()));
+                let mut shown = app(source).headless_runtime(window, Env::new(false, scale));
+                shown.update(move |state, tx| state.say(words, tx));
+                for _ in 0..40 {
+                    shown.frame(1.0 / 60.0);
+                }
+                let place = |key: &str| shown.presented(key).expect(key).0;
+                let (frame, text) = (place("notice"), place("notice-words"));
+                let what = format!("{words} in {window:?}: {text:?} in {frame:?}");
+                assert!(text[0] >= frame[0] + 17.0, "{what}");
+                assert!(text[0] + text[2] <= frame[0] + frame[2] - 17.0, "{what}");
+                assert!(text[1] >= frame[1] + 11.0, "{what}");
+                assert!(text[1] + text[3] <= frame[1] + frame[3] - 11.0, "{what}");
+                assert!(frame[0] >= 0.0 && frame[0] + frame[2] <= window.0, "{what}");
+            }
+        }
+    }
 }

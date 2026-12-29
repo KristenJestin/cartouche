@@ -1,6 +1,8 @@
 //! What it looks like at each moment, then what the app makes it say.
 
-use rune::{Env, Runtime, ShaderStatus};
+use std::path::{Path, PathBuf};
+
+use rune::{Env, Pixels, Runtime, ShaderStatus};
 
 use super::*;
 use crate::curtain::WAVE;
@@ -8,9 +10,10 @@ use crate::home::{Screen, State};
 use crate::library::{Console, Game, Library, Place};
 use crate::palette::Palette;
 use crate::theme::motion::{PATIENCE, STEP};
+use crate::update::{self, Installer, Step, Updates};
 use crate::{Source, app};
 
-const EVERY: [Says; 9] = [
+const EVERY: [Says; 11] = [
     Says::Nothing,
     Says::Partly,
     Says::Welcome,
@@ -20,10 +23,15 @@ const EVERY: [Says; 9] = [
     Says::Sending,
     Says::Receiving,
     Says::Looking,
+    Says::Starting,
+    Says::Building,
 ];
 
 fn news(says: Says, part: f32) -> News {
-    let has_part = matches!(says, Says::Partly | Says::Coming | Says::Failed);
+    let has_part = matches!(
+        says,
+        Says::Partly | Says::Coming | Says::Failed | Says::Starting | Says::Building
+    );
     News {
         says,
         part: has_part.then_some(part),
@@ -32,7 +40,7 @@ fn news(says: Says, part: f32) -> News {
 
 /// The dots of the contacts that are full, from the small image.
 fn dots_filled(logo: &Logo) -> usize {
-    let image = paint(&logo.pose().unwrap(), Drawing::Small);
+    let image = paint(&logo.pose().unwrap(), Drawing::Small, None);
     let dots = image.as_chunks::<4>().0.iter().enumerate();
     dots.filter(|(at, dot)| at / CELL >= 18 && [HOLE, BUTTON].contains(&[dot[0], dot[1], dot[2]]))
         .count()
@@ -72,8 +80,12 @@ fn nothing_is_shown_before_400_milliseconds_of_waiting() {
         assert!(seen[1].0 >= 2.0 + PATIENCE - 0.001, "{says:?}");
     }
     let mut logo = Logo::new(Drawing::Large);
-    let seen = follow(&mut logo, News::of(Says::Looking), 0.0, 1.0);
-    assert!(seen[0].0 >= PATIENCE - 0.001);
+    let mut now = 0.0;
+    for says in [Says::Looking, Says::Starting, Says::Rewinding] {
+        let seen = follow(&mut logo, News::of(says), now, 1.0);
+        assert!(seen[0].0 >= now + PATIENCE - 0.001, "{says:?}");
+        now += 1.0;
+    }
 }
 
 #[test]
@@ -104,6 +116,10 @@ fn the_contacts_never_say_more_than_what_came() {
 fn it_goes_from_one_pose_to_the_other_by_notches_fifteen_times_a_second_at_most() {
     for from in EVERY {
         for to in EVERY {
+            if news(to, 0.7).is_only_late() {
+                // It is gone meanwhile.
+                continue;
+            }
             let mut logo = Logo::new(Drawing::Small);
             let mut seen = follow(&mut logo, news(from, 0.4), 0.0, 1.0);
             seen.extend(follow(&mut logo, news(to, 0.7), 1.0, 2.0));
@@ -127,6 +143,9 @@ fn once_it_stands_still_nothing_wakes_any_more() {
         (Says::Away, 1.0),
         (Says::Failed, 1.0),
         (Says::Coming, 1.0),
+        (Says::Starting, 1.0),
+        (Says::Building, 1.0),
+        (Says::Kept, 0.5),
         (Says::Welcome, 10.2),
     ] {
         let mut logo = Logo::new(Drawing::Large);
@@ -172,6 +191,112 @@ fn a_light_goes_the_way_the_saves_go() {
 }
 
 #[test]
+fn a_slow_start_goes_down_a_notch_for_each_step_that_is_done() {
+    let mut logo = Logo::new(Drawing::Large);
+    let deep = [0, 1, 2, 3].map(|done| {
+        let part = done as f32 / 3.0;
+        let seen = follow(&mut logo, news(Says::Starting, part), f64::from(done), 1.0);
+        let last = logo.pose().unwrap().y;
+        assert!(seen.iter().all(|(_, pose)| pose.y <= last));
+        last
+    });
+    assert_eq!(deep, [0, 2, 3, 5]);
+    // Its contacts are all in the slot.
+    let image = paint(&logo.pose().unwrap(), Drawing::Large, None);
+    let foot = &image[40 * Drawing::Large.side() * 4..];
+    assert!(foot.as_chunks::<4>().0.iter().all(|dot| dot[..3] != HOLE));
+}
+
+#[test]
+fn a_new_version_is_built_from_its_foot_as_far_as_it_came() {
+    let mut logo = Logo::new(Drawing::Small);
+    logo.follow(News::of(Says::Nothing), 0.0, Goes::Freely);
+    let missing = |logo: &Logo| {
+        let image = paint(&logo.pose().unwrap(), Drawing::Small, None);
+        let dots = image.as_chunks::<4>().0.iter();
+        dots.filter(|dot| dot[..3] == SLOT).count()
+    };
+    let mut before = usize::MAX;
+    for percent in 0..=100_u8 {
+        let part = f32::from(percent) / 100.0;
+        let from = 1.0 + f64::from(percent) * 2.0;
+        follow(&mut logo, news(Says::Building, part), from, 1.0);
+        let pose = logo.pose().unwrap();
+        assert!(pose.build <= percent && pose.build + 1 >= percent);
+        let missing = missing(&logo);
+        assert!(
+            missing <= before && (missing > 0 || percent > 90),
+            "{percent}"
+        );
+        before = missing;
+    }
+    follow(&mut logo, news(Says::Building, 0.4), 300.0, 1.0);
+    let seen = follow(&mut logo, news(Says::Failed, 0.4), 301.0, 1.0);
+    assert!(seen[1..].iter().all(|(_, pose)| pose.is_tilted));
+}
+
+/// Two pictures of one colour each.
+fn pictures() -> [Pixels; 2] {
+    [[10, 20, 30, 255], [90, 80, 70, 255]].map(|ink| Pixels::from_rgba(24, 16, ink.repeat(24 * 16)))
+}
+
+fn count(logo: &Logo, ink: Rgb) -> usize {
+    let image = paint(&logo.pose().unwrap(), logo.drawing, logo.pictures.as_ref());
+    let dots = image.as_chunks::<4>().0.iter();
+    dots.filter(|dot| dot[..3] == ink).count()
+}
+
+#[test]
+fn going_back_rewinds_from_the_picture_of_now_to_the_other_one() {
+    let [now, then] = pictures();
+    let mut logo = Logo::new(Drawing::Large);
+    logo.carries([&now, &then]);
+    logo.follow(News::of(Says::Rewinding), 0.0, Goes::Freely);
+    logo.carries([&now, &then]);
+    let other = [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|image| {
+        let at = PATIENCE + f64::from(image) * STEP;
+        logo.follow(News::of(Says::Rewinding), at, Goes::Freely);
+        assert!(count(&logo, [10, 20, 30]) > 0);
+        count(&logo, [90, 80, 70])
+    });
+    assert_eq!(other[0], 0);
+    // A light bar more or less goes over it.
+    assert!(other.windows(2).all(|two| two[1] + 36 > two[0]));
+    assert!(other[8] > 3 * other[2] && other[2] > 0, "{other:?}");
+    // Without animations the one it goes to is there, and stays.
+    let mut logo = Logo::new(Drawing::Large);
+    logo.follow(News::of(Says::Rewinding), 0.0, Goes::Never);
+    logo.carries([&now, &then]);
+    logo.follow(News::of(Says::Rewinding), 1.0, Goes::Never);
+    assert_eq!(count(&logo, [10, 20, 30]), 0);
+    assert_eq!(
+        logo.follow(News::of(Says::Rewinding), 2.0, Goes::Never),
+        None
+    );
+    // Without a picture its eyes stay, and a light goes back.
+    let mut logo = Logo::new(Drawing::Large);
+    let seen = follow(&mut logo, News::of(Says::Rewinding), 0.0, 1.0);
+    assert!(seen.iter().all(|(_, pose)| pose.face == Face::Eyes));
+    assert!(seen.len() > 3);
+}
+
+#[test]
+fn a_moment_that_is_kept_is_a_flash_then_its_picture() {
+    let [_, then] = pictures();
+    let mut logo = Logo::new(Drawing::Small);
+    logo.carries([&then, &then]);
+    let seen = follow(&mut logo, News::of(Says::Kept), 0.0, 1.0);
+    let faces: Vec<_> = seen.iter().map(|(_, pose)| pose.face).collect();
+    assert_eq!(faces, [Face::Flash, Face::Picture]);
+    // The corners of the label are left out.
+    assert_eq!(count(&logo, [90, 80, 70]), 18 * 8 - 4);
+    let mut logo = Logo::new(Drawing::Small);
+    logo.carries([&then, &then]);
+    logo.follow(News::of(Says::Kept), 0.0, Goes::Never);
+    assert_eq!(logo.pose().unwrap().face, Face::Picture);
+}
+
+#[test]
 fn trying_again_blows_on_the_contacts_then_says_what_is_true() {
     let mut logo = Logo::new(Drawing::Small);
     follow(&mut logo, news(Says::Failed, 0.3), 0.0, 1.0);
@@ -212,11 +337,12 @@ fn each_drawing_is_whole_and_has_a_dark_line_around() {
         for says in EVERY {
             let recipe = news(says, 0.3).recipe();
             for image in 0..60 {
-                let drawn = paint(&recipe.pose(image, 0.3), drawing);
+                let drawn = paint(&recipe.pose(image, 0.3), drawing, None);
                 assert_eq!(drawn.len(), drawing.side() * drawing.side() * 4);
                 let dots = drawn.as_chunks::<4>().0;
                 let count = |ink: Rgb| dots.iter().filter(|dot| dot[..3] == ink).count();
-                assert!(count(BODY) > 150 * fine * fine, "{says:?}");
+                let least = if says == Says::Building { 30 } else { 150 };
+                assert!(count(BODY) > least * fine * fine, "{says:?}");
                 assert!(count(CROSS) > 0 && count(BUTTON) > 0, "{says:?}");
                 for (at, dot) in dots.iter().enumerate() {
                     // To the right of a dot of the body there is always something.
@@ -357,6 +483,61 @@ fn a_game_that_comes_fills_the_contacts_on_the_home_and_on_its_page() {
         panic!("no page");
     };
     assert_eq!(page.logo.pose().unwrap().contacts, [FULL, FULL, 0, 0]);
+}
+
+struct Nobody;
+
+impl Installer for Nobody {
+    fn install(&self, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn an_update_that_comes_builds_a_new_cartridge_where_its_icon_was() {
+    let nowhere = PathBuf::from("no-such-folder");
+    let place = update::Place {
+        memory: nowhere.join("updates.json"),
+        download: nowhere.join("update"),
+    };
+    let (installed, next) = ("0.1.0".parse().unwrap(), "0.2.0".parse().unwrap());
+    let updates = Updates::new(installed, "http://127.0.0.1:9", place, Nobody);
+    let mut shown = Shown::new(vec![game(coming(0))], false);
+    let ours = updates.clone();
+    shown.0.update(move |state, _| state.updates = Some(ours));
+    let built = |shown: &Shown| shown.0.state.update_logo.pose().map(|pose| pose.build);
+    updates.set_step(Step::Offered(next));
+    shown.images(40);
+    assert_eq!((shown.logos(), built(&shown)), (1, None));
+
+    updates.set_step(Step::Downloading(next, 10));
+    // Less than 400 milliseconds.
+    shown.images(20);
+    assert_eq!((shown.logos(), built(&shown)), (1, None));
+    shown.images(20);
+    assert_eq!((shown.logos(), built(&shown)), (2, Some(10)));
+    // The other one waits, whatever comes of its game.
+    shown.becomes(game(coming(100)));
+    let front = shown.front();
+    for percent in 11..=100 {
+        updates.set_step(Step::Downloading(next, percent));
+        for _ in 0..5 {
+            shown.images(1);
+            assert!(built(&shown).unwrap() <= percent);
+        }
+    }
+    assert_eq!((shown.front(), built(&shown)), (front, Some(100)));
+    updates.set_step(Step::Installing(next));
+    shown.images(20);
+    assert_eq!(shown.front().contacts, [FULL; 4]);
+    assert_eq!((shown.logos(), built(&shown)), (2, Some(100)));
+
+    updates.set_step(Step::Failed(next));
+    shown.images(20);
+    assert!(shown.0.state.update_logo.pose().unwrap().is_tilted);
+    updates.set_step(Step::UpToDate);
+    shown.images(2);
+    assert_eq!((shown.logos(), built(&shown)), (1, None));
 }
 
 #[test]

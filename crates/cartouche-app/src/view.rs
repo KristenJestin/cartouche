@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use rune::{Cx, El, FileHandle, ScrollPos, ScrollSpec, Tx, col, row, text};
+use rune::{Cx, El, FileHandle, ScrollPos, ScrollSpec, Tx, col, el, row, text};
 
 use crate::add::{self, EXTENSIONS};
 use crate::all_games;
@@ -13,6 +13,7 @@ use crate::curtain::{Curtain, WAVE};
 use crate::game_page;
 use crate::home::{MEASURED, Measure, Screen, State};
 use crate::layout::Layout;
+use crate::logo::Opening;
 use crate::measure::Pass;
 use crate::pages::{self, Window};
 use crate::palette::Palette;
@@ -72,7 +73,12 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let is_under = passage.map_or(!is_played, |p| p.home_seen() != HomeSeen::Nothing);
     let is_home = is_under && page.is_none() && matches!(s.screen, Screen::Home | Screen::Play(_));
     let home_shows = (is_home || is_leaving_home) && !s.is_covered();
-    let mut home = pages::home(s, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1);
+    let opening = s.opening.as_ref().filter(|_| !cx.is_reduced_motion());
+    let mut home = if opening.is_some_and(Opening::hides_home) {
+        el()
+    } else {
+        pages::home(s, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1)
+    };
     if let (Some(passage), None) = (passage, page) {
         home = passage.over_home(home, play::square((width, height), layout.scale));
     }
@@ -119,6 +125,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         root = root.child(page.hidden(!shows || s.is_covered()));
     }
+    root = root.children(passage.and_then(|passage| passage.logo(&s.large_logo)));
     match &s.screen {
         Screen::Home | Screen::Game(_) => {
             let left = passage.and_then(|passage| passage.left());
@@ -161,7 +168,7 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         let top = if has_head { 6.0 + Stage::HEAD } else { 14.0 };
         root = root.child(pages::notice(words, &window, top));
     }
-    if let Some(opening) = s.opening.as_ref().filter(|_| !cx.is_reduced_motion()) {
+    if let Some(opening) = opening {
         root = root
             .child(opening.shown((width, height), window.layout.scale))
             .on_any_press(|s: &mut State, _, _, tx: &mut Tx| s.cut_opening(tx));

@@ -10,7 +10,7 @@ use crate::controls::CHANGE_KEYS;
 use crate::games::Server;
 use crate::home::State;
 use crate::layout::{Layout, Shape};
-use crate::logo;
+use crate::logo::{self, Logo};
 use crate::looks::{Look, Room, Subject, Wanted};
 use crate::mosaic::mosaic;
 use crate::palette::{DIM, Palette, Rgb, TEXT, WARNING};
@@ -426,7 +426,7 @@ pub(crate) struct Line {
 /// version.
 pub(crate) fn news(s: &State, brush: &Brush, room: f32) -> Vec<Line> {
     let updates = s.updates.as_ref();
-    let update = updates.and_then(|updates| update_line(updates, brush, room));
+    let update = updates.and_then(|updates| update_line(updates, &s.update_logo, brush, room));
     server_line(s, brush, room)
         .into_iter()
         .chain(update)
@@ -437,15 +437,14 @@ pub(crate) fn news(s: &State, brush: &Brush, room: f32) -> Vec<Line> {
 fn line(
     brush: &Brush,
     key: &'static str,
-    mark: Mark,
+    (icon, wide): (El, f32),
     said: Vec<(&'static str, String, Rgb)>,
     action: Option<Button>,
     room: f32,
 ) -> Line {
     const GAP: f32 = 11.0;
-    let icon = brush.icon(mark, WARNING);
     let taken = action.as_ref().map_or(0.0, |act| brush.needs(act) + GAP);
-    let room = room - brush.icon_side() - GAP - taken;
+    let room = room - wide - GAP - taken;
     let high = said
         .iter()
         .map(|(_, words, _)| rune::text::measure(words, &[], brush.words(), Some(room)).1);
@@ -509,11 +508,12 @@ fn server_line(s: &State, brush: &Brush, room: f32) -> Option<Line> {
         ("unshared-saves", words, DIM)
     });
     let said = of_server.into_iter().chain(of_saves).collect();
-    Some(line(brush, "server-line", mark, said, action, room))
+    let icon = (brush.icon(mark, WARNING), brush.icon_side());
+    Some(line(brush, "server-line", icon, said, action, room))
 }
 
 /// What the player is told of a newer version, if there is one, with what they can do about it.
-fn update_line(updates: &Updates, brush: &Brush, room: f32) -> Option<Line> {
+fn update_line(updates: &Updates, logo: &Logo, brush: &Brush, room: f32) -> Option<Line> {
     let step = updates.step();
     let (words, action) = match step {
         Step::UpToDate => return None,
@@ -538,18 +538,28 @@ fn update_line(updates: &Updates, brush: &Brush, room: f32) -> Option<Line> {
     };
     let updates = updates.clone();
     let action = action.map(|name| {
-        Button::word(INSTALL, name, move |_, tx| match (&step, updates.way()) {
+        Button::word(INSTALL, name, move |s, tx| match (&step, updates.way()) {
             (Step::Offered(version), Way::Page) => open_page(*version, tx),
             (Step::Ready(_), _) => {
                 if updates.restart() {
                     tx.quit();
                 }
             }
-            _ => updates.install(),
+            _ => {
+                if matches!(step, Step::Failed(_)) {
+                    s.update_logo.blow(tx.clock());
+                }
+                updates.install();
+            }
         })
     });
     let said = vec![("update-words", words, TEXT)];
-    Some(line(brush, "update", Mark::Get, said, action, room))
+    let icon = if logo.is_shown() {
+        logo::in_line(brush, logo)
+    } else {
+        (brush.icon(Mark::Get, WARNING), brush.icon_side())
+    };
+    Some(line(brush, "update", icon, said, action, room))
 }
 
 fn open_page(version: Version, tx: &mut Tx) {

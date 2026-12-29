@@ -123,6 +123,8 @@ pub(crate) struct Opening {
     place: Live<At>,
     /// The window the view last used, with its scale. The view only has `&State`.
     window: Cell<Option<Size>>,
+    /// The first image was drawn: only the logo and its ground, so that it comes as soon as it can.
+    has_begun: bool,
     /// The home was laid out with what it shows.
     has_home: bool,
     /// Where it goes, once that is known.
@@ -140,6 +142,7 @@ impl Opening {
             ground: Pixels::new(),
             place: Live::new([0.0; 4]),
             window: Cell::new(None),
+            has_begun: false,
             has_home: false,
             home: None,
             began: None,
@@ -153,11 +156,16 @@ impl Opening {
     fn draw(&self, moment: &Moment, (window, scale): Size) {
         let side = moment.drawing.side() as u32;
         self.image
-            .set(side, side, paint(&moment.pose, moment.drawing));
+            .set(side, side, paint(&moment.pose, moment.drawing, None));
         let dot = Grid::new(window, scale).unit;
         let (columns, lines, dots) = ground(moment, window, dot);
         self.ground.set(columns, lines, dots);
         self.place.set(moment.at);
+    }
+
+    /// Nothing of the home would be seen under the first image.
+    pub(crate) fn hides_home(&self) -> bool {
+        !self.has_begun
     }
 
     /// Over everything else.
@@ -223,6 +231,11 @@ impl State {
             // Not even the first image.
             return false;
         };
+        if !opening.has_begun {
+            opening.has_begun = true;
+            tx.wake_at(now);
+            return true;
+        }
         let Some((since, began)) = opening.began else {
             // Under it nothing would be seen yet: what is read wakes the app.
             if is_read {

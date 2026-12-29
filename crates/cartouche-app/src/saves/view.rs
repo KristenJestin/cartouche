@@ -13,6 +13,7 @@ use super::{DAYS, Doing, GRID, IMPORT, LIST, Saves};
 use crate::brush::{Brush, Button, HIGH, pressable};
 use crate::home::State;
 use crate::layout::Shape;
+use crate::logo;
 use crate::pages::Window;
 use crate::palette::Palette;
 use crate::sprites::Mark;
@@ -609,6 +610,12 @@ fn buttons(saves: &Saves, rows: &Rows, of: (&Row, &Entry), brush: Brush, width: 
         .children(export)
 }
 
+/// The logo on the picture of the chosen one, while the game goes there.
+fn over(s: &State, saves: &Saves, stage: &Stage, size: (f32, f32)) -> Option<El> {
+    let goes = saves.is_moving();
+    goes.then(|| logo::over(&s.large_logo, stage.brush.grid, size))
+}
+
 /// The chosen one, in the list.
 fn open(s: &State, saves: &Saves, rows: &Rows, of: (&Row, &Entry), cut: Cut, stage: &Stage) -> El {
     let (listed, entry) = of;
@@ -617,6 +624,7 @@ fn open(s: &State, saves: &Saves, rows: &Rows, of: (&Row, &Entry), cut: Cut, sta
     let x = stage.brush.grid.snap(cut.list - width);
     let place = Rect::new(x, 0.0, cut.list - x, high);
     let picture = stage.picture(s, &shown(saves, entry), place, &[End::Left, End::Bottom]);
+    let picture = picture.children(over(s, saves, stage, (cut.list - x, high)));
     el().key(key_of(&entry.id))
         .w_full()
         .h(high + cut.foot)
@@ -663,6 +671,7 @@ fn beside(s: &State, saves: &Saves, rows: &Rows, listed: &Row, stage: &Stage, pl
         Rect::new(0.0, 0.0, place.width, high),
         &[End::Left, End::Bottom],
     );
+    let picture = picture.children(over(s, saves, stage, (place.width, high)));
     let buttons = buttons(saves, rows, (listed, entry), stage.brush, most.min(room));
     let foot = if is_beside {
         row()

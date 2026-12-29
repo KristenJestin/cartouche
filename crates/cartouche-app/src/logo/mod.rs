@@ -12,10 +12,11 @@ mod shown;
 pub(crate) use opening::Opening;
 #[cfg(test)]
 use shown::Goes;
-pub(crate) use shown::{Logo, ask_again, before_line, over};
+pub(crate) use shown::{Logo, ask_again, before_line, in_line, over};
 use shown::{News, Says};
 
 use crate::palette::Rgb;
+use crate::pixel::bayer;
 use crate::sprites::OUTLINE;
 
 /// The side of the image, its slot included.
@@ -38,6 +39,15 @@ const HOLE: Rgb = [0x4a, 0x35, 0xc9];
 const SLOT: Rgb = [0x2f, 0x23, 0x80];
 const EDGE: Rgb = [0x6a, 0x57, 0xe0];
 const DARK: Rgb = [0x14, 0x0d, 0x38];
+const WHITE: Rgb = [0xff; 3];
+
+/// The label in the cartridge, in dots of the small drawing: from its left, from its top, its width
+/// and its height.
+const LABEL_AT: [i32; 4] = [3, 3, 18, 8];
+/// How far it goes down into its slot.
+const DEEP: f32 = 5.0;
+/// A cartridge with nothing left to build.
+const WHOLE: u8 = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Body {
@@ -47,6 +57,10 @@ enum Body {
     Tilted,
     /// Out, while its contacts are blown on.
     Blown,
+    /// It goes down into its slot, as far as there is of what comes.
+    Sinking,
+    /// There is as much of it as of what comes.
+    Building,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +85,23 @@ enum Contacts {
     Arriving,
 }
 
+/// What is on its label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    Eyes,
+    /// The first picture goes and the second one comes, as on a tape that goes back.
+    Rewinding,
+    /// A flash, then the picture.
+    Taken,
+}
+
 /// What each part does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Recipe {
     body: Body,
     eyes: Eyes,
     contacts: Contacts,
+    label: Label,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +109,17 @@ pub(crate) enum Ink {
     Hole,
     Lit,
     Paused,
+}
+
+/// What is seen of the label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Face {
+    Eyes,
+    Flash,
+    /// The second picture.
+    Picture,
+    /// How far the tape went.
+    Tape(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +137,9 @@ pub(crate) struct Pose {
     pub(crate) inks: [Ink; 4],
     /// How far the breath went. 0: there is none.
     pub(crate) puff: i32,
+    /// How much of it is there, from 0 to 100, from its foot up.
+    pub(crate) build: u8,
+    pub(crate) face: Face,
 }
 
 /// After so many images, nobody looks at it any more.
@@ -123,6 +162,9 @@ const SEARCH: [Beat; 13] = [
     (8, (0, -1), 0),
     (2, (0, 0), 0),
 ];
+
+/// The tape is at its start again after so many images.
+const TAPE: u32 = 45;
 
 /// The beat that a loop is at.
 fn along(beats: &[Beat], image: u32) -> ((i32, i32), i32) {
@@ -149,6 +191,8 @@ impl Recipe {
             Body::InPlace => (0, false, 0),
             Body::Out | Body::Blown => (-3, false, 4),
             Body::Tilted => (1, true, 4),
+            Body::Sinking => ((part * DEEP).round() as i32, false, 4),
+            Body::Building => (0, false, 0),
         };
         let puff = match self.body {
             Body::Blown if image < 7 => image as i32,
@@ -177,6 +221,16 @@ impl Recipe {
             _ => None,
         };
         let ranks = [0, 1, 2, 3];
+        let build = match self.body {
+            Body::Building => (part * f32::from(WHOLE)) as u8,
+            _ => WHOLE,
+        };
+        let face = match self.label {
+            Label::Eyes => Face::Eyes,
+            Label::Rewinding => Face::Tape(image % TAPE),
+            Label::Taken if image == 0 => Face::Flash,
+            Label::Taken => Face::Picture,
+        };
         Pose {
             y,
             is_tilted,
@@ -190,18 +244,25 @@ impl Recipe {
                 _ => Ink::Hole,
             }),
             puff,
+            build,
+            face,
         }
     }
 
-    /// The image that says the same when nothing may move.
-    fn still(self) -> u32 {
-        match (self.eyes, self.contacts) {
+    /// The pose that says the same when nothing may move.
+    fn still(self, part: f32) -> Pose {
+        let image = match (self.eyes, self.contacts) {
             (Eyes::Searching, _) => 6,
             (Eyes::Guiding, _) => 15,
             // On the side it goes to.
             (_, Contacts::Leaving | Contacts::Arriving) => 6,
             _ => 0,
+        };
+        let mut pose = self.pose(image, part);
+        if self.label != Label::Eyes {
+            pose.face = Face::Picture;
         }
+        pose
     }
 
     /// When the next image that is another one is. `None`: it stands still from now on.
@@ -225,6 +286,13 @@ impl Pose {
                 near(self.look.0, to.look.0, 1),
                 near(self.look.1, to.look.1, 1),
             ),
+            // One that failed is no longer built.
+            build: if to.is_tilted {
+                to.build
+            } else {
+                to.build
+                    .clamp(self.build.saturating_sub(WHOLE / 4), self.build + WHOLE / 4)
+            },
             ..to
         };
         for (level, from) in next.contacts.iter_mut().zip(self.contacts) {
@@ -295,8 +363,43 @@ impl Canvas {
     }
 }
 
+/// A picture at the size of the label, line after line.
+type Art = Vec<Rgb>;
+
+/// The middle of a picture, straight RGBA, as wide as the label and as high as it leaves.
+fn art(rgba: &[u8], (width, height): (usize, usize), drawing: Drawing) -> Art {
+    let fine = drawing.fine() as usize;
+    let (columns, lines) = (LABEL_AT[2] as usize * fine, LABEL_AT[3] as usize * fine);
+    let side = (width as f32 / columns as f32).min(height as f32 / lines as f32);
+    let from = |whole: usize, count: usize| (whole as f32 - side * count as f32) / 2.0;
+    let (left, top) = (from(width, columns), from(height, lines));
+    let part = |from: f32, at: usize, whole: usize| {
+        let start = (from + side * at as f32) as usize;
+        let end = ((from + side * (at + 1) as f32) as usize).max(start + 1);
+        start.min(whole - 1)..end.min(whole)
+    };
+    let mut art = Vec::with_capacity(columns * lines);
+    for line in 0..lines {
+        for column in 0..columns {
+            let (mut sum, mut count) = ([0_u32; 3], 0);
+            for y in part(top, line, height) {
+                for x in part(left, column, width) {
+                    let dot = &rgba[(y * width + x) * 4..][..3];
+                    for (sum, ink) in sum.iter_mut().zip(dot) {
+                        *sum += u32::from(*ink);
+                    }
+                    count += 1;
+                }
+            }
+            art.push(sum.map(|sum| (sum / count) as u8));
+        }
+    }
+    art
+}
+
 /// The image of a pose, straight RGBA. A dark line is around it: it is read over any picture.
-fn paint(pose: &Pose, drawing: Drawing) -> Vec<u8> {
+/// `pictures`: those of its label.
+fn paint(pose: &Pose, drawing: Drawing, pictures: Option<&[Art; 2]>) -> Vec<u8> {
     let fine = drawing.fine();
     let side = drawing.side() as i32;
     let is_small = drawing == Drawing::Small;
@@ -317,10 +420,24 @@ fn paint(pose: &Pose, drawing: Drawing) -> Vec<u8> {
             cartridge.put(x + 3 * fine + across, y, Some(BODY));
         }
     }
-    let label = [x + 3 * fine, y + 3 * fine, 18 * fine, 8 * fine];
-    cartridge.block(label, &[1], LABEL);
-    face(&mut cartridge, pose, drawing, label, round);
-    for (rank, (level, ink)) in pose.contacts.iter().zip(pose.inks).enumerate() {
+    if pose.build < WHOLE {
+        built(&mut cartridge, pose.build, [x, y, wide, 18 * fine]);
+    }
+    let [left, top, width, height] = LABEL_AT.map(|side| side * fine);
+    let label = [x + left, y + top, width, height];
+    let is_flash = pose.face == Face::Flash;
+    cartridge.block(label, &[1], if is_flash { WHITE } else { LABEL });
+    match (pose.face, pictures) {
+        (Face::Flash, _) => {}
+        (Face::Picture | Face::Tape(_), Some(pictures)) => {
+            pictured(&mut cartridge, pose.face, fine, label, pictures);
+        }
+        _ => face(&mut cartridge, pose, drawing, label, round),
+    }
+    // They come with the last of it.
+    let contacts = pose.contacts.iter().zip(pose.inks);
+    let contacts = contacts.filter(|_| pose.build >= WHOLE);
+    for (rank, (level, ink)) in contacts.enumerate() {
         let high = 4 * fine;
         let filled = high * i32::from(*level) / i32::from(FULL);
         let ink = match ink {
@@ -340,6 +457,50 @@ fn paint(pose: &Pose, drawing: Drawing) -> Vec<u8> {
         cartridge = tilted(&cartridge, fine);
     }
     outlined(&in_slot(&cartridge, pose, fine))
+}
+
+/// What is not there yet of the cartridge is a hollow.
+fn built(canvas: &mut Canvas, build: u8, [x, y, width, height]: [i32; 4]) {
+    let build = f32::from(build) / f32::from(WHOLE);
+    for line in 0..height {
+        let up = 1.0 - (line as f32 + 0.5) / height as f32;
+        for across in 0..width {
+            let is_there = (build * 1.3 - up) / 0.3 > bayer(across as usize % 8, line as usize % 8);
+            if !is_there && canvas.at(x + across, y + line).is_some() {
+                canvas.put(x + across, y + line, Some(SLOT));
+            }
+        }
+    }
+}
+
+/// The pictures on the label, within its corners.
+fn pictured(canvas: &mut Canvas, face: Face, fine: i32, label: [i32; 4], [now, then]: &[Art; 2]) {
+    let [left, top, width, height] = label;
+    for line in 0..height {
+        for across in 0..width {
+            let is_end = |at: i32, whole: i32| at == 0 || at == whole - 1;
+            if is_end(line, height) && is_end(across, width) {
+                continue;
+            }
+            let ink = |art: &Art, x: i32| art.get((line * width + x) as usize).copied();
+            let ink = match face {
+                // Two light bars go up, and the pictures go to the right.
+                Face::Tape(at) => {
+                    let at = at as i32;
+                    let x = across - at % 9 * 2 * fine;
+                    if (line + at * fine) % (5 * fine) < fine {
+                        Some(BODY)
+                    } else if x < 0 {
+                        ink(then, x + width)
+                    } else {
+                        ink(now, x)
+                    }
+                }
+                _ => ink(then, across),
+            };
+            canvas.put(left + across, top + line, ink);
+        }
+    }
 }
 
 /// The cross and the button, which are its eyes.

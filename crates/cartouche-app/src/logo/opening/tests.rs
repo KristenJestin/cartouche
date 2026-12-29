@@ -66,7 +66,7 @@ fn the_system_shows_the_same_dots_at_the_same_place() {
 fn drawable_of(moment: &Moment) -> String {
     const SIDE: usize = 96;
     let side = moment.drawing.side();
-    let rgba = paint(&moment.pose, moment.drawing);
+    let rgba = paint(&moment.pose, moment.drawing, None);
     let dots = rgba.as_chunks::<4>().0;
     let around = (SIDE - side) / 2;
     let path = |is_in: &dyn Fn(Rgb) -> bool| {
@@ -329,7 +329,7 @@ fn while_the_games_are_read_it_stays_as_the_system_showed_it() {
 #[test]
 fn the_logo_is_whole_on_the_ground_of_the_icon() {
     let first = moment(0, None, PORTRAIT, 3.0);
-    let rgba = paint(&first.pose, first.drawing);
+    let rgba = paint(&first.pose, first.drawing, None);
     for ink in [BODY, BUTTON, HOLE] {
         assert!(rgba.as_chunks::<4>().0.iter().any(|dot| dot[..3] == ink));
     }

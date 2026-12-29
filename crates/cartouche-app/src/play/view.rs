@@ -8,9 +8,9 @@ use rune::{
 
 use super::measure::{Case, Figures};
 use super::menu::{self, Room};
-use super::{Mode, Offer, Play};
+use super::{Asked, Mode, Offer, Play};
 use crate::brush::{Brush, Button, Grid, HIGH};
-use crate::home::State;
+use crate::home::{Screen, State};
 use crate::pages::Window;
 use crate::passage::Passage;
 use crate::saves::list::moment;
@@ -316,6 +316,9 @@ fn asks(
         .map(|(_, words, _)| high(words, stage.brush.words()) + 8.0);
     let needs =
         high(title, title_font) + lines.sum::<f32>() + 18.0 + buttons.len() as f32 * (HIGH + 12.0);
+    // While it waits, and not while the player is asked.
+    let goes_back = |play: &Play| play.asked() == Some(Asked::GoBack);
+    let waits = key == LOOKING || matches!(&s.screen, Screen::Play(play) if goes_back(play));
     let words = col()
         .key("words")
         .child(stage.title(title))
@@ -334,8 +337,7 @@ fn asks(
             beside: of,
             needs,
             words,
-            // While it waits, and not while the player is asked.
-            logo: (key == LOOKING).then_some(&s.large_logo),
+            logo: waits.then_some(&s.large_logo),
         },
     )
 }

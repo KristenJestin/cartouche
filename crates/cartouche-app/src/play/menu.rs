@@ -10,6 +10,7 @@ use super::{Mode, Play, Then};
 use crate::brush::{Brush, Button, lit, pressable};
 use crate::controls::CHANGE_KEYS_IN_GAME;
 use crate::home::State;
+use crate::logo;
 use crate::saves::SAVES_IN_GAME;
 use crate::sprites::{self, BASE, Mark};
 use crate::strings;
@@ -249,7 +250,7 @@ impl Play {
 
 impl Play {
     /// The rows of the menu, and what it says.
-    fn said(&self, hold: Hold) -> (Vec<Button>, &'static str, String) {
+    fn said(&self, brush: &Brush, hold: Hold) -> (Vec<Button>, &'static str, String) {
         if matches!(self.mode, Mode::AskingReset) {
             let goes = self.asked().is_some();
             let keep = Button {
@@ -284,6 +285,7 @@ impl Play {
         let snapshot = match &self.kept {
             Some(at) => Button {
                 hint: Some(at.clone()),
+                sign: (self.kept_logo.is_shown()).then(|| logo::in_line(brush, &self.kept_logo)),
                 ..Button::new("snapshot", Mark::Done, strings::KEPT, |s, tx| {
                     s.playing(tx, Play::snapshot);
                 })
@@ -338,7 +340,7 @@ impl Play {
         let brush = room.brush;
         let grid = brush.grid;
         let ground = self.palette.around;
-        let (rows, title, words) = self.said(hold);
+        let (rows, title, words) = self.said(&brush, hold);
         let needs = rows.iter().map(|row| brush.least(&row.name));
         let needs = needs.fold(0.0, f32::max);
         let places = Places::new(room, hold, fitted, rows.len(), needs);

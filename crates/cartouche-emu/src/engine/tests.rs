@@ -862,7 +862,8 @@ fn a_save_the_wait_was_too_short_for_is_finished_from_the_snapshot_of_leaving() 
     let other = {
         // Of the same game, with the very same save, but not where it was being written.
         let mut data = left.data.clone();
-        data[..4].copy_from_slice(&100_u32.to_le_bytes());
+        // Where a state of the fake says which frame it is.
+        data[32..36].copy_from_slice(&100_u32.to_le_bytes());
         State {
             data,
             ..left.clone()
@@ -1191,6 +1192,119 @@ fn a_part_the_player_reset_the_game_in_is_never_finished() {
     device.play(&mut game, 10);
     assert!(device.saved().is_empty());
     assert_eq!(device.save(), Some(parts(0)));
+}
+
+/// A second save just after the first, as a real game makes it: it writes all of it again, and only
+/// the first and the last bytes are others. Between the two, 7.3 seconds of the same bytes.
+const SAME_MIDDLE: &str = "save=600\nwrite=60-518\nquiet=70-508\nsame=70-508\nscreen=ds";
+
+/// That save after its first part, and whole, over one filled with 1.
+fn same_middle(is_whole: bool) -> Vec<u8> {
+    let mut save = parts(1);
+    if is_whole {
+        save[448..458].fill(0x5a);
+    }
+    save
+}
+
+#[test]
+fn a_save_that_writes_the_same_bytes_for_long_is_not_finished_before_its_last_part() {
+    let mut device = Device::new();
+    device.has_save(&parts(0));
+    let mut game = device.start(device.game("a.nds", SAME_MIDDLE));
+    device.play(&mut game, 507);
+    assert!(device.saved().is_empty());
+    assert_eq!(device.save(), Some(parts(0)));
+    assert_eq!(device.unsettled(), Some(same_middle(false)));
+    // Then it takes no longer than any other.
+    device.play(&mut game, 11 + SILENCE);
+    assert_eq!(device.saved(), [same_middle(true)]);
+    assert_eq!(device.save(), Some(same_middle(true)));
+    assert_eq!(device.previous(), Some(parts(0)));
+    assert_eq!(device.files(), ["game.sav", "game.sav.previous"]);
+}
+
+#[test]
+fn a_game_left_while_it_writes_the_same_bytes_finishes_the_whole_save_or_none() {
+    // Before the memory was copied, and long after.
+    for silence in [80, 200, 450] {
+        for may_go_on in [LONG, NONE] {
+            let mut device = Device::new();
+            device.has_save(&parts(0));
+            let setup = device.game("a.nds", SAME_MIDDLE);
+            let mut game = device.start(setup.clone());
+            device.play(&mut game, silence);
+            let state = leave(&mut device, game, may_go_on);
+            if may_go_on() {
+                assert_eq!(device.saved(), [same_middle(true)]);
+                assert_eq!(device.unsettled(), None);
+            } else {
+                assert!(device.saved().is_empty());
+                assert_eq!(device.save(), Some(parts(0)));
+                assert_eq!(device.unsettled(), Some(same_middle(false)));
+            }
+
+            // Where it was left, the game goes on to the end.
+            let mut game = start_from(setup, &state);
+            device.play(&mut game, 900);
+            assert_eq!(device.saved(), [same_middle(true)]);
+            assert_eq!(device.save(), Some(same_middle(true)));
+            assert_eq!(device.unsettled(), None);
+        }
+    }
+}
+
+#[test]
+fn a_save_cut_by_a_kill_while_it_writes_the_same_bytes_is_finished_at_the_next_start() {
+    for silence in [140, 450] {
+        let mut device = Device::new();
+        device.has_save(&parts(0));
+        let setup = device.game("a.nds", SAME_MIDDLE);
+        let mut game = device.start(setup.clone());
+        device.play(&mut game, silence);
+        device.kill(game);
+        assert!(device.saved().is_empty());
+        assert_eq!(device.save(), Some(parts(0)));
+        assert_eq!(device.unsettled(), Some(same_middle(false)));
+
+        let mut game = device.start(setup);
+        assert_eq!(game.engine.core.save_memory().unwrap(), same_middle(true));
+        device.play(&mut game, 1);
+        assert_eq!(device.saved(), [same_middle(true)]);
+        assert_eq!(device.save(), Some(same_middle(true)));
+        assert_eq!(device.unsettled(), None);
+    }
+}
+
+#[test]
+fn a_part_whose_whole_was_finished_does_not_replace_it_while_the_game_writes_the_same_bytes() {
+    let mut device = Device::new();
+    device.has_save(&parts(0));
+    let mut game = device.start(device.game("a.nds", SAME_MIDDLE));
+    device.play(&mut game, 80);
+    // The player leaves, the save is finished ahead of them, and they come back.
+    game.engine.flush(device.now).unwrap();
+    assert!(game.engine.finish_save(device.now, LONG).unwrap());
+    game.engine.resume();
+    device.play(&mut game, 900);
+    assert_eq!(device.saved(), [same_middle(true)]);
+    assert_eq!(device.save(), Some(same_middle(true)));
+    assert!(device.kept().is_empty());
+}
+
+#[test]
+fn a_save_whose_chip_says_nothing_is_finished_after_a_longer_silence() {
+    // It is not in the states, or the game never leaves it alone.
+    for chip in ["chip=hidden", "same=0-100000"] {
+        let mut device = Device::new();
+        let script = format!("save=8\nwrite=0-8\nscreen=ds\n{chip}");
+        let mut game = device.start(device.game("a.nds", &script));
+        // Twice what a whole save takes.
+        device.play(&mut game, 8 + 895);
+        assert!(device.saved().is_empty(), "{chip}");
+        device.play(&mut game, 10);
+        assert_eq!(device.saved(), [[0x5a; 8]], "{chip}");
+    }
 }
 
 #[test]

@@ -71,7 +71,8 @@ const GBA_SAVE_PROGRAM: [u32; 16] = [
 ];
 
 /// The same on the DS, whose save is behind a wire: one byte at a time, a command first. The top
-/// screen shows it.
+/// screen shows it. It only reads after it wrote: a game that never leaves the save chip alone is
+/// never seen to have finished.
 const DS_SAVE_PROGRAM: [u32; 50] = [
     0xe3a0_0301, // mov  r0, #0x04000000  the top screen's display
     0xe3a0_1c82, // mov  r1, #0x8200      both screens on, in their usual places
@@ -114,7 +115,7 @@ const DS_SAVE_PROGRAM: [u32; 50] = [
     0xe315_0001, // tst  r5, #1
     0x03a0_a0a5, // moveq r10, #0xa5
     0x0aff_ffe5, // beq  write
-    0xeaff_fff0, // b    read
+    0xeaff_fffa, // b    the ldr
     0xe1c6_80b0, // send: strh r8, [r6]
     0xe1c6_10b2, // strh r1, [r6, #2]
     0xe1d6_50b0, // ldrh r5, [r6]
@@ -506,6 +507,35 @@ fn melonds_ds_finishes_at_the_next_start_a_save_cut_by_a_kill() {
     // The game begins anew, with the whole save: it writes its own first byte over it.
     assert_eq!(next.engine.core.save_memory().unwrap()[0], 0xa5);
     assert_eq!(next.play(None).1[0], 0x5a);
+}
+
+#[test]
+#[ignore = "needs the pinned cores: tools/fetch-cores.sh"]
+fn melonds_ds_shows_that_a_game_writes_the_bytes_that_are_there() {
+    // Writes 0xA5 once, then at one place after another while A is held.
+    let mut rom = ds_save_rom();
+    for (word, instruction) in [
+        (14, 0xe3a0_a0a5), // mov  r10, #0xa5
+        (21, 0xe1a0_100b), // mov  r1, r11
+        (39, 0x028b_b001), // addeq r11, r11, #1
+    ] {
+        put(&mut rom, 0x8020 + 4 * word, &[instruction]);
+    }
+    let device = Device::new();
+    let setup = with_pinned_core(&device, "a.nds", &rom);
+    // Only the first of them changes anything.
+    let mut before = vec![0xa5; 8 << 10];
+    before[0] = 0;
+    std::fs::create_dir_all(setup.save.parent().unwrap()).unwrap();
+    std::fs::write(&setup.save, &before).unwrap();
+    let mut game = Seen::from(&setup, Beginning::Newest);
+    for _ in 0..100 {
+        game.some_frames(5, Some(Buttons::A));
+    }
+    assert_eq!(game.engine.core.save_memory().unwrap()[0], 0xa5);
+    assert!(std::fs::read(&setup.save).unwrap() == before);
+    game.some_frames(380, None);
+    assert!(std::fs::read(&setup.save).unwrap() == [0xa5; 8 << 10]);
 }
 
 #[test]

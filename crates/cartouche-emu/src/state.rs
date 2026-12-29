@@ -22,6 +22,10 @@ pub struct State {
 
 const FIRST_LINE: &str = "cartouche state 1";
 
+/// The section of a state of melonDS's that holds the cartridge, and where its save is in it.
+const CARTRIDGE: &[u8] = b"NDCS";
+const CARTRIDGE_SAVE: usize = 43;
+
 impl State {
     /// Writes the state at once or not at all: a stop in the middle leaves what was there before.
     pub fn write(&self, path: &Path) -> io::Result<()> {
@@ -48,6 +52,30 @@ impl State {
                 "this file is not a state",
             )),
         }
+    }
+
+    /// What melonDS says of the cartridge's save chip: its last command and where it was in the save
+    /// then. It changes with every page the game writes, the same bytes included. What it is
+    /// exactly is of no matter, only that it is another.
+    pub(crate) fn save_chip(&self) -> Option<Vec<u8>> {
+        if !is_of_pinned_format(System::Ds, &self.data) {
+            return None;
+        }
+        let word = |at: usize| {
+            let four = self.data.get(at..at + 4)?.try_into().ok()?;
+            Some(u32::from_le_bytes(four) as usize)
+        };
+        // Sections one after the other, each with its name, then its whole length.
+        let mut at = 16;
+        while self.data.get(at..at + 4)? != CARTRIDGE {
+            at += word(at + 4).filter(|length| *length > 0)?;
+        }
+        // The save, its length before it, then the chip up to the end of the section. The save may
+        // be a page ahead of the memory the emulator shows: it cannot be searched for.
+        let save = at + CARTRIDGE_SAVE;
+        let chip = save + word(save - 4)?..at + word(at + 4)?;
+        let chip = self.data.get(chip)?;
+        (!chip.is_empty()).then(|| chip.to_vec())
     }
 
     /// Whether what runs in `core` can load it.
@@ -170,6 +198,45 @@ mod tests {
         }
         // The pinned one of the other console is another emulator.
         assert!(may_be_of_format(&gba, System::Ds, 1, Some("anything")));
+    }
+
+    #[test]
+    fn the_save_chip_is_read_from_a_melonds_state_and_from_nothing_else() {
+        let state = |save: u32, chip: &[u8]| {
+            let section = |name: &[u8; 4], content: &[u8]| {
+                let length = (content.len() as u32 + 16).to_le_bytes();
+                [name, &length, &[0; 8][..], content].concat()
+            };
+            let cartridge = [&[0; 23][..], &save.to_le_bytes(), &[7; 8], chip].concat();
+            let sections = [
+                section(b"ARM9", b"NDCS and others"),
+                section(b"NDCS", &cartridge),
+                section(b"GBAC", b"after"),
+            ]
+            .concat();
+            let length = (sections.len() as u32 + 16).to_le_bytes();
+            let data = [&b"MELN\x0e\0\0\0"[..], &length, &[0; 4], &sections].concat();
+            State {
+                core: "melonDS DS".into(),
+                version: "1.4.0".into(),
+                game: String::new(),
+                data,
+            }
+        };
+        assert_eq!(state(8, b"chip").save_chip(), Some(b"chip".to_vec()));
+        // Nothing after the save, or a length that makes no sense.
+        assert_eq!(state(8, b"").save_chip(), None);
+        assert_eq!(state(u32::MAX, b"chip").save_chip(), None);
+        let without = |change: fn(&mut Vec<u8>)| {
+            let mut state = state(8, b"chip");
+            change(&mut state.data);
+            state.save_chip()
+        };
+        assert_eq!(without(|data| data[4] = 15), None);
+        assert_eq!(without(|data| data.truncate(60)), None);
+        // The first section says it has no length, then the cartridge is not there.
+        assert_eq!(without(|data| data[20..24].fill(0)), None);
+        assert_eq!(without(|data| data[47] = b'-'), None);
     }
 
     #[test]

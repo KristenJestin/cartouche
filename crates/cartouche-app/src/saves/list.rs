@@ -72,9 +72,9 @@ pub(crate) fn moment(time: SystemTime) -> (String, String) {
 }
 
 /// When a game was left, as the home says it.
-pub(crate) fn when_left(time: SystemTime, now: SystemTime) -> String {
+pub(crate) fn when_played(time: SystemTime, now: SystemTime) -> Vec<String> {
     let yesterday = local(now - Duration::from_secs(24 * 3600));
-    strings::last_played(local(time), local(now), yesterday)
+    strings::last_played_forms(local(time), local(now), yesterday)
 }
 
 fn local(time: SystemTime) -> LocalTime {

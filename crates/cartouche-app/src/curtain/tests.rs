@@ -26,6 +26,7 @@ impl Shown {
             title: format!("Game {}", i + 1),
             console: Console::ALL[i % 2],
             cover: None,
+            logo: None,
             last_played: None,
             picture: None,
             place: Place::OnDevice(None),
@@ -78,15 +79,6 @@ impl Shown {
     fn place(&self, key: &str) -> [f32; 4] {
         self.0.presented(key).expect(key).0
     }
-
-    /// The button that opens all the games.
-    fn door(&self) -> &'static str {
-        if self.0.state.has_grid() {
-            "search"
-        } else {
-            "all-games"
-        }
-    }
 }
 
 #[test]
@@ -94,7 +86,7 @@ fn the_wave_starts_from_the_button_in_the_colours_of_the_game() {
     for window in EVERY_WINDOW {
         for count in [1, 2, 30] {
             let mut shown = Shown::new(count, window);
-            let door = shown.door();
+            let door = "all-games";
             let place = shown.place(door);
             shown.press(door);
             let curtain = shown.curtain();

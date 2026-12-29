@@ -323,7 +323,7 @@ impl Map<'_> {
         let key = row_key(action);
         let names = names(self.s, self.screen, action);
         let label = strings::key_line(strings::action(action), &names);
-        let zone = lit(el().key(key.clone()), key.clone(), true)
+        let zone = lit(el().key(key.clone()), key.clone())
             .role("button")
             .label(label)
             .size(width, height);

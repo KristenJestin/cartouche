@@ -16,6 +16,13 @@ pub enum Console {
 impl Console {
     pub const ALL: [Console; 2] = [Console::Ds, Console::Gba];
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Console::Ds => strings::DS_NAME,
+            Console::Gba => strings::GBA_NAME,
+        }
+    }
+
     pub fn short_name(self) -> &'static str {
         match self {
             Console::Ds => strings::DS,
@@ -31,6 +38,8 @@ pub struct Game {
     pub title: String,
     pub console: Console,
     pub cover: Option<PathBuf>,
+    /// Its title as drawn by its makers, on a transparent ground, of any shape.
+    pub logo: Option<PathBuf>,
     pub last_played: Option<SystemTime>,
     /// The game's screen when the player left it: a file, or the folder of its saves, which hold it.
     pub picture: Option<PathBuf>,
@@ -114,6 +123,7 @@ mod tests {
             title: title.into(),
             console,
             cover: None,
+            logo: None,
             last_played: played.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
             picture: None,
             place: Place::OnDevice(None),

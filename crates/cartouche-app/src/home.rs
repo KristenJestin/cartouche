@@ -21,10 +21,11 @@ use crate::controls::Controls;
 use crate::curtain::{Curtain, Door};
 use crate::games::Games;
 use crate::invented;
-use crate::layout::{GRID_FROM, Layout, Place};
+use crate::layout::{Layout, Place, Shape};
 use crate::library::{Game, Library, Place as Kept};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
+use crate::mosaic::{self, BAND, CARD, RESUME};
 use crate::pages::{self, Window};
 use crate::palette::Palette;
 use crate::passage::Passage;
@@ -38,16 +39,10 @@ use crate::update::{Step, Updates};
 
 /// The scrolling lists, by their name on the screen.
 pub(crate) const HOME: &str = "home";
-pub(crate) const PAGES: &str = "pages";
 pub(crate) const RESULTS: &str = "results";
 pub(crate) const MEASURED: &str = "measured";
 pub(crate) const CLOSE_ALL: &str = "close-search";
 pub(crate) const SEARCH_FIELD: &str = "search-field";
-
-/// What names a page: see [`State::page_stopped`].
-pub(crate) fn page_key(page: usize) -> String {
-    format!("page-{page}")
-}
 
 /// Where the games come from.
 #[derive(Clone)]
@@ -130,11 +125,8 @@ pub struct State {
     pub(crate) window: Cell<Option<Window>>,
     /// The layout the view last used. The view only has `&State`.
     pub(crate) layout: Cell<Option<Layout>>,
-    /// The game shown, by its rank, while there are few of them.
-    page: usize,
-    /// How wide the pages were the last time one was shown.
-    pages: f32,
-    placed: Placed,
+    /// How far the cards of the home are scrolled.
+    pub(crate) home_y: f32,
     placed_results: Placed,
 
     pub(crate) query: TextEdit,
@@ -184,16 +176,16 @@ struct Placed {
 
 impl Placed {
     /// The list moved, or its window changed. The place follows the player's scroll, and the
-    /// list goes back to the place after a rotation. `head`: what is above the grid.
-    fn scrolled(&mut self, layout: Layout, head: f32, y: f32, put: impl FnOnce(f32)) {
+    /// list goes back to the place after a rotation.
+    fn scrolled(&mut self, layout: Layout, y: f32, put: impl FnOnce(f32)) {
         if self.layout.is_some_and(|before| before != layout) {
             self.layout = Some(layout);
             self.putting = true;
-            put(self.place.y(layout.grid, head));
+            put(self.place.y(layout.grid));
         } else {
             self.layout = Some(layout);
             if !std::mem::take(&mut self.putting) {
-                self.place = Place::at(y, layout.grid, head);
+                self.place = Place::at(y, layout.grid);
             }
         }
     }
@@ -233,9 +225,7 @@ impl State {
             is_still: Cell::new(false),
             window: Cell::new(None),
             layout: Cell::new(None),
-            page: 0,
-            pages: 0.0,
-            placed: Placed::default(),
+            home_y: 0.0,
             placed_results: Placed::default(),
             query: TextEdit::new(""),
             found: Rc::default(),
@@ -419,12 +409,11 @@ impl State {
             }
             self.keep_left(tx);
             self.end_game(tx);
-            // The game just left is the last one played.
-            self.page = 0;
-            tx.scroll_to_instant(PAGES, 0.0, 0.0);
-            tx.scroll_to_y(HOME, 0.0);
+            // The game just left is the last one played: its card is the first.
+            self.home_y = 0.0;
+            tx.scroll_to_instant(HOME, 0.0, 0.0);
             if self.controls.pads.any() {
-                tx.focus_when_shown("resume", self.controls.by_pad);
+                tx.focus_when_shown(RESUME, self.controls.by_pad);
             }
             if failed {
                 self.say(strings::SAVE_FAILED, tx);
@@ -562,7 +551,6 @@ impl State {
             changed = true;
         }
         changed |= self.poll_presses(now, tx);
-        self.keep_page(tx);
         if self.focused.is_some() && self.focused.as_deref() != tx.focused() {
             // It left the screen with the focus.
             self.focused = None;
@@ -616,13 +604,21 @@ impl State {
         };
         let mut changed = games.take_changed();
         if let Some(library) = games.take_library() {
-            self.turn_library(library, tx);
+            self.library = Some(Rc::new(library));
+            if matches!(self.screen, Screen::Search) {
+                self.search();
+            }
             changed = true;
         }
         if let Some(why) = games.take_failed().last() {
             self.say(strings::not_downloaded(why), tx);
         }
         changed
+    }
+
+    /// A press on a small card of the home.
+    pub(crate) fn open_card(&mut self, game: &Game, tx: &mut Tx) {
+        self.press_game(game, tx);
     }
 
     /// A press on a game: plays it, brings it to the device, or stops bringing it.
@@ -743,8 +739,7 @@ impl State {
         true
     }
 
-    /// Before anything on the screen: the arrows, which are also a gamepad's directions, go from
-    /// game to game, and along the buttons of the one that is shown.
+    /// Before anything on the screen: the arrows, which are also a gamepad's directions.
     pub(crate) fn key_first(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
         // A field keeps the arrows for its words, and a gamepad could not leave it.
         if tx.focused() == Some(ADDRESS_FIELD) {
@@ -764,27 +759,27 @@ impl State {
             }
             return true;
         }
-        let shows_pages = matches!(self.screen, Screen::Home) && !self.is_covered();
-        if !shows_pages || self.has_grid() || self.shown().is_none() {
-            return false;
+        let is_home = matches!(self.screen, Screen::Home) && !self.is_covered();
+        let is_arrow = matches!(key.key, Key::Up | Key::Down | Key::Left | Key::Right);
+        if is_home && is_arrow && tx.focused().is_none() && self.shown().is_some() {
+            // The first one shows where they start from.
+            tx.focus(RESUME, true);
+            return true;
         }
-        let page = page_key(self.page);
-        // The line at the top is above the first button of every page.
-        let at_top = tx.focus_within(pages::BAND);
-        match key.key {
-            Key::Left => self.turn_page(-1, tx),
-            Key::Right => self.turn_page(1, tx),
-            Key::Up if at_top || tx.focused() == Some("resume") => {
-                tx.focus_previous_in(pages::BAND, true);
-            }
-            Key::Up => tx.focus_previous_in(page, true),
-            Key::Down if at_top && !self.is_last_of_band(tx) => {
-                tx.focus_next_in(pages::BAND, true);
-            }
-            Key::Down => tx.focus_next_in(page, true),
-            _ => return false,
+        if is_home && key.key == Key::Down && tx.focus_within(BAND) && self.is_last_of_band(tx) {
+            // Whichever button is the nearest, this one is the one to play with.
+            tx.focus(RESUME, true);
+            return true;
         }
-        true
+        let on = tx.focused().filter(|on| is_home && on.starts_with(CARD));
+        if let (Some(on), Key::Left | Key::Right) = (on, &key.key) {
+            // Along its line, and not to what is the nearest on another one.
+            if let Some(to) = mosaic::beside(self, on, key.key == Key::Right) {
+                tx.focus(to, true);
+            }
+            return true;
+        }
+        false
     }
 
     /// Whether nothing is under the button of the line at the top that has the focus.
@@ -805,95 +800,25 @@ impl State {
         match button {
             Button::X => self.open_saves_shown(tx),
             Button::Y => self.open_all(tx),
-            Button::L if !self.has_grid() => self.turn_page(-1, tx),
-            Button::R if !self.has_grid() => self.turn_page(1, tx),
             _ => return false,
         }
         true
     }
 
-    /// Enough games for a grid under the last one.
-    pub(crate) fn has_grid(&self) -> bool {
-        let games = self.library.as_ref().map(|library| library.games().len());
-        games.unwrap_or_default() >= GRID_FROM
+    /// The large card is where it is without a scroll: beside the others it never moves.
+    pub(crate) fn is_front_in_place(&self) -> bool {
+        let layout = self.layout.get();
+        self.home_y <= 0.0 || layout.is_some_and(|layout| layout.shape != Shape::Portrait)
     }
 
-    /// The rank of the game that is shown large.
-    pub(crate) fn page(&self) -> usize {
-        if self.has_grid() { 0 } else { self.page }
-    }
-
-    /// Nothing of the game shown large is scrolled away.
-    pub(crate) fn is_home_at_top(&self) -> bool {
-        !self.has_grid() || matches!(self.placed.place, Place::Head(y) if y <= 0.0)
-    }
-
-    fn shown(&self) -> Option<&Game> {
-        self.library.as_ref()?.games().get(self.page())
+    /// The last game played, which is the large one.
+    pub(crate) fn shown(&self) -> Option<&Game> {
+        self.library.as_ref()?.games().first()
     }
 
     fn open_saves_shown(&mut self, tx: &mut Tx) {
         if let Some(game) = self.shown().cloned() {
             self.open_saves_of(&game, tx);
-        }
-    }
-
-    /// The game `by` further, if there is one.
-    pub(crate) fn turn_page(&mut self, by: isize, tx: &mut Tx) {
-        let count = self
-            .library
-            .as_ref()
-            .map_or(0, |library| library.games().len());
-        let Some(page) = self
-            .page
-            .checked_add_signed(by)
-            .filter(|page| *page < count)
-        else {
-            return;
-        };
-        self.page = page;
-        tx.scroll_to(PAGES, page as f32 * self.pages, 0.0);
-        if tx.focused().is_some() || self.controls.by_pad {
-            tx.focus_when_shown("resume", tx.by_keys() || self.controls.by_pad);
-        }
-    }
-
-    /// The pages stopped on this one, after a swipe.
-    pub(crate) fn page_stopped(&mut self, key: Option<&str>) {
-        let page = key.and_then(|key| key.strip_prefix("page-")?.parse().ok());
-        if let Some(page) = page {
-            self.page = page;
-        }
-    }
-
-    /// The window changed: the same game stays.
-    fn keep_page(&mut self, tx: &mut Tx) {
-        let Some(layout) = self.layout.get() else {
-            return;
-        };
-        if self.pages != layout.window.0 {
-            self.pages = layout.window.0;
-            tx.scroll_to_instant(PAGES, self.page as f32 * self.pages, 0.0);
-        }
-    }
-
-    /// Other games, or in another order: the one that is shown stays, unless it is the last one
-    /// played, whose place is the first.
-    fn turn_library(&mut self, library: Library, tx: &mut Tx) {
-        let shown = self.shown().map(|game| (game.key, game.title.clone()));
-        let page = if self.page == 0 {
-            0
-        } else {
-            let is_it = |game: &Game| Some((game.key, game.title.clone())) == shown;
-            library.games().iter().position(is_it).unwrap_or(0)
-        };
-        self.library = Some(Rc::new(library));
-        if page != self.page {
-            self.page = page;
-            tx.scroll_to_instant(PAGES, page as f32 * self.pages, 0.0);
-        }
-        if matches!(self.screen, Screen::Search) {
-            self.search();
         }
     }
 
@@ -923,13 +848,8 @@ impl State {
 
     /// The button of the home that opens all the games, in the colours of the game beside it.
     fn door_to_all(&self) -> Door {
-        let key = if self.has_grid() {
-            "search"
-        } else {
-            "all-games"
-        };
         Door {
-            key: key.into(),
+            key: "all-games".into(),
             palette: self
                 .shown()
                 .map_or_else(Palette::house, |game| self.palette_of(game)),
@@ -951,23 +871,20 @@ impl State {
         }
         if self.controls.by_pad {
             // Its next press does something.
-            tx.focus_when_shown("resume", true);
+            tx.focus_when_shown(RESUME, true);
         }
     }
 
     pub(crate) fn home_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
         tx.live_only();
-        if let Some(layout) = self.layout.get() {
-            let put = |y| tx.scroll_to_y(HOME, y);
-            self.placed.scrolled(layout, layout.head, at.offset[1], put);
-        }
+        self.home_y = at.offset[1];
     }
 
     pub(crate) fn results_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
         tx.live_only();
         if let Some(layout) = self.layout.get() {
             let put = |y| tx.scroll_to_y(RESULTS, y);
-            self.placed_results.scrolled(layout, 0.0, at.offset[1], put);
+            self.placed_results.scrolled(layout, at.offset[1], put);
         }
     }
 

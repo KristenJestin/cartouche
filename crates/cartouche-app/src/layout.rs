@@ -4,9 +4,6 @@
 use crate::pixel::{Fade, Frame};
 use crate::theme::size;
 
-/// From this many games on, the others are in a grid under the last one.
-pub const GRID_FROM: usize = 7;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shape {
     /// The words under the game's image.
@@ -23,8 +20,6 @@ pub struct Layout {
     /// The whole window: a game's image goes under the system's bars.
     pub window: (f32, f32),
     pub scale: f32,
-    /// What the last game takes above the grid.
-    pub head: f32,
     pub grid: Grid,
 }
 
@@ -66,16 +61,11 @@ impl Layout {
         } else {
             Shape::Portrait
         };
-        let (head, smallest) = match shape {
-            Shape::Portrait => ((width * 1.089).min(height * 0.49).max(300.0), 112.0),
-            Shape::Landscape => ((height * 0.72).max(230.0), 112.0),
-            Shape::Wide => (height * 0.6, 160.0),
-        };
+        let smallest = if shape == Shape::Wide { 160.0 } else { 112.0 };
         Layout {
             shape,
             window,
             scale,
-            head: (head * scale).round() / scale,
             grid: Grid::new(width - sides, smallest, scale),
         }
     }
@@ -102,27 +92,11 @@ impl Layout {
         self.large() / self.scale
     }
 
-    /// What the next game takes at the right, in points.
-    pub fn peek(&self) -> f32 {
-        f32::from(self.page(true).peek) * self.cell()
-    }
-
-    /// One game on the whole window.
-    pub fn page(&self, has_next: bool) -> Frame {
-        let pixels = self.large();
-        let units = |side: f32| (self.pixels(side) / pixels).ceil() as u16;
-        // A hint, or what has room for the name.
-        let peek = match self.shape {
-            Shape::Portrait => 18.0,
-            Shape::Landscape => 74.0,
-            Shape::Wide => (self.window.0 * 0.122).clamp(140.0, 232.0),
-        };
-        let shown = (peek * self.scale / pixels).round().max(1.0) as u16;
-        let width = units(self.window.0);
-        // The last column may be cut by the edge of the window.
-        let peek = (width - units_whole(self.pixels(self.window.0), pixels)) + shown;
+    /// One image on the whole window.
+    pub fn page(&self) -> Frame {
+        let units = |side: f32| (self.pixels(side) / self.large()).ceil() as u16;
         Frame {
-            width,
+            width: units(self.window.0),
             height: units(self.window.1),
             pixel: 1,
             dot: 1,
@@ -131,36 +105,11 @@ impl Layout {
                 Shape::Landscape => Fade::Side,
                 Shape::Wide => Fade::Wide,
             },
-            peek: if has_next { peek + 1 } else { 0 },
         }
     }
 
-    /// The last game above the others, and the points to one of its units.
-    pub fn head(&self) -> (Frame, f32) {
-        let (width, height) = (self.pixels(self.window.0), self.pixels(self.head));
-        // Two units to a pixel of the game, three to a dot.
-        let unit = (width / 240.0).max(height / 160.0) / 2.0;
-        let unit = unit.ceil().max(1.0);
-        let frame = Frame {
-            width: (width / unit).ceil() as u16,
-            height: (height / unit).ceil() as u16,
-            pixel: 2,
-            dot: match self.shape {
-                Shape::Portrait => 3,
-                // The words are beside the image: its dots are the game's pixels.
-                _ => 2,
-            },
-            fade: match self.shape {
-                Shape::Portrait => Fade::TallHead,
-                Shape::Landscape => Fade::Side,
-                Shape::Wide => Fade::Wide,
-            },
-            peek: 0,
-        };
-        (frame, unit / self.scale)
-    }
-
-    /// A part of the window that shows one game with nothing over it, likewise.
+    /// A part of the window that shows one game with nothing over it, and the points to one of
+    /// its units.
     pub fn part(&self, (width, height): (f32, f32)) -> (Frame, f32) {
         let (width, height) = (self.pixels(width).max(1.0), self.pixels(height).max(1.0));
         let unit = (width / 240.0).max(height / 160.0).ceil();
@@ -170,7 +119,6 @@ impl Layout {
             pixel: 1,
             dot: 1,
             fade: Fade::Bare,
-            peek: 0,
         };
         (frame, unit / self.scale)
     }
@@ -186,52 +134,31 @@ impl Layout {
             pixel: 1,
             dot: if self.shape == Shape::Wide { 2 } else { 3 },
             fade: Fade::Tile,
-            peek: 0,
         };
         (frame, unit / self.scale)
     }
 }
 
-fn units_whole(side: f32, unit: f32) -> u16 {
-    (side / unit).floor() as u16
-}
-
-/// A place in a list of games that means the same in every shape.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Place {
-    /// On the last game, this far from the top.
-    Head(f32),
-    /// The first game shown by the grid, and how far its line has gone.
-    Grid { first: usize, into: f32 },
-}
-
-impl Default for Place {
-    fn default() -> Self {
-        Place::Head(0.0)
-    }
+/// A place in a list of games that means the same in every shape: the first game shown, and how far
+/// its line has gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Place {
+    first: usize,
+    into: f32,
 }
 
 impl Place {
-    /// `head`: what is above the grid and scrolls with it.
-    pub fn at(y: f32, grid: Grid, head: f32) -> Self {
-        // The very top is the top of every shape.
-        if y <= 0.0 || y < head {
-            return Place::Head(y);
-        }
-        let line = ((y - head) / grid.line()).floor();
-        Place::Grid {
+    pub fn at(y: f32, grid: Grid) -> Self {
+        let line = (y / grid.line()).floor().max(0.0);
+        Place {
             first: line as usize * grid.columns,
-            into: y - head - line * grid.line(),
+            into: y - line * grid.line(),
         }
     }
 
-    pub fn y(self, grid: Grid, head: f32) -> f32 {
-        match self {
-            Place::Head(y) => y.min(head),
-            Place::Grid { first, into } => {
-                head + (first / grid.columns) as f32 * grid.line() + into
-            }
-        }
+    pub fn y(self, grid: Grid) -> f32 {
+        // The very top is the top of every shape.
+        (self.first / grid.columns) as f32 * grid.line() + self.into
     }
 }
 
@@ -281,11 +208,9 @@ mod tests {
         ];
         for (window, scale) in windows {
             let layout = Layout::new(window, 0.0, scale);
-            let (head, head_unit) = layout.head();
             let (tile, tile_unit) = layout.tile();
             for (frame, unit, (width, height)) in [
-                (layout.page(true), layout.cell(), window),
-                (head, head_unit, (window.0, layout.head)),
+                (layout.page(), layout.cell(), window),
                 (tile, tile_unit, (layout.grid.width, layout.grid.height)),
             ] {
                 let pixels = unit * scale;
@@ -304,28 +229,14 @@ mod tests {
     fn a_place_is_the_same_in_every_shape() {
         let layouts = [PORTRAIT, LANDSCAPE, DESKTOP].map(|w| Layout::new(w, 0.0, 1.0));
         for from in layouts {
-            let place = Place::at(from.head + from.grid.line() * 5.0, from.grid, from.head);
-            let Place::Grid { first, .. } = place else {
-                panic!("under the last game")
-            };
+            let place = Place::at(from.grid.line() * 5.0, from.grid);
             for to in layouts {
-                let shown = Place::at(place.y(to.grid, to.head), to.grid, to.head);
-                let Place::Grid { first: shown, .. } = shown else {
-                    panic!("under the last game")
-                };
-                assert!((shown..shown + to.grid.columns).contains(&first));
+                let shown = Place::at(place.y(to.grid), to.grid).first;
+                assert!((shown..shown + to.grid.columns).contains(&place.first));
             }
         }
-        // A list without a head, as a search.
         let grid = layouts[0].grid;
-        let place = Place::at(grid.line() * 20.0, grid, 0.0);
-        assert_eq!(
-            place,
-            Place::Grid {
-                first: 60,
-                into: 0.0
-            }
-        );
-        assert_eq!(Place::at(0.0, grid, 0.0).y(grid, 0.0), 0.0);
+        assert_eq!(Place::at(grid.line() * 20.0, grid).first, 60);
+        assert_eq!(Place::at(0.0, grid).y(grid), 0.0);
     }
 }

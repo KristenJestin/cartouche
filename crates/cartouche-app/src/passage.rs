@@ -3,23 +3,22 @@
 //!
 //! Only what is drawn is here: the game starts, plays and ends without waiting for any of it. The
 //! view is built again when something comes or goes; between two steps one texture moves on the
-//! graphics card, and the dither over it is an image of a few thousand dots.
+//! graphics card, and the dots that come or go are an image of a few of them.
 
 use std::cell::Cell;
 use std::time::SystemTime;
 
 use cartouche_library::Key;
-use rune::{
-    BlendMode, El, ImageFilter, Live, NativeSurface, Pixels, PixelsWrap, SurfaceFit, Tx, el,
-};
+use rune::{BlendMode, El, ImageFilter, Live, NativeSurface, Pixels, SurfaceFit, Tx, el};
 
+use crate::brush::Grid;
 use crate::home::{Screen, State};
-use crate::layout::Layout;
 use crate::library::Game;
 use crate::looks::Picture;
+use crate::mosaic;
 use crate::pages::Window;
 use crate::palette::Rgb;
-use crate::pixel::{Back, Frame, bayer, ground, holed, lines, picture_in};
+use crate::pixel::{bayer, holed};
 use crate::play::{Mode, Play};
 use crate::theme::{colour, motion};
 
@@ -84,33 +83,6 @@ impl Road {
     }
 }
 
-/// The image of a game on the home: its frame, and the points to one of its units.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Framed {
-    frame: Frame,
-    unit: f32,
-}
-
-impl Framed {
-    /// Of the game that is shown large.
-    fn of(layout: &Layout, has_grid: bool, has_next: bool) -> Framed {
-        let (frame, unit) = if has_grid {
-            layout.head()
-        } else {
-            (layout.page(has_next), layout.cell())
-        };
-        Framed { frame, unit }
-    }
-
-    fn picture(&self, size: (usize, usize)) -> [f32; 4] {
-        picture_in(self.frame, size).map(|side| side * self.unit)
-    }
-
-    fn height(&self) -> f32 {
-        f32::from(self.frame.height) * self.unit
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
     /// The game starts. `is_late`: that is said.
@@ -129,7 +101,7 @@ pub(crate) enum HomeSeen {
     Nothing,
     /// As it always is.
     Whole,
-    /// Without the image of the game and the ground, which are under it.
+    /// Without the last picture of the game, which is under it and is seen through a hole.
     Words,
 }
 
@@ -155,9 +127,9 @@ pub(crate) struct Passage {
     /// The one in which things started to move.
     began: Window,
     road: Option<Road>,
-    framed: Option<Framed>,
-    /// The layout of the home `framed` is of.
-    laid: Option<Layout>,
+    /// Where a game that does not go on from the picture comes from: the middle of its card, in
+    /// the window of the home.
+    middle: (f32, f32),
     ground: Rgb,
     /// What moves until the game showed something.
     still: Option<Picture>,
@@ -167,8 +139,6 @@ pub(crate) struct Passage {
     /// The game that was left: only drawn.
     left: Option<Box<Play>>,
     place: Live<[f32; 4]>,
-    /// The ground over the picture, in dots.
-    seam: Pixels,
     /// The dots that are not seen of what comes or goes.
     holes: Pixels,
 }
@@ -189,15 +159,13 @@ impl Passage {
             home: None,
             began: window,
             road: None,
-            framed: None,
-            laid: None,
+            middle: (0.0, 0.0),
             ground: [0; 3],
             still: None,
             has_come: false,
             left_on: None,
             left: None,
             place: Live::new([0.0; 4]),
-            seam: Pixels::new(),
             holes: Pixels::new(),
         }
     }
@@ -284,57 +252,49 @@ impl Passage {
     }
 
     /// What the view is built from: while it stays the same only textures change.
-    fn drawn(&self) -> (HomeSeen, bool, bool, bool, bool, Rgb, Option<Framed>) {
+    fn drawn(&self) -> (HomeSeen, bool, bool, bool, bool) {
         (
             self.home_seen(),
             self.sees_game(),
             self.is_pressed(),
             self.has_come && self.is_in_place(),
             self.starting().is_some(),
-            self.ground,
-            self.framed,
         )
     }
 
     /// Draws the step it is at.
     fn draw(&self) {
         if self.stage == Stage::Fading {
-            if let Some(framed) = self.framed {
-                let (width, height, dots) = self.circle(framed);
-                self.holes.set(width, height, dots);
-            }
+            let (width, height, dots) = self.circle();
+            self.holes.set(width, height, dots);
             return;
         }
-        let (Some(road), Some(framed)) = (self.road, self.framed) else {
-            return;
-        };
-        self.place.set(road.at(self.step));
-        let gone = way(self.step);
-        if gone < 1.0 {
-            let back = Back {
-                gone,
-                bottom: (road.game[1] + road.game[3]) / framed.height(),
-                tall: self.window.get().layout.window.1 / framed.height(),
-            };
-            let (width, height, dots) = ground(framed.frame, self.ground, back);
-            self.seam.set(width, height, dots);
-        } else {
-            self.seam.set(1, 1, vec![0; 4]);
+        if let Some(road) = self.road {
+            self.place.set(road.at(self.step));
         }
         let seen = home_seen(self.step).max(game_seen(self.step));
         self.holes.set(8, 8, holes(8, 8, |_, _| seen));
     }
 
-    /// What is not seen of a game that comes in a circle, from where the picture is.
-    fn circle(&self, Framed { frame, unit }: Framed) -> (u32, u32, Vec<u8>) {
-        let dot = unit * f32::from(frame.dot);
+    #[cfg(test)]
+    pub(crate) fn middle(&self) -> (f32, f32) {
+        self.middle
+    }
+
+    /// The points to a dot of what comes in a circle: a square of the slate.
+    fn dot(&self) -> f32 {
+        let layout = self.window.get().layout;
+        Grid::new(layout.window, layout.scale).unit
+    }
+
+    /// What is not seen of a game that comes in a circle, from its card.
+    fn circle(&self) -> (u32, u32, Vec<u8>) {
+        let dot = self.dot();
         let dots = |points: f32| (points / dot).ceil().max(1.0) as usize;
         let window = self.window.get().layout.window;
         let (columns, lines) = (dots(window.0), dots(window.1));
-        let (x, y) = frame.fade.middle();
         let (_, (left, top)) = self.home();
-        let x = left / dot + x * f32::from(frame.width) / f32::from(frame.dot);
-        let y = top / dot + y * f32::from(frame.height) / f32::from(frame.dot);
+        let (x, y) = ((left + self.middle.0) / dot, (top + self.middle.1) / dot);
         let far = x.max(columns as f32 - x).hypot(y.max(lines as f32 - y));
         let soft = far * 0.3;
         let radius = (far + soft) * self.step as f32 / FADES as f32;
@@ -347,13 +307,11 @@ impl Passage {
     /// Lets only some dots of this be seen. `unit`: the points to a square of the game's buttons.
     fn some_dots(&self, what: El, unit: f32) -> El {
         let (width, height) = self.window.get().layout.window;
-        let tile = match (self.stage, self.framed) {
-            (Stage::Fading, Some(framed)) => {
-                let dot = framed.unit * f32::from(framed.frame.dot);
-                let (columns, lines) = self.holes.size();
-                [columns, lines].map(|dots| dots as f32 * dot)
-            }
-            _ => [8.0 * unit; 2],
+        let tile = if self.stage == Stage::Fading {
+            let (columns, lines) = self.holes.size();
+            [columns, lines].map(|dots| dots as f32 * self.dot())
+        } else {
+            [8.0 * unit; 2]
         };
         // Over an opaque window this is as nothing, but what is inside is drawn apart: the holes
         // are made in it alone.
@@ -370,7 +328,8 @@ impl Passage {
 
     /// The home as far as it is seen.
     pub(crate) fn over_home(&self, home: El, unit: f32) -> El {
-        if self.home_seen() == HomeSeen::Words && self.step > 0 {
+        // From the first step: the hole of the picture is made in it alone too.
+        if self.home_seen() == HomeSeen::Words {
             self.some_dots(home, unit)
         } else {
             home
@@ -420,8 +379,17 @@ impl State {
         self.left_home = passage.home;
         passage.is_shown = is_shown;
         passage.next = now + motion::PATIENCE;
+        let games = self.library.as_ref().map(|library| library.games());
+        let rank = games.and_then(|games| {
+            let is_it = |one: &Game| (one.key, &one.title) == (game.key, &game.title);
+            games.iter().position(is_it)
+        });
+        let (width, height) = window.layout.window;
+        passage.middle = rank
+            .and_then(|rank| mosaic::middle(self, &window, rank))
+            .unwrap_or((width / 2.0, height / 2.0));
         if is_shown {
-            passage.still = self.shown_picture();
+            passage.still = self.shown_picture(&window);
         }
         if let Some(still) = &passage.still {
             // On its way to the graphics card while the game starts.
@@ -490,47 +458,39 @@ impl State {
         self.passage = Some(passage);
     }
 
-    fn framed(&self, layout: &Layout) -> Framed {
-        let count = self.library.as_ref().map_or(0, |all| all.games().len());
-        Framed::of(layout, self.has_grid(), self.page() + 1 < count)
-    }
-
     /// Where the picture goes from and to, as the window is now. `game`: its place there. Returns
     /// whether that changed.
     fn aim(&self, passage: &mut Passage, [left, top, width, height]: [f32; 4]) -> bool {
         let (home, (x, y)) = passage.home();
-        let mut framed = passage.framed;
-        if passage.laid != Some(home.layout) {
-            passage.laid = Some(home.layout);
-            framed = Some(self.framed(&home.layout));
-        }
-        let road = framed.map(|framed| Road {
-            home: framed.picture(passage.size),
+        let road = mosaic::picture_place(self, &home, passage.size).map(|place| Road {
+            home: place,
             game: [left - x, top - y, width, height],
             scale: home.layout.scale,
         });
-        let is_changed = (passage.framed, passage.road) != (framed, road);
-        (passage.framed, passage.road) = (framed, road);
-        is_changed
+        std::mem::replace(&mut passage.road, road) != road
     }
 
-    /// The picture of the game the home shows large, when nothing covers it.
-    fn shown_picture(&self) -> Option<Picture> {
-        let (looks, layout) = (self.looks.as_ref()?, self.layout.get()?);
-        let wanted = crate::pages::shown_look(self, &layout)?;
-        let is_there = looks.is_shown(&wanted) && self.is_home_at_top();
-        looks.get(&wanted).filter(|_| is_there)?.picture
+    /// The last picture of the game the home shows large, when nothing covers it.
+    fn shown_picture(&self, window: &Window) -> Option<Picture> {
+        let looks = self.looks.as_ref()?;
+        let wanted = mosaic::front_look(self, window)?;
+        let is_there = looks.is_shown(&wanted) && self.is_front_in_place();
+        let picture = looks.get(&wanted).filter(|_| is_there)?.picture;
+        picture.filter(|picture| picture.is_last)
     }
 
-    /// The ground of the home, once it shows the game that was left as it will stay.
-    fn home_as_left(&self, passage: &Passage) -> Option<Rgb> {
-        let shown = self.library.as_ref()?.games().get(self.page())?;
-        let played = shown.last_played.map_or(0, seconds);
-        let (looks, layout) = (self.looks.as_ref()?, self.layout.get()?);
-        let wanted = crate::pages::shown_look(self, &layout)?;
-        let is_it = shown.key == passage.game && played >= passage.left_at;
-        (is_it && looks.is_shown(&wanted))
-            .then(|| looks.get(&wanted).map(|look| look.palette.ground))?
+    /// Whether the home shows the game that was left as it will stay.
+    fn is_home_as_left(&self, passage: &Passage) -> bool {
+        let played = |game: &Game| game.last_played.map_or(0, seconds);
+        let is_it = |game: &Game| game.key == passage.game && played(game) >= passage.left_at;
+        let (home, _) = passage.home();
+        let wanted = mosaic::front_look(self, &home);
+        self.shown().is_some_and(is_it)
+            && (self.looks.as_ref().zip(wanted)).is_some_and(|(looks, wanted)| {
+                // Asked for before the home shows it.
+                looks.get(&wanted);
+                looks.is_shown(&wanted)
+            })
     }
 
     /// Called at each image. Returns whether the view changed.
@@ -647,7 +607,7 @@ impl State {
         if !is_ending || is_turned || closed.is_some() && !is_home {
             return false;
         }
-        let ground = closed.and_then(|_| self.home_as_left(passage));
+        let is_ready = closed.is_some() && self.is_home_as_left(passage);
         if closed.is_some_and(|at| now - at > motion::LEFT) || passage.step == 0 {
             return false;
         }
@@ -655,10 +615,10 @@ impl State {
         let (x, y) = passage.began.within(&window);
         let is_moved = self.aim(passage, [left + x, top + y, width, height]);
         // It waits for the end of the game, then for the home to be the one of now.
-        let least = match (closed, ground) {
-            (None, _) => GAME_COMES + 1,
-            (Some(_), None) => HOME_GONE,
-            (Some(_), Some(_)) => 0,
+        let least = match closed {
+            None => GAME_COMES + 1,
+            Some(_) if !is_ready => HOME_GONE,
+            Some(_) => 0,
         };
         let steps = passage.steps_due(now);
         let step = passage
@@ -667,10 +627,6 @@ impl State {
             .max(least.min(passage.step));
         if step != passage.step || is_moved {
             passage.step = step;
-            if let Some(ground) = ground.filter(|_| !passage.sees_game()) {
-                // Its last picture may give the game other colours: only that picture is seen.
-                passage.ground = ground;
-            }
             passage.draw();
         }
         if !passage.sees_game() {
@@ -679,16 +635,14 @@ impl State {
         true
     }
 
-    /// What is under the home and the game: the ground, the picture, the dither over it.
+    /// What is under the home and the game: the ground and the picture.
     pub(crate) fn passage_ground(&self) -> Option<El> {
         let passage = self
             .passage
             .as_ref()
             .filter(|passage| passage.has_picture())?;
-        let framed = passage.framed?;
         let (width, height) = passage.window.get().layout.window;
         let (_, (left, top)) = passage.home();
-        let whole = |key: &'static str| el().key(key).absolute(0.0, 0.0).size(width, height);
         // Until the game shows something, the still picture is what is known of it.
         let screen = match (&passage.left_on, &self.screen) {
             (Some(surface), _) => Some(surface),
@@ -713,26 +667,17 @@ impl State {
                 .live_rect(&passage.place)
                 .image_filter(ImageFilter::Nearest)
         });
-        let columns = f32::from(framed.frame.width.div_ceil(framed.frame.dot.into()));
-        let lines = lines(framed.frame, height / framed.height()) as f32;
-        let dot = f32::from(framed.frame.dot) * framed.unit;
-        let seam = whole("passage-seam")
-            .pixels_wrap(
-                &passage.seam,
-                [left, top, columns * dot, lines * dot],
-                PixelsWrap::Extend,
-            )
-            .image_filter(ImageFilter::Nearest);
         // The road is in the window of the home.
         let home = el().key("passage-home").absolute(left, top);
         let home = home.size(width, height).children(moving);
         Some(
-            whole("passage")
+            el().key("passage")
+                .absolute(0.0, 0.0)
+                .size(width, height)
                 .fill(colour::rgb(passage.ground))
                 .inert()
                 .a11y_hidden()
-                .child(home)
-                .child(seam),
+                .child(home),
         )
     }
 }
@@ -740,8 +685,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::Palette;
-    use crate::pixel::{Art, Image, compose};
+    use crate::layout::Layout;
 
     /// Upright, sideways, in a window, and their scale.
     const WINDOWS: [((f32, f32), f32); 4] = [
@@ -752,67 +696,29 @@ mod tests {
     ];
     const SIZES: [(usize, usize); 2] = [(240, 160), (256, 192)];
 
-    /// Each window and each console, with a game's screen somewhere in it.
-    fn each(mut check: impl FnMut(Framed, Road, (usize, usize), f32)) {
+    /// Each window and each console, from a picture that is cut by its card to a game's screen.
+    fn each(mut check: impl FnMut(Road)) {
         for (window, scale) in WINDOWS {
-            let layout = Layout::new(window, 0.0, scale);
-            for (has_grid, has_next) in [(false, false), (false, true), (true, false)] {
-                for size in SIZES {
-                    let framed = Framed::of(&layout, has_grid, has_next);
-                    let wide = (window.0 * 0.6 * scale).round() / scale;
-                    let tall = (wide * size.1 as f32 / size.0 as f32 * scale).round() / scale;
-                    let game = [20.0, 4.0, wide, tall];
-                    let home = framed.picture(size);
-                    check(framed, Road { home, game, scale }, size, window.1);
-                }
+            for size in SIZES {
+                let side =
+                    |pixels: usize| pixels as f32 * (window.0 / 200.0 * scale).ceil() / scale;
+                let home = [-12.0, -30.0, side(size.0), side(size.1)];
+                let wide = (window.0 * 0.6 * scale).round() / scale;
+                let tall = (wide * size.1 as f32 / size.0 as f32 * scale).round() / scale;
+                let game = [20.0, 4.0, wide, tall];
+                check(Road { home, game, scale });
             }
         }
-    }
-
-    /// Another colour for each pixel, but never that of a ground.
-    fn picture((width, height): (usize, usize)) -> Art {
-        let mut art = Art::new(width, height, [0; 3]);
-        for (at, pixel) in art.pixels.iter_mut().enumerate() {
-            *pixel = [255, (at % width) as u8, (at / width) as u8];
-        }
-        art
     }
 
     #[test]
     fn the_first_step_is_the_home_exactly() {
-        each(|framed, road, size, _| {
-            assert_eq!(road.at(0), road.home);
-            let art = picture(size);
-            let palette = Palette::house();
-            let frame = Frame {
-                peek: 0,
-                ..framed.frame
-            };
-            let home = compose(frame, (&Image::Picture(art.clone()), &palette), None);
-            let (columns, _, seam) = ground(frame, palette.ground, Back::NOT);
-            let units = road.home.map(|side| side / framed.unit);
-            let dot = usize::from(frame.dot);
-            for (at, pixel) in home.pixels.iter().enumerate() {
-                let (x, y) = (at % home.width, at / home.width);
-                let is_ground = seam[(y / dot * columns as usize + x / dot) * 4 + 3] > 0;
-                let of = |at: usize, start: usize, count: usize| {
-                    let within = (at as f32 + 0.5 - units[start]) / units[start + 2];
-                    (0.0..1.0)
-                        .contains(&within)
-                        .then_some((within * count as f32) as usize)
-                };
-                let seen = match (of(x, 0, size.0), of(y, 1, size.1)) {
-                    (Some(x), Some(y)) if !is_ground => art.pixels[y * size.0 + x],
-                    _ => palette.ground,
-                };
-                assert_eq!(*pixel, seen, "({x}, {y}) of {frame:?}");
-            }
-        });
+        each(|road| assert_eq!(road.at(0), road.home));
     }
 
     #[test]
     fn the_last_step_is_the_game_exactly() {
-        each(|_, road, _, _| {
+        each(|road| {
             for step in MOVES.1..=GAME {
                 assert_eq!(road.at(step), road.game);
             }
@@ -823,7 +729,7 @@ mod tests {
 
     #[test]
     fn the_character_goes_straight_from_one_place_to_the_other() {
-        each(|_, road, _, _| {
+        each(|road| {
             let character =
                 |place: [f32; 4]| [0, 1].map(|side| place[side] + place[side + 2] / 2.0);
             let (from, to) = (character(road.home), character(road.game));
@@ -865,29 +771,6 @@ mod tests {
         // On a slow phone the game is not waited for.
         assert!(steps(&[0.3, 0.6, 2.0])[2] > GAME);
         assert!(steps(&[2.0])[0] > GAME);
-    }
-
-    #[test]
-    fn the_dither_is_gone_from_the_picture_when_it_arrives() {
-        each(|framed, road, _, height| {
-            let back = Back {
-                gone: 1.0,
-                bottom: (road.game[1] + road.game[3]) / framed.height(),
-                tall: height / framed.height(),
-            };
-            let (columns, lines, seam) = ground(framed.frame, [0; 3], back);
-            let dot = framed.unit * f32::from(framed.frame.dot);
-            for at in 0..(columns * lines) as usize {
-                let (x, y) = (at % columns as usize, at / columns as usize);
-                let (x, y) = ((x as f32 + 0.5) * dot, (y as f32 + 0.5) * dot);
-                let [left, top, width, height] = road.game;
-                let is_over = x > left && x < left + width && y > top && y < top + height - dot;
-                assert!(
-                    !is_over || seam[at * 4 + 3] == 0,
-                    "({x}, {y}) of {framed:?}"
-                );
-            }
-        });
     }
 
     #[test]

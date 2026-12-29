@@ -420,6 +420,7 @@ fn home(updates: Option<Updates>, games: usize) -> Runtime<State> {
         title: "Made up".to_owned(),
         console: Console::ALL[0],
         cover: None,
+        logo: None,
         last_played: Some(SystemTime::now()),
         picture: None,
         place: library::Place::OnDevice(None),
@@ -518,8 +519,8 @@ fn the_arrows_reach_the_line_at_the_top_and_come_back() {
         assert_eq!(press(&mut screen, Key::Up), "update-install");
         assert_eq!(press(&mut screen, Key::Up), "update-install");
         assert_eq!(press(&mut screen, Key::Down), "resume");
-        assert_eq!(press(&mut screen, Key::Down), "saves");
-        assert_eq!(press(&mut screen, Key::Up), "resume");
+        assert_eq!(press(&mut screen, Key::Right), "saves");
+        assert_eq!(press(&mut screen, Key::Up), "update-install");
     }
 }
 
@@ -853,13 +854,8 @@ fn alone(updates: &Updates) -> Runtime<State> {
 #[test]
 fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
     for window in [PHONE, (PHONE.1, PHONE.0), (1280.0, 800.0)] {
-        // Alone on the home, at the end of the home with many games, and in "All games".
-        for (games, open) in [
-            (0, None),
-            (30, None),
-            (1, Some("all-games")),
-            (30, Some("search")),
-        ] {
+        // Alone on the home, and in "All games".
+        for (games, open) in [(0, None), (1, Some("all-games")), (30, Some("all-games"))] {
             let phone = Phone::new();
             phone.server.publish_apks(&[]);
             phone.last_looked(MINUTE);
@@ -869,17 +865,10 @@ fn the_button_is_reached_with_a_gamepad_and_with_a_finger_in_every_shape() {
             frames(&mut screen);
             let at = format!("in {window:?} with {games} games, after {open:?}");
             if let Some(open) = open {
-                // A window has no such buttons: each has its key.
-                if screen.find(open).is_some() {
-                    screen.click(open);
-                } else {
-                    let key = if open == "search" { "/" } else { "g" };
-                    screen.key(KeyEvent::from(Key::Text(key.to_owned())));
-                }
+                screen.click(open);
                 frames(&mut screen);
             }
-            // At the end of the home with many games it takes a scroll, nowhere else.
-            if open.is_some() || games == 0 {
+            {
                 for words in [
                     strings::CHECK_FOR_UPDATES,
                     &strings::version(version("0.1.0-beta.4")),

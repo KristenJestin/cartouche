@@ -3,6 +3,7 @@
 mod accounts;
 mod add;
 mod brush;
+mod card;
 mod controls;
 mod curtain;
 mod games;
@@ -16,6 +17,7 @@ pub mod layout;
 pub mod library;
 pub mod looks;
 mod measure;
+mod mosaic;
 mod pages;
 pub mod palette;
 mod passage;

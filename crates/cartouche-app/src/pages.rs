@@ -1,36 +1,31 @@
-//! The home and its grid, drawn in pixels: one game at a time in its own colours, or the last one
-//! above the others.
+//! The home when it has no game, the grid of all the games, and what is said over them.
 
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use cartouche_core::layout::Button as Console;
-use cartouche_input::{Action, Of};
 use cartouche_library::{Error, Key};
 use rune::{
-    Align, Color, El, FocusGroupAxis, ImageFilter, OverscrollBehavior, PixelsWrap, ScrollPos,
-    ScrollSnapAlign, ScrollSnapStop, ScrollSnapType, ScrollSpec, Tx, col, el, row, text,
-    text_input,
+    Color, El, FocusGroupAxis, ImageFilter, PixelsWrap, ScrollPos, ScrollSpec, Tx, col, el, row,
+    text, text_input,
 };
 
 use crate::brush::{Brush, Button};
 use crate::controls::CHANGE_KEYS;
 use crate::games::Server;
-use crate::home::{CLOSE_ALL, HOME, PAGES, RESULTS, SEARCH_FIELD, State, page_key};
+use crate::home::{CLOSE_ALL, RESULTS, SEARCH_FIELD, State};
 use crate::layout::{Layout, Shape};
-use crate::library::{Game, Library, Place};
-use crate::looks::{Look, Looks, Subject, Wanted};
+use crate::library::{Library, Place};
+use crate::looks::{Look, Looks, Room, Subject, Wanted};
+use crate::mosaic::mosaic;
 use crate::palette::{DIM, Palette, Rgb, SlabColours, TEXT, WARNING};
-use crate::passage::{HomeSeen, Passage};
+use crate::passage::Passage;
 use crate::pixel::Frame;
-use crate::saves;
 use crate::sprites::Mark;
 use crate::strings;
 use crate::theme::{colour, motion, size, type_};
 use crate::update::{Check, Step, Updates, Version, Way};
 
-/// What is said at the top of the home, and the button of its last line.
-pub(crate) const BAND: &str = "band-lines";
+/// The button of the line of a newer version.
 pub(crate) const INSTALL: &str = "update-install";
 
 /// What the parts of the screen need to know of the window.
@@ -47,6 +42,10 @@ impl Window {
     /// A whole number of the screen's pixels.
     pub(crate) fn whole(&self, points: f32) -> f32 {
         (points * self.layout.scale).round() / self.layout.scale
+    }
+
+    pub(crate) fn is_upright(&self) -> bool {
+        self.layout.shape == Shape::Portrait
     }
 
     pub(crate) fn is_wide(&self) -> bool {
@@ -105,94 +104,28 @@ pub(crate) fn home(s: &State, window: &Window, now: SystemTime) -> El {
         .key("home-screen")
         .absolute(0.0, 0.0)
         .size(width, height)
-        .fill(colour::rgb(Palette::house().ground));
+        .fill(colour::rgb(Palette::house().ground))
+        .child(s.brush(Palette::house()).slate(window.layout.window));
     if let Some(why) = s.unreadable() {
-        return screen
-            .child(slate(s, window))
-            .child(alone(s, window, &unreadable(&why)));
+        return screen.child(alone(s, window, &unreadable(&why)));
     }
     let Some(library) = &s.library else {
         // The time to read a list from the disk: nothing to say yet.
         return screen;
     };
     if library.games().is_empty() {
-        let palette = Palette::house();
-        return screen
-            .child(alone(s, window, &EMPTY))
-            .children(band(s, window, &palette, width));
+        let brush = s.brush(Palette::house());
+        let room = width - window.left() - 22.0;
+        let lines = news(s, &brush, room).into_iter().map(|line| line.row);
+        return screen.child(alone(s, window, &EMPTY)).child(
+            col()
+                .key("band")
+                .absolute(window.left(), window.safe[0].max(6.0))
+                .w(room)
+                .children(lines),
+        );
     }
-    let shown = s.page();
-    let games = library.games();
-    let subject = Subject::of(&games[shown]);
-    let (frame, _) = head_or_page(s, &window.layout, games.len());
-    // Its image and its ground are under all this while the game comes or goes.
-    let screen = if is_bare(s, shown) {
-        // Under the last game, the others keep theirs.
-        let head = window.layout.head;
-        let under = s.has_grid().then(|| {
-            el().key("others-ground")
-                .absolute(0.0, head)
-                .size(width, height - head)
-                .clip_y()
-                .child(el().absolute(0.0, -head).child(slate(s, window)))
-        });
-        screen.fill(Color::TRANSPARENT).children(under)
-    } else {
-        screen.children(s.has_grid().then(|| slate(s, window)))
-    };
-    let look = look(s, subject.clone(), next(games, shown, s), frame);
-    let palette = look.map_or_else(|| subject.first_palette(), |look| look.palette);
-    let (list, over) = if s.has_grid() {
-        (grid_home(s, library, window, now), width)
-    } else {
-        let peek = if shown + 1 < games.len() {
-            window.layout.peek()
-        } else {
-            0.0
-        };
-        (pages(s, library, window, now), width - peek)
-    };
-    screen.child(list).children(band(s, window, &palette, over))
-}
-
-fn slate(s: &State, window: &Window) -> El {
-    s.brush(Palette::house()).slate(window.layout.window)
-}
-
-fn next(games: &[Game], rank: usize, s: &State) -> Option<Subject> {
-    if s.has_grid() {
-        return None;
-    }
-    games.get(rank + 1).map(Subject::of)
-}
-
-fn head_or_page(s: &State, layout: &Layout, count: usize) -> (Frame, f32) {
-    if s.has_grid() {
-        layout.head()
-    } else {
-        (layout.page(s.page() + 1 < count), layout.cell())
-    }
-}
-
-/// How the game that is shown large is asked for.
-pub(crate) fn shown_look(s: &State, layout: &Layout) -> Option<Wanted> {
-    let games = s.library.as_ref()?.games();
-    let game = games.get(s.page())?;
-    Some(Wanted {
-        game: Subject::of(game),
-        next: next(games, s.page(), s),
-        frame: head_or_page(s, layout, games.len()).0,
-    })
-}
-
-/// Whether this is the game that comes or goes, without its image nor its ground.
-fn is_bare(s: &State, rank: usize) -> bool {
-    let seen = s.passage.as_ref().map(Passage::home_seen);
-    rank == s.page() && seen == Some(HomeSeen::Words)
-}
-
-fn look(s: &State, game: Subject, next: Option<Subject>, frame: Frame) -> Option<Look> {
-    s.looks.as_ref()?.get(&Wanted { game, next, frame })
+    screen.children(mosaic(s, window, library.games(), now))
 }
 
 /// The image of a game over what holds it, `unit` points to a unit: its pixels are whole ones of
@@ -213,370 +146,21 @@ fn image(look: &Look, frame: Frame, unit: f32) -> El {
         .transition(motion::fade())
 }
 
-/// One page per game, side by side.
-fn pages(s: &State, library: &Rc<Library>, window: &Window, now: SystemTime) -> El {
-    let (width, height) = window.layout.window;
-    let games = library.games();
-    let page = |(rank, game): (usize, &Game)| {
-        let frame = window.layout.page(rank + 1 < games.len());
-        let look = look(s, Subject::of(game), next(games, rank, s), frame);
-        page(
-            s,
-            (rank, game),
-            games.get(rank + 1),
-            look,
-            frame,
-            window,
-            now,
-        )
-        .scroll_snap_align(ScrollSnapAlign::Start)
-        // One swipe, one game.
-        .scroll_snap_stop(ScrollSnapStop::Always)
-    };
-    row()
-        .key(PAGES)
-        .absolute(0.0, 0.0)
-        .size(width, height)
-        .scroll_x()
-        .scroll_snap_type(ScrollSnapType::x_mandatory())
-        .overscroll_behavior_x(OverscrollBehavior::None)
-        .on_scroll_snap(|s: &mut State, key| s.page_stopped(key))
-        .child(row().h(height).children(games.iter().enumerate().map(page)))
-}
-
-fn page(
-    s: &State,
-    (rank, game): (usize, &Game),
-    next: Option<&Game>,
-    look: Option<Look>,
-    frame: Frame,
-    window: &Window,
-    now: SystemTime,
-) -> El {
-    let (width, height) = window.layout.window;
-    let palette = look
-        .as_ref()
-        .map_or_else(|| Subject::of(game).first_palette(), |look| look.palette);
-    let peek = if next.is_some() {
-        window.layout.peek()
-    } else {
-        0.0
-    };
-    let is_bare = is_bare(s, rank);
-    let cell = window.layout.cell();
-    let mut page = el().key(page_key(rank)).size(width, height).children(
-        look.as_ref()
-            .map(|look| image(look, frame, cell).hidden(is_bare)),
-    );
-    if !is_bare {
-        page = page.fill(colour::rgb(palette.ground));
-    } else if let (Some(look), true) = (&look, peek > 0.0) {
-        // What shows of the next game goes with the words.
-        let whole = [f32::from(frame.width), f32::from(frame.height)].map(|units| units * cell);
-        page = page.child(
-            el().key("next-look")
-                .absolute(width - peek, 0.0)
-                .size(peek, height)
-                .pixels_wrap(
-                    look.image.pixels(),
-                    [peek - width, 0.0, whole[0], whole[1]],
-                    PixelsWrap::Extend,
-                )
-                .image_filter(ImageFilter::Nearest),
-        );
-    }
-    if let Some(next) = next {
-        // A finger needs more than what shows of it.
-        let zone = peek.max(44.0);
-        let mut beside = el()
-            .key("beside")
-            .absolute(width - zone, 0.0)
-            .size(zone, height)
-            .role("button")
-            .label(format!("{}, {}", strings::NEXT_GAME, next.title))
-            .on_press(|s: &mut State, tx: &mut Tx| s.turn_page(1, tx));
-        if window.is_wide() {
-            let place = match next.place {
-                Place::Elsewhere { .. } => Some(strings::ON_YOUR_SERVER),
-                Place::OnDevice(_) => None,
-            };
-            let inside = peek - window.layout.cell() - 2.0 * 24.0;
-            beside = beside.child(
-                col()
-                    .pin(None, None, Some(24.0), Some(84.0))
-                    .w(inside)
-                    .items_end()
-                    .child(
-                        name(&next.title, inside, &[(31.0, 3), (25.0, 4)], window)
-                            .align(Align::End),
-                    )
-                    .children(place.map(|place| {
-                        text(place)
-                            .mt(8.0)
-                            .max_w(inside)
-                            .align(Align::End)
-                            .wrap()
-                            .font(type_::words(window.layout.scale))
-                            .color(colour::words_dim())
-                    })),
-            );
-        }
-        page = page.child(beside);
-    }
-    let words = words(s, Some(rank), game, &palette, peek, window, now);
-    page.child(words)
-}
-
-/// The name of a game, when it was played, and what can be done. `rank`: of its page, if it is not
-/// above a grid.
-fn words(
-    s: &State,
-    rank: Option<usize>,
-    game: &Game,
-    palette: &Palette,
-    peek: f32,
-    window: &Window,
-    now: SystemTime,
-) -> El {
-    let (width, height) = window.layout.window;
-    let left = window.left();
-    let right = if peek > 0.0 { peek } else { window.safe[1] };
-    let room = width - left - right - 22.0;
-    let is_shown = rank.is_none_or(|rank| rank == s.page());
-    // Each page has the same buttons: the names are those of the one that is shown.
-    let key = |name: &str| match rank {
-        Some(rank) if !is_shown => format!("{name}-{rank}"),
-        _ => name.to_owned(),
-    };
-    let is_head = rank.is_none();
-    let brush = s.brush(*palette);
-    // How large a computer's window is, next to the one of the mock-up.
-    let large = (width / 1900.0).min(height / 1030.0).clamp(0.6, 1.4);
-    let of = |size: f32| (size * large).round();
-    let (title, gaps) = match (window.layout.shape, is_head) {
-        (Shape::Portrait, false) => (
-            name(
-                &game.title,
-                room,
-                &[(62.0, 2), (56.0, 2), (50.0, 3), (44.0, 3), (37.0, 4)],
-                window,
-            ),
-            (10.0, 18.0),
-        ),
-        (Shape::Landscape, false) => (
-            name(
-                &game.title,
-                (width * 0.35).min(room),
-                &[(56.0, 2), (50.0, 2), (44.0, 2), (37.0, 3), (31.0, 4)],
-                window,
-            ),
-            (8.0, 14.0),
-        ),
-        (Shape::Wide, false) => (
-            name(
-                &game.title,
-                (width * 0.33).min(room),
-                &[
-                    (of(150.0), 2),
-                    (of(131.0), 2),
-                    (of(112.0), 2),
-                    (of(93.0), 3),
-                    (of(75.0), 4),
-                ],
-                window,
-            ),
-            (of(26.0), of(30.0)),
-        ),
-        (Shape::Wide, true) => (
-            name(
-                &game.title,
-                (width * 0.24).min(room),
-                &[(of(93.0), 2), (of(75.0), 2), (of(56.0), 3)],
-                window,
-            ),
-            (of(16.0), of(20.0)),
-        ),
-        (_, true) => (
-            name(
-                &game.title,
-                room,
-                &[(37.0, 1), (31.0, 1), (25.0, 2)],
-                window,
-            ),
-            (0.0, 14.0),
-        ),
-    };
-    let title = title
-        .key(key("title"))
-        // Pressed five times in a row, it opens the hidden measure.
-        .on_press(|s: &mut State, tx: &mut Tx| s.name_pressed(tx));
-    let mut state = state_of(game, now);
-    let passage = s.passage.as_ref();
-    let is_starting = is_shown && passage.is_some_and(|p| matches!(p.starting(), Some((true, _))));
-    if is_starting {
-        state.line = strings::STARTING.into();
-    }
-    // On a phone the line of a game above a grid says how many are under it, unless there is
-    // something to say of this one.
-    let others = s.library.as_ref().map_or(0, |all| all.games().len()) - 1;
-    let says_others = is_head && window.layout.shape == Shape::Portrait;
-    let mut block = col().key(key("words")).items_start().child(title);
-    if !says_others || is_starting || !matches!(game.place, Place::OnDevice(_)) {
-        block = block.child(
-            text(&state.line)
-                .key(key("line"))
-                .mt(gaps.0)
-                .max_w(room)
-                .font(type_::words(window.layout.scale))
-                .color(colour::words_dim())
-                .wrap(),
-        );
-    }
-    if let Some(percent) = state.percent {
-        let room = room.min(320.0);
-        block = block.child(steps(percent, room, palette, window).mt(10.0));
-    }
-    block = block.child(
-        buttons(
-            s, &key, game, &state, palette, is_shown, is_head, room, window,
-        )
-        .mt(gaps.1),
-    );
-    if window.layout.shape == Shape::Portrait {
-        block = block.child(if is_head {
-            row()
-                .w(room)
-                .min_h(size::TOUCH)
-                .mt(6.0)
-                .gap(8.0)
-                .items_center()
-                .child(
-                    text(strings::others(others))
-                        .key("others")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .font(type_::words(window.layout.scale))
-                        .color(colour::words_dim())
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(10.0)
-                        .child(square(&brush, keys_button(CHANGE_KEYS)))
-                        .child(square(&brush, add_button("add"))),
-                )
-        } else {
-            let all = [
-                all_button(&key("all-games")),
-                add_button(&key("add")),
-                keys_button(&key(CHANGE_KEYS)),
-            ];
-            // Up to the edge of the next game, if it takes that.
-            tools(&brush, all, is_shown, room + 14.0).mt(12.0)
-        });
-    }
-    let under = match (is_head, window.layout.shape) {
-        (false, _) => window.under(),
-        (true, Shape::Portrait) => 4.0,
-        (true, Shape::Landscape) => 18.0,
-        (true, Shape::Wide) => 36.0,
-    };
-    block.pin(Some(left), None, None, Some(under))
-}
-
-/// The buttons of a game. The keys are written beside them on a computer.
-#[allow(clippy::too_many_arguments)]
-fn buttons(
-    s: &State,
-    key: &dyn Fn(&str) -> String,
-    game: &Game,
-    state: &Said,
-    palette: &Palette,
-    is_shown: bool,
-    is_head: bool,
-    room: f32,
-    window: &Window,
-) -> El {
-    let brush = s.brush(*palette);
-    let high = brush.grid.dots(match (window.layout.shape, is_head) {
-        (Shape::Wide, false) if window.layout.window.0 >= 1400.0 => 76.0,
-        (Shape::Portrait, false) | (Shape::Wide, _) => 60.0,
-        _ => 54.0,
-    });
-    const GAP: f32 = 10.0;
-    let (pressed, of) = (game.clone(), game.clone());
-    let main = Button {
-        label: Some(format!("{}, {}", state.action, game.title)),
-        is_held: is_shown && s.passage.as_ref().is_some_and(Passage::is_pressed),
-        is_aside: !is_shown,
-        ..Button::new(key("resume"), state.mark, state.action, move |s, tx| {
-            s.press_game(&pressed, tx);
-        })
-    }
-    .main();
-    let saves = Button {
-        is_aside: !is_shown,
-        ..Button::new(
-            key(saves::SAVES),
-            Mark::Saves,
-            strings::EARLIER_SAVES,
-            move |s, tx| s.open_saves_of(&of, tx),
-        )
-    };
-    if window.is_wide() {
-        let wide = brush.wanted(state.action) + if high > 61.0 { 24.0 } else { 0.0 };
-        let main = brush.button(main, (wide, high), (0.0, 0.0));
-        return hints(s, key, &brush, is_shown, main, saves, room);
-    }
-    let mut beside = vec![saves];
-    if is_head {
-        beside.push(Button::new(
-            "search",
-            Mark::Search,
-            strings::SEARCH,
-            State::open_search,
-        ));
-    }
-    if window.layout.shape == Shape::Landscape {
-        if !is_head {
-            beside.push(all_button(&key("all-games")));
-        }
-        beside.push(add_button(&key("add")));
-        beside.push(keys_button(&key(CHANGE_KEYS)));
-    }
-    let wide = if window.layout.shape == Shape::Portrait {
-        room - beside.len() as f32 * (high + GAP)
-    } else {
-        brush.wanted(state.action).max(196.0)
-    };
-    row()
-        .key(key("buttons"))
-        .gap(GAP)
-        .child(brush.button(main, (brush.grid.dots(wide), high), (0.0, 0.0)))
-        .children(beside.into_iter().map(|one| {
-            let one = Button {
-                is_aside: !is_shown,
-                ..one.alone()
-            };
-            brush.button(one, (high, high), (0.0, 0.0))
-        }))
-}
-
-fn add_button(key: &str) -> Button {
+pub(crate) fn add_button(key: &str) -> Button {
     Button {
         label: Some(strings::ADD_GAME.into()),
         ..Button::new(key, Mark::Add, strings::ADD, State::open_add)
     }
 }
 
-fn keys_button(key: &str) -> Button {
+pub(crate) fn keys_button(key: &str) -> Button {
     Button {
         label: Some(strings::CHANGE_KEYS.into()),
         ..Button::new(key, Mark::Keys, strings::KEYS_CELL, State::open_keys)
     }
 }
 
-fn all_button(key: &str) -> Button {
+pub(crate) fn all_button(key: &str) -> Button {
     Button::new(key, Mark::Grid, strings::ALL_GAMES, State::open_all)
 }
 
@@ -592,157 +176,11 @@ fn small(brush: &Brush, button: Button) -> El {
     brush.button(button, size, (0.0, 0.0))
 }
 
-/// Side by side with their names, or their icons alone when `room` does not hold them.
-fn tools(brush: &Brush, all: [Button; 3], is_shown: bool, room: f32) -> El {
-    const GAP: f32 = 6.0;
-    let whole: f32 = all.iter().map(|one| brush.needs(one) + GAP).sum();
-    let fits = whole - GAP <= room;
-    row().gap(GAP).children(all.into_iter().map(|one| {
-        let one = Button {
-            is_aside: !is_shown,
-            ..one
-        };
-        if fits {
-            small(brush, one)
-        } else {
-            square(brush, one)
-        }
-    }))
-}
-
-/// What a computer's window has beside its one button: each thing to do with its key, that of the
-/// gamepad when that is what is used. All can be pressed.
-fn hints(
-    s: &State,
-    key: &dyn Fn(&str) -> String,
-    brush: &Brush,
-    is_shown: bool,
-    main: El,
-    saves: Button,
-    room: f32,
-) -> El {
-    let on_pad = |button: Console| -> Option<String> {
-        let of = Of::pad(s.controls.pads.in_hands()?);
-        let action = Action::Button(button);
-        let mut all = s.controls.store.keys(&of).all();
-        let (_, keys) = all.find(|(each, _)| *each == action)?;
-        Some(s.controls.key_name(&of, keys.first()?))
-    };
-    let hint = |button: Button, keyboard: Option<&str>, pad: Option<Console>| {
-        // Without a button of the gamepad that does it, the focus goes there. The keys that are
-        // arrows are the icon itself.
-        let cap = if s.controls.by_pad {
-            pad.and_then(on_pad)
-        } else {
-            keyboard.map(str::to_owned)
-        };
-        let button = Button {
-            cap,
-            is_aside: !is_shown,
-            ..button
-        };
-        small(brush, button)
-    };
-    let count = s
-        .library
-        .as_ref()
-        .map_or(0, |library| library.games().len());
-    let saves = Button {
-        name: strings::SAVES.into(),
-        ..saves
-    };
-    let mut line = row()
-        .key(key("buttons"))
-        .max_w(room)
-        .flex_wrap()
-        .items_center()
-        .gap(12.0)
-        .child(main)
-        .child(hint(saves, Some("S"), Some(Console::X)));
-    if s.has_grid() {
-        let search = Button::new(
-            key("search"),
-            Mark::Search,
-            strings::SEARCH,
-            State::open_search,
-        );
-        line = line.child(hint(search, Some("/"), None));
-    } else {
-        if s.page() > 0 {
-            let name = strings::PREVIOUS_GAME;
-            let previous = Button::new(key("previous"), Mark::Back, name, |s, tx| {
-                s.turn_page(-1, tx);
-            });
-            line = line.child(hint(previous, None, Some(Console::L)));
-        }
-        if s.page() + 1 < count {
-            let name = strings::NEXT_GAME;
-            let next = Button::new(key("next"), Mark::Next, name, |s, tx| s.turn_page(1, tx));
-            line = line.child(hint(next, None, Some(Console::R)));
-        }
-        let all = all_button(&key("all-games"));
-        line = line.child(hint(all, Some("G"), Some(Console::Y)));
-    }
-    line.child(hint(add_button(&key("add")), Some("+"), None))
-        .child(hint(keys_button(&key(CHANGE_KEYS)), Some("K"), None))
-}
-
-/// What is said of a game, and what its main button does.
-struct Said {
-    line: String,
-    action: &'static str,
-    mark: Mark,
-    /// Of it that came to the device.
-    percent: Option<u64>,
-}
-
-fn state_of(game: &Game, now: SystemTime) -> Said {
-    let (line, action, mark, percent) = match game.place {
-        Place::OnDevice(_) => match game.last_played {
-            Some(at) => (
-                saves::list::when_left(at, now),
-                strings::CONTINUE,
-                Mark::Play,
-                None,
-            ),
-            None => (
-                strings::NEVER_PLAYED.into(),
-                strings::PLAY,
-                Mark::Play,
-                None,
-            ),
-        },
-        Place::Elsewhere {
-            done,
-            total,
-            downloading,
-        } => {
-            let percent = percent(done, total);
-            if downloading {
-                let line = strings::coming_down(percent);
-                (line, strings::STOP, Mark::Stop, Some(percent))
-            } else if done > 0 {
-                let line = strings::partly_here(percent);
-                (line, strings::GET_REST, Mark::Get, Some(percent))
-            } else {
-                let line = strings::not_here_yet(total);
-                (line, strings::GET_GAME, Mark::Get, None)
-            }
-        }
-    };
-    Said {
-        line,
-        action,
-        mark,
-        percent,
-    }
-}
-
-fn percent(done: u64, total: u64) -> u64 {
+pub(crate) fn percent(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or_default().min(100)
 }
 
-/// How much of a game came, in steps of one pixel of the buttons' edges.
+/// How much came, in steps of one pixel of the buttons' edges.
 pub(crate) fn steps(percent: u64, width: f32, palette: &Palette, window: &Window) -> El {
     let step = window.whole(size::NOTCH);
     let steps = (width * percent as f32 / 100.0 / step).round();
@@ -800,59 +238,6 @@ pub(crate) fn edged(window: &Window, fill: Color) -> El {
     row()
         .child(part("across", 0.0, notch))
         .child(part("down", notch, 0.0))
-}
-
-/// The last game, and the others under it.
-fn grid_home(s: &State, library: &Rc<Library>, window: &Window, now: SystemTime) -> El {
-    let (width, height) = window.layout.window;
-    let game = &library.games()[0];
-    let subject = Subject::of(game);
-    let (frame, unit) = window.layout.head();
-    let look = look(s, subject.clone(), None, frame);
-    let palette = look
-        .as_ref()
-        .map_or_else(|| subject.first_palette(), |look| look.palette);
-    let is_bare = is_bare(s, 0);
-    let head = el()
-        .key("head")
-        .size(width, window.layout.head)
-        // Back from the grid by keys, the game is seen with its buttons.
-        .on_focus_within_change(|_: &mut State, inside, tx: &mut Tx| {
-            if inside && tx.focus_visible() {
-                tx.scroll_to_y(HOME, 0.0);
-            }
-        })
-        .fill(if is_bare {
-            Color::TRANSPARENT
-        } else {
-            colour::rgb(palette.ground)
-        })
-        .children(
-            look.as_ref()
-                .map(|look| image(look, frame, unit).hidden(is_bare)),
-        )
-        .child(words(s, None, game, &palette, 0.0, window, now));
-    let others = Rc::new((1..library.games().len()).collect());
-    let content = col()
-        .key("content")
-        .w_full()
-        .pb(window.bottom)
-        .child(head)
-        .child(grid(s, library, others, window))
-        .children(
-            s.updates
-                .as_ref()
-                .map(|u| betas(u, &s.brush(Palette::house()), window)),
-        );
-    col()
-        .key(HOME)
-        .absolute(0.0, 0.0)
-        .size(width, height)
-        .scroll(ScrollSpec::default())
-        .on_scroll_offset_state(|s: &mut State, at: ScrollPos, tx: &mut Tx| {
-            s.home_scrolled(at, tx);
-        })
-        .child(content)
 }
 
 /// Every game of `shown`, line after line.
@@ -917,11 +302,10 @@ impl Tiles {
         let game = &self.library.games()[index];
         let (width, height) = (self.layout.grid.width, self.layout.grid.height);
         let (frame, unit) = self.layout.tile();
-        let subject = Subject::of(game);
+        let subject = Subject::of(game).without_logo();
         let wanted = Wanted {
             game: subject.clone(),
-            next: None,
-            frame,
+            room: Room::Frame(frame),
         };
         let look = self.looks.as_ref().and_then(|looks| looks.get(&wanted));
         let palette = look
@@ -1120,8 +504,12 @@ fn unreadable(why: &Error) -> Alone {
 fn alone(s: &State, window: &Window, said: &Alone) -> El {
     let (width, height) = window.layout.window;
     let palette = Palette::house();
-    let frame = window.layout.page(false);
-    let look = look(s, Subject::default(), None, frame);
+    let frame = window.layout.page();
+    let wanted = Wanted {
+        game: Subject::default(),
+        room: Room::Frame(frame),
+    };
+    let look = s.looks.as_ref().and_then(|looks| looks.get(&wanted));
     let left = window.left();
     let room = (width - left - 22.0 - window.safe[1]).min(match window.layout.shape {
         Shape::Portrait => 560.0,
@@ -1174,25 +562,6 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
         .size(width, height)
         .children(look.map(|look| image(&look, frame, window.layout.cell())))
         .child(words)
-}
-
-/// What is about updates at the end of the grid, until the app has settings.
-fn betas(updates: &Updates, brush: &Brush, window: &Window) -> El {
-    let [_, right, _, left] = window.safe;
-    let room = window.layout.window.0 - left - right - 2.0 * 22.0;
-    row()
-        .key("about-updates")
-        .w_full()
-        .pt(20.0)
-        .pb(8.0)
-        .pl(left + 22.0)
-        // Reached by keys, it is seen whole: what a look answers is under its button.
-        .on_focus_within_change(|_: &mut State, inside, tx: &mut Tx| {
-            if inside && tx.focus_visible() {
-                tx.scroll_to_y(HOME, f32::MAX);
-            }
-        })
-        .child(about_updates(updates, brush, room))
 }
 
 /// The switch of the betas, the look the player asks for, and the version that runs.
@@ -1273,62 +642,21 @@ fn switch(updates: &Updates, brush: &Brush) -> El {
         )
 }
 
-/// A line of the band, with how high it is.
-struct Line {
-    row: El,
-    height: f32,
+/// A line at the top of the home, with how high it is.
+pub(crate) struct Line {
+    pub row: El,
+    pub height: f32,
 }
 
-/// At the top of the home, when there is something to say of the player's server, of the saves it
-/// does not have, or of a newer version. The rest of the screen does not move.
-fn band(s: &State, window: &Window, palette: &Palette, width: f32) -> Option<El> {
-    let room = width - window.left() - 22.0;
-    let brush = s.brush(*palette);
-    let lines: Vec<Line> = server_line(s, &brush, room)
+/// What there is to say of the player's server, of the saves it does not have, and of a newer
+/// version.
+pub(crate) fn news(s: &State, brush: &Brush, room: f32) -> Vec<Line> {
+    let updates = s.updates.as_ref();
+    let update = updates.and_then(|updates| update_line(updates, brush, room));
+    server_line(s, brush, room)
         .into_iter()
-        .chain(
-            s.updates
-                .as_ref()
-                .and_then(|u| update_line(u, &brush, room)),
-        )
-        .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let cell = window.layout.cell();
-    let high: f32 = lines.iter().map(|line| line.height).sum();
-    // Its edge is on the pixels of the image under it.
-    let high = ((window.safe[0].max(6.0) + high + 6.0) / cell).ceil() * cell;
-    let ground = colour::rgb(palette.ground);
-    let looks = s.looks.as_ref()?;
-    Some(
-        el().key("band")
-            .absolute(0.0, 0.0)
-            .size(width, high + 8.0 * cell)
-            .transition(motion::fade())
-            .child(
-                el().key("band-ground")
-                    .absolute(0.0, 0.0)
-                    .size(width, high)
-                    .fill(ground),
-            )
-            .child(
-                el().key("band-edge")
-                    .absolute(0.0, high)
-                    .size(width, 8.0 * cell)
-                    .inert()
-                    .pixels_tile(looks.edge(), [8.0 * cell, 8.0 * cell])
-                    .pixels_tint(ground)
-                    .image_filter(ImageFilter::Nearest),
-            )
-            .child(
-                col()
-                    .key(BAND)
-                    .absolute(window.left(), window.safe[0].max(6.0))
-                    .w(room)
-                    .children(lines.into_iter().map(|line| line.row)),
-            ),
-    )
+        .chain(update)
+        .collect()
 }
 
 /// Words, and what can be done about them.

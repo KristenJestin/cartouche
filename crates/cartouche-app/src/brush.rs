@@ -11,7 +11,7 @@ use rune::tok::TextStyle;
 use rune::{El, ImageFilter, Pixels, Tx, el, text};
 
 use crate::home::State;
-use crate::palette::{KeyColours, Keys, Palette, Rgb, SlabColours, TEXT, mix};
+use crate::palette::{DIM, KeyColours, Keys, Palette, Rgb, SlabColours, TEXT, mix, slate};
 use crate::pixel::slate_art;
 use crate::press::{Pose, Press, Presses};
 use crate::sprites::{self, BASE, Drawn, GLOW, LIP, MARGIN, Mark, Shape, Sprite};
@@ -86,6 +86,8 @@ enum Which {
     Button(Shape, usize, usize, KeyColours, Drawn),
     Slab(usize, usize, SlabColours, Pose),
     Slate(usize, usize),
+    Stand(usize, usize, Rgb, Pose),
+    Dashes(usize, usize),
     /// Its side, which of its arms are held.
     Cross(usize, usize, Keys),
     /// Its ends in hundredths.
@@ -151,6 +153,7 @@ pub(crate) struct Brush<'a> {
 }
 
 /// A button with an icon and a name.
+#[derive(Clone)]
 pub(crate) struct Button {
     pub key: String,
     pub mark: Option<Mark>,
@@ -168,10 +171,10 @@ pub(crate) struct Button {
     /// One of a list: its words start where those of the others do.
     pub is_row: bool,
     pub is_off: bool,
-    /// Seen, but on a page that is not the one shown: the keyboard does not go there.
-    pub is_aside: bool,
     /// Something else says that it is pressed.
     pub is_held: bool,
+    /// When it is neither the main one nor as the others.
+    pub colours: Option<SlabColours>,
     pub press: Press,
 }
 
@@ -193,8 +196,8 @@ impl Button {
             is_main: false,
             is_row: false,
             is_off: false,
-            is_aside: false,
             is_held: false,
+            colours: None,
             press: Rc::new(press),
         }
     }
@@ -482,10 +485,29 @@ impl Brush<'_> {
         )
     }
 
+    /// What a card stands on. Its size in squares, the base included.
+    pub fn stand(&self, size: (usize, usize), base: Rgb, pose: Pose) -> El {
+        let which = Which::Stand(size.0, size.1, base, pose);
+        let pixels = self
+            .sheet
+            .get(which, || sprites::stand(size, base, TEXT, pose));
+        let around = MARGIN as f32 * self.grid.dot;
+        let all = (size.0 + 2 * MARGIN, size.1 + 2 * MARGIN);
+        image(&pixels, (-around, -around), all, self.grid.dot)
+    }
+
+    /// The edge of a place that is free, likewise.
+    pub fn dashes(&self, size: (usize, usize)) -> El {
+        let pixels = self.sheet.get(Which::Dashes(size.0, size.1), || {
+            sprites::dashes(size, DIM, slate()[3])
+        });
+        image(&pixels, (0.0, 0.0), size, self.grid.dot)
+    }
+
     /// The colours of a button.
     pub fn slab_colours(&self, is_main: bool) -> SlabColours {
         if is_main {
-            self.palette.slab()
+            self.palette.card.main
         } else {
             SlabColours::neutral()
         }
@@ -495,7 +517,9 @@ impl Brush<'_> {
     pub fn button(&self, button: Button, (width, height): (f32, f32), at: (f32, f32)) -> El {
         let (grid, dot) = (self.grid, self.grid.dot);
         let pose = self.pose(&button);
-        let colours = self.slab_colours(button.is_main);
+        let colours = button
+            .colours
+            .unwrap_or_else(|| self.slab_colours(button.is_main));
         let written = if button.is_off {
             mix(colours.ink, colours.base, 0.45)
         } else {
@@ -566,7 +590,7 @@ impl Brush<'_> {
                 )
         });
         let (key, press) = (button.key, button.press);
-        let what = lit(el().key(key.clone()), key.clone(), !button.is_aside)
+        let what = lit(el().key(key.clone()), key.clone())
             .role("button")
             .label(label)
             .size(width, height)
@@ -598,8 +622,8 @@ pub(crate) fn pressable(what: El, key: String, press: Press) -> El {
 
 /// What says that the keyboard or the gamepad comes to it, and draws it itself: Rune has no ring
 /// for it.
-pub(crate) fn lit(what: El, key: String, is_reached: bool) -> El {
-    what.focusable(is_reached).no_focus_ring().on_focus_change(
+pub(crate) fn lit(what: El, key: String) -> El {
+    what.focusable(true).no_focus_ring().on_focus_change(
         move |s: &mut State, is_on, tx: &mut Tx| {
             let is_seen = is_on && tx.focus_visible();
             s.lit(&key, is_seen);

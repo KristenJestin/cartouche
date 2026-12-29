@@ -24,6 +24,24 @@ pub struct Palette {
     hue: f32,
     /// How colourful the game is, from 0 to 1.
     strength: f32,
+    /// Its main button and its card.
+    pub card: CardColours,
+}
+
+/// The colours of a card and of its buttons.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardColours {
+    /// Continue, on every screen: the main colour of the game.
+    pub main: SlabColours,
+    /// The button beside it.
+    pub second: SlabColours,
+    /// What a card is made of, from its darkest, and what is under it.
+    pub tones: [Rgb; 5],
+    pub deep: Rgb,
+    /// Its edge: the light at its top, the line around it, the base it stands on.
+    pub light: Rgb,
+    pub line: Rgb,
+    pub base: Rgb,
 }
 
 /// The colours of a big letter, for a game that has no image at all.
@@ -112,6 +130,7 @@ const FALLBACKS: [f32; 8] = [180.0, 285.0, 25.0, 145.0, 330.0, 235.0, 60.0, 262.
 impl Palette {
     /// The colours of `pixels`: the hue that covers the most, a vivid pixel counting for more.
     pub fn of(pixels: &[Rgb]) -> Palette {
+        let card = CardColours::of(pixels);
         let mut weights = [0.0f32; HUES];
         // Of each hue: the sum of its vectors, then of its chroma.
         let mut sums = [[0.0f32; 3]; HUES];
@@ -138,11 +157,19 @@ impl Palette {
         let total = weight(best);
         // A cover that is grey but for a spot is grey.
         if total < pixels.len() as f32 * 0.002 {
-            return Palette::new(HOUSE_HUE, 0.1);
+            return Palette::new(HOUSE_HUE, 0.1, card);
         }
         let sum = |part: usize| around(best).iter().map(|i| sums[*i][part]).sum::<f32>();
         let hue = sum(1).atan2(sum(0)).to_degrees().rem_euclid(360.0);
-        Palette::new(hue, (sum(2) / total / 0.2).min(1.0))
+        Palette::new(hue, (sum(2) / total / 0.2).min(1.0), card)
+    }
+
+    /// With the button and the card of a game whose logo is made of `pixels`.
+    pub fn with_logo(self, pixels: &[Rgb]) -> Palette {
+        Palette {
+            card: CardColours::of(pixels),
+            ..self
+        }
     }
 
     /// For a game that has no image: always the same ones for the same name.
@@ -151,18 +178,34 @@ impl Palette {
             (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
         });
         // The low bits of such a hash alone are poor.
-        Palette::new(
-            FALLBACKS[(hash ^ (hash >> 32)) as usize % FALLBACKS.len()],
-            0.5,
-        )
+        let hue = FALLBACKS[(hash ^ (hash >> 32)) as usize % FALLBACKS.len()];
+        let card = CardColours::new([0.76, 0.14, hue], (0.09, hue));
+        Palette::new(hue, 0.5, card)
     }
 
     /// Of the app itself, when no game gives its own.
     pub fn house() -> Palette {
-        Palette::new(HOUSE_HUE, 0.35)
+        let card = CardColours::new([0.76, 0.14, HOUSE_HUE], (0.05, HOUSE_HUE));
+        let palette = Palette::new(HOUSE_HUE, 0.35, card);
+        let KeyColours {
+            face,
+            edge,
+            lip,
+            ink,
+        } = palette.keys().light;
+        let main = SlabColours {
+            light: edge,
+            face,
+            base: lip,
+            ink,
+        };
+        Palette {
+            card: CardColours { main, ..card },
+            ..palette
+        }
     }
 
-    fn new(hue: f32, strength: f32) -> Palette {
+    fn new(hue: f32, strength: f32, card: CardColours) -> Palette {
         let around = until(0.21, -0.01, 0.03 + 0.045 * strength, hue, |around| {
             contrast(around, DIM) >= 7.0
         });
@@ -178,6 +221,7 @@ impl Palette {
             }),
             hue,
             strength,
+            card,
         }
     }
 
@@ -216,22 +260,6 @@ impl Palette {
         }
     }
 
-    /// The main button.
-    pub fn slab(&self) -> SlabColours {
-        let KeyColours {
-            face,
-            edge,
-            lip,
-            ink,
-        } = self.keys().light;
-        SlabColours {
-            light: edge,
-            face,
-            base: lip,
-            ink,
-        }
-    }
-
     pub fn letter(&self) -> LetterColours {
         let colour = |lightness, chroma| oklch(lightness, chroma, self.hue);
         let k = 0.6 + 0.4 * self.strength;
@@ -242,6 +270,133 @@ impl Palette {
             light: colour(0.89, 0.1 * k),
             shade: colour(0.76, 0.14 * k),
             lip: colour(0.34, 0.07 * k),
+        }
+    }
+}
+
+/// Hues told apart when the main colour of a game is looked for, of 10 degrees each.
+const FINE_HUES: usize = 36;
+/// How many degrees there are from one to the other.
+fn apart(one: f32, other: f32) -> f32 {
+    ((one - other + 180.0).rem_euclid(360.0) - 180.0).abs()
+}
+
+/// A colour that a picture has much of: its lightness, its chroma, its hue, and how much.
+#[derive(Clone, Copy)]
+struct Found {
+    colour: [f32; 3],
+    weight: f32,
+}
+
+impl CardColours {
+    /// The one rule that finds the colours of a game, in its logo, or in its cover without one. Each
+    /// pixel speaks for its hue, a vivid and light one louder; greys, blacks and whites say nothing.
+    /// The hue the most is heard of is the main button. The card takes the second one, when there is
+    /// one that counts.
+    pub fn of(pixels: &[Rgb]) -> CardColours {
+        let mut heard = [0.0f32; FINE_HUES];
+        let mut vivid = Vec::new();
+        let (mut whole, mut lit) = (0.0, 0.0f32);
+        for pixel in pixels {
+            let [lightness, a, b] = oklab(*pixel);
+            whole += lightness;
+            let chroma = a.hypot(b);
+            // A game in the dark has the colour of what is lit in it.
+            lit += f32::from(lightness >= 0.13);
+            if chroma < 0.035 || !(0.13..=0.975).contains(&lightness) {
+                continue;
+            }
+            let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+            let weight = chroma * (lightness / 0.5).clamp(0.35, 1.0);
+            heard[(hue / 10.0) as usize % FINE_HUES] += weight;
+            vivid.push(([lightness, chroma, hue], weight));
+        }
+        let count = pixels.len().max(1) as f32;
+        if heard.iter().sum::<f32>() / lit.max(1.0) < 0.006 {
+            // Silver, on the slate: no lighter than what a white game gives.
+            let light = (whole / count).clamp(0.8, 0.88);
+            return CardColours::new([light, 0.012, HOUSE_HUE], (0.022, HOUSE_HUE));
+        }
+        // A hue may sit on the border of two.
+        let around = |at: usize| {
+            let (before, after) = ((at + FINE_HUES - 1) % FINE_HUES, (at + 1) % FINE_HUES);
+            heard[before] * 0.6 + heard[at] + heard[after] * 0.6
+        };
+        let most = |is_wanted: &dyn Fn(f32) -> bool| -> Option<Found> {
+            let middle = |at: usize| at as f32 * 10.0 + 5.0;
+            let best = (0..FINE_HUES)
+                .filter(|at| is_wanted(middle(*at)))
+                .max_by(|one, other| around(*one).total_cmp(&around(*other)))?;
+            let (mut weight, mut sums) = (0.0, [0.0f32; 4]);
+            let near = vivid
+                .iter()
+                .filter(|(colour, _)| apart(colour[2], middle(best)) <= 20.0);
+            for ([lightness, chroma, hue], heard) in near {
+                // The vivid and light ones are what the eye keeps.
+                let part = heard * chroma * lightness * lightness;
+                let (sin, cos) = hue.to_radians().sin_cos();
+                weight += part;
+                for (sum, value) in sums.iter_mut().zip([*lightness, *chroma, cos, sin]) {
+                    *sum += value * part;
+                }
+            }
+            let [lightness, chroma, cos, sin] = sums;
+            let hue = sin.atan2(cos).to_degrees().rem_euclid(360.0);
+            (weight > 0.0).then(|| Found {
+                colour: [lightness / weight, chroma / weight, hue],
+                weight: around(best),
+            })
+        };
+        let Some(first) = most(&|_| true) else {
+            return CardColours::new([0.8, 0.012, HOUSE_HUE], (0.022, HOUSE_HUE));
+        };
+        let hue = first.colour[2];
+        // Yellow and orange turn to mud once they are dark.
+        let is_mud = |hue: f32| (50.0..125.0).contains(&hue);
+        let second = most(&|other| apart(other, hue) >= 60.0)
+            .filter(|second| second.weight >= first.weight * 0.3 && !is_mud(second.colour[2]));
+        let [_, chroma, floor] = second.unwrap_or(first).colour;
+        let [lightness, main, _] = first.colour;
+        CardColours::new([lightness, main * 1.08, hue], (chroma, floor))
+    }
+
+    /// `main`: the lightness, the chroma and the hue that were found, `ground` the chroma and the
+    /// hue of the card. Both are brought to where words are read.
+    fn new([lightness, chroma, hue]: [f32; 3], ground: (f32, f32)) -> CardColours {
+        let chroma = chroma.min(0.2);
+        let ink = oklch(0.19, chroma.min(0.06), hue);
+        let mut lightness = lightness.clamp(0.62, 0.88);
+        while contrast(oklch(lightness, chroma, hue), ink) < 6.0 && lightness < 0.92 {
+            lightness += 0.01;
+        }
+        let vivid = ground.0.clamp(0.02, 0.17);
+        let tone = |lightness: f32, chroma: f32| oklch(lightness, vivid.min(chroma), ground.1);
+        CardColours {
+            main: SlabColours {
+                light: oklch((lightness + 0.1).min(0.97), chroma * 0.55, hue),
+                face: oklch(lightness, chroma, hue),
+                base: oklch(lightness - 0.24, chroma * 0.95, hue),
+                ink,
+            },
+            second: SlabColours {
+                light: tone(0.76, 0.12),
+                face: until(0.55, -0.01, vivid.min(0.14), ground.1, |face| {
+                    contrast(face, [255; 3]) >= 5.0
+                }),
+                base: tone(0.33, 0.1),
+                ink: [255; 3],
+            },
+            tones: [
+                tone(0.29, 0.09),
+                tone(0.35, 0.11),
+                tone(0.42, 0.13),
+                tone(0.49, 0.14),
+                tone(0.56, 0.15),
+            ],
+            deep: tone(0.17, 0.055),
+            light: tone(0.86, 0.08),
+            line: tone(0.7, 0.13),
+            base: tone(0.24, 0.08),
         }
     }
 }
@@ -274,6 +429,11 @@ fn linear(channel: u8) -> f32 {
     } else {
         ((c + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// From 0 to 1, even to the eye.
+pub(crate) fn lightness(colour: Rgb) -> f32 {
+    oklab(colour)[0]
 }
 
 /// Björn Ottosson's Oklab: a lightness and two axes of colour, even to the eye.
@@ -356,6 +516,21 @@ mod tests {
         }
         let read = contrast(keys.held, around);
         assert!(read >= WORDS, "a held button of {of}: {read}");
+        let card = palette.card;
+        for (name, slab) in [("the main button", card.main), ("Saves", card.second)] {
+            let read = contrast(slab.face, slab.ink);
+            assert!(read >= WORDS, "{name} of {of}: {read}");
+        }
+        // The words are over the three darkest, and at the foot of a small card.
+        for ground in [card.tones[0], card.tones[1], card.tones[2], card.base] {
+            let read = contrast(ground, TEXT);
+            assert!(read >= WORDS, "the words on the card of {of}: {read}");
+        }
+        // Whatever the game its card stands out.
+        for ground in slate() {
+            assert!(contrast(card.line, ground) >= 4.5, "the edge of {of}");
+            assert!(contrast(card.light, ground) >= 7.0, "the light of {of}");
+        }
         let letter = palette.letter();
         for part in [letter.light, letter.shade, letter.edge] {
             assert!(contrast(part, letter.field) >= 2.0, "the letter of {of}");
@@ -402,6 +577,65 @@ mod tests {
         cover.extend([[220, 40, 30]; 60]);
         let [r, g, b] = Palette::of(&cover).mid;
         assert!(r > g && r > b, "{r} {g} {b}");
+    }
+
+    /// So many pixels of each colour.
+    fn picture(parts: &[(usize, Rgb)]) -> Vec<Rgb> {
+        let parts = parts.iter();
+        parts
+            .flat_map(|(count, colour)| vec![*colour; *count])
+            .collect()
+    }
+
+    /// The hue of a colour, and its chroma.
+    fn hue(colour: Rgb) -> (f32, f32) {
+        let [_, a, b] = oklab(colour);
+        (b.atan2(a).to_degrees().rem_euclid(360.0), a.hypot(b))
+    }
+
+    #[test]
+    fn the_main_button_takes_the_main_colour_of_the_game_and_the_card_the_second() {
+        let (yellow, blue) = ([0xf5, 0xc8, 0x10], [0x20, 0x60, 0xc0]);
+        let of = |parts: &[(usize, Rgb)]| CardColours::of(&picture(parts));
+        let close = |one: Rgb, other: Rgb| apart(hue(one).0, hue(other).0) < 12.0;
+        // A logo as many are: yellow letters, a blue line, white and black around.
+        let two = of(&[(50, yellow), (40, blue), (30, [255; 3]), (30, [4; 3])]);
+        assert!(close(two.main.face, yellow), "{:?}", two.main);
+        assert!(close(two.tones[2], blue), "{:?}", two.tones);
+        // The second one is yellow: a dark yellow is mud, the card stays blue.
+        let mud = of(&[(60, blue), (30, yellow)]);
+        assert!(close(mud.main.face, blue) && close(mud.tones[2], blue));
+        // A spot of another colour says nothing.
+        let spot = of(&[(95, blue), (5, yellow)]);
+        assert!(close(spot.main.face, blue));
+    }
+
+    #[test]
+    fn a_very_dark_game_a_grey_one_and_a_blue_one_have_a_button_that_is_read() {
+        // Nearly black, with a hint of violet.
+        let dark = Palette::of(&picture(&[(900, [8, 6, 12]), (100, [40, 16, 60])]));
+        check(&dark, "a very dark game");
+        assert!(
+            lightness(dark.card.main.face) >= 0.6,
+            "it is brought to light"
+        );
+        assert!(hue(dark.card.main.face).1 > 0.03, "and keeps its colour");
+        let grey = Palette::of(&picture(&[(50, [90; 3]), (50, [160; 3])]));
+        check(&grey, "a grey game");
+        assert!(hue(grey.card.main.face).1 < 0.03, "silver");
+        for blue in [[10, 20, 90], [20, 60, 200], [150, 200, 255]] {
+            let blue_one = Palette::of(&picture(&[(100, blue)]));
+            check(&blue_one, "a blue game");
+            assert!(apart(hue(blue_one.card.main.face).0, hue(blue).0) < 15.0);
+        }
+    }
+
+    #[test]
+    fn a_logo_gives_the_button_and_the_cover_what_is_around_a_game() {
+        let cover = Palette::of(&[[40, 80, 200]; 16]);
+        let with = cover.with_logo(&[[220, 40, 30]; 16]);
+        assert_eq!(with.around, cover.around);
+        assert_eq!(with.card, Palette::of(&[[220, 40, 30]; 16]).card);
     }
 
     #[test]

@@ -362,7 +362,7 @@ fn a_download_is_shown_stopped_and_goes_on_from_where_it_was() {
     let device = Device::new();
     let mut player = device.open(server.signed_in(), PORTRAIT);
     player.until_said("Get this game, Comet Drift");
-    assert!(player.says("2 MB"));
+    player.until_said("2 MB");
 
     server.state().cut_next_file = Some(1_200_000);
     player.click("resume");
@@ -451,10 +451,11 @@ fn a_refresh_of_a_large_library_keeps_the_place_in_the_grid() {
     server.instead(|_| Some(Answer::detail(503, "Busy")));
     let mut player = device.open(vault, DESKTOP);
     player.until_said("Server away");
+    player.click("all-games");
     player.0.wheel(1000.0, 600.0, -3000.0);
     player.wait();
     let place = |player: &Player, i: u32| {
-        let key = format!("home/content/grid/{}", key_of(&game_bytes(i, 20)));
+        let key = format!("results/grid/{}", key_of(&game_bytes(i, 20)));
         player.0.presented(&key).map(|place| place.0)
     };
     let seen = (0..300).find(|i| place(&player, *i).is_some_and(|[_, y, ..]| y > 300.0));

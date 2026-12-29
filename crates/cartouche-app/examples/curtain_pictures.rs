@@ -60,6 +60,7 @@ fn main() {
         title: NAMES[i % NAMES.len()].into(),
         console: Console::ALL[i % 2],
         cover: None,
+        logo: None,
         last_played: None,
         picture: None,
         place: Place::OnDevice(None),

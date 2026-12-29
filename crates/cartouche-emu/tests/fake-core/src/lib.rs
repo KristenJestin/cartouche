@@ -9,10 +9,13 @@
 //!   over and over, with another value each time; `write=held`: so does every frame with a button
 //!   held;
 //! - `quiet=A-B`, as many times as wanted: from frame A to frame B, it writes nothing all the same;
+//! - `same=A-B`: from frame A to frame B, it writes the very bytes that are there: only the save
+//!   chip shows it;
 //! - `screen=gba|ds`, `format=565|8888`: the picture. The DS one is red above and blue below;
 //! - `picture=scene`: instead, a little landscape, and cards on the DS's touch screen;
 //! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
 //!   writes, when `Core::load_state` finds no save in it;
+//! - `chip=hidden`: the states of a `.nds` do not show the save chip, as those of melonDS do;
 //! - `load=refuse`: no state loads; `state=refuse`: none is made;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
@@ -44,6 +47,12 @@ struct Fake {
     write: std::ops::Range<u32>,
     write_held: bool,
     quiet: Vec<std::ops::Range<u32>>,
+    same: std::ops::Range<u32>,
+    /// The save chip after the last write, in a state of a `.nds`.
+    chip: [u8; CHIP],
+    chip_is_hidden: bool,
+    /// Whether states look like melonDS's: see [`Fake::layout`].
+    is_nds: bool,
     refuses_states: bool,
     makes_states: bool,
     ds: bool,
@@ -54,6 +63,11 @@ struct Fake {
     frame: u32,
     last_input: [i16; 4],
 }
+
+/// Where a state of melonDS's says how long the save is, were the cartridge its only section.
+const LENGTH: usize = 55;
+/// How much it says of the save chip, after the save.
+const CHIP: usize = 19;
 
 static FAKE: Mutex<Option<Fake>> = Mutex::new(None);
 
@@ -71,6 +85,16 @@ impl Fake {
         let mut options = std::fs::OpenOptions::new();
         let mut file = options.create(true).append(true).open(path).unwrap();
         writeln!(file, "{line}").unwrap();
+    }
+
+    /// Where the frame and the save are in a state, and how long it is.
+    fn layout(&self) -> (usize, usize, usize) {
+        let save = self.save.len();
+        if self.is_nds {
+            (32, LENGTH + 4, LENGTH + 4 + save + CHIP)
+        } else {
+            (0, 4, 4 + save)
+        }
     }
 
     fn know_the_size(&mut self) {
@@ -150,6 +174,10 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         write: 0..0,
         write_held: false,
         quiet: Vec::new(),
+        same: 0..0,
+        chip: [0; CHIP],
+        chip_is_hidden: false,
+        is_nds: false,
         refuses_states: false,
         makes_states: true,
         ds: false,
@@ -199,6 +227,8 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
             "load {}",
             CStr::from_ptr((*info).path).to_str().unwrap()
         ));
+        let path = CStr::from_ptr((*info).path).to_str().unwrap();
+        fake.is_nds = path.ends_with(".nds");
         let system = std::fs::read_dir(fake.folder(9)).unwrap().count();
         fake.log(&format!("system folder holds {system}"));
         for line in script.lines() {
@@ -209,15 +239,16 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     fake.save.resize(n.parse().unwrap(), 0xff);
                 }
                 ("write", "held") => fake.write_held = true,
-                (key @ ("write" | "quiet"), range) => {
+                (key @ ("write" | "quiet" | "same"), range) => {
                     let (from, to) = range.split_once('-').unwrap();
                     let range = from.parse().unwrap()..to.parse().unwrap();
-                    if key == "write" {
-                        fake.write = range;
-                    } else {
-                        fake.quiet.push(range);
+                    match key {
+                        "write" => fake.write = range,
+                        "same" => fake.same = range,
+                        _ => fake.quiet.push(range),
                     }
                 }
+                ("chip", _) => fake.chip_is_hidden = true,
                 ("load", _) => fake.refuses_states = true,
                 ("screen", screen) => fake.ds = screen == "ds",
                 ("format", format) => {
@@ -268,7 +299,11 @@ pub extern "C" fn retro_run() {
         let ask = fake.input.unwrap();
         let is_quiet = fake.quiet.iter().any(|range| range.contains(&fake.frame));
         let writes = fake.write.contains(&fake.frame) && !is_quiet;
-        if writes || fake.write_held && ask(0, 1, 0, 256) != 0 {
+        let writes = writes || fake.write_held && ask(0, 1, 0, 256) != 0;
+        if writes || fake.same.contains(&fake.frame) {
+            fake.chip[4..8].copy_from_slice(&fake.frame.to_le_bytes());
+        }
+        if writes {
             let since = (fake.frame - fake.write.start) as usize;
             let (pass, at) = (since / fake.save.len(), since % fake.save.len());
             fake.save[at] = 0x5a ^ pass as u8;
@@ -366,15 +401,31 @@ pub extern "C" fn retro_reset() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn retro_serialize_size() -> usize {
-    with(|fake| 4 + fake.save.len())
+    with(|fake| fake.layout().2)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
     with(|fake| {
         let data = unsafe { std::slice::from_raw_parts_mut(data, size) };
-        data[..4].copy_from_slice(&fake.frame.to_le_bytes());
-        data[4..].copy_from_slice(&fake.save);
+        let (frame, save, length) = fake.layout();
+        let after = save + fake.save.len();
+        if fake.is_nds {
+            // The first line of the state, then that of the cartridge.
+            data[..4].copy_from_slice(b"MELN");
+            data[4] = 14;
+            data[8..12].copy_from_slice(&(length as u32).to_le_bytes());
+            data[16..20].copy_from_slice(if fake.chip_is_hidden {
+                b"----"
+            } else {
+                b"NDCS"
+            });
+            data[20..24].copy_from_slice(&(length as u32 - 16).to_le_bytes());
+            data[LENGTH..save].copy_from_slice(&(fake.save.len() as u32).to_le_bytes());
+            data[after..].copy_from_slice(&fake.chip);
+        }
+        data[frame..frame + 4].copy_from_slice(&fake.frame.to_le_bytes());
+        data[save..after].copy_from_slice(&fake.save);
         fake.makes_states
     })
 }
@@ -384,14 +435,19 @@ pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool
     with(|fake| {
         let data = unsafe { std::slice::from_raw_parts(data, size) };
         fake.know_the_size();
-        if fake.refuses_states || size != 4 + fake.save.len() {
+        let (frame, save, length) = fake.layout();
+        if fake.refuses_states || size != length {
             // Refused halfway, as an emulator that finds the damage while it loads.
             fake.save.fill(0xbd);
             return false;
         }
-        fake.frame = u32::from_le_bytes(data[..4].try_into().unwrap());
+        fake.frame = u32::from_le_bytes(data[frame..frame + 4].try_into().unwrap());
+        let after = save + fake.save.len();
         if fake.state_has_save {
-            fake.save.copy_from_slice(&data[4..]);
+            fake.save.copy_from_slice(&data[save..after]);
+        }
+        if fake.is_nds {
+            fake.chip.copy_from_slice(&data[after..]);
         }
         fake.log(&format!("back to frame {}", fake.frame));
         true

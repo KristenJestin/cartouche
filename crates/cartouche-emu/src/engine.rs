@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::libretro::{Core, Input, Picture};
 use crate::pace::{Display, Next, Pacer};
 use crate::player::Emulator;
-use crate::save::{Cut, Keeper, quiet};
+use crate::save::{Cut, Keeper, Silence};
 use crate::{Error, State, System, game};
 
 /// Where a running game sends what it makes. Everything is called on the game's own thread: what
@@ -76,8 +76,9 @@ pub enum Beginning {
 }
 
 /// How far the game may run on, at most, to finish a save: a DS game takes seconds to write one, and
-/// it is only finished after a silence. They are computed much faster than they are played.
-const RUN_ON: Duration = Duration::from_secs(20);
+/// it is only finished after a silence, the longest being `UNSEEN` in `save.rs`. They are computed
+/// much faster than they are played.
+const RUN_ON: Duration = Duration::from_secs(30);
 
 /// How long the player may wait, at a start after the program was killed in the middle of a save,
 /// for that save to be finished.
@@ -94,20 +95,24 @@ fn finish_cut(core: &mut Core, system: System, cut: &Cut) -> Option<Vec<u8>> {
     core.load_state(&cut.state).ok()?;
     let mut last = core.save_memory()?.to_vec();
     let mut is_met = last == cut.memory;
-    let (mut ran, mut still) = (0.0, 0.0);
-    while still < quiet(system) {
+    let mut ran = 0.0;
+    let mut silence = Silence::default();
+    while !silence.is_over(system) {
         if ran >= RUN_ON.as_secs_f64() || started.elapsed() >= AFTER_A_KILL {
             return None;
         }
         let frame = 1.0 / core.timing().fps;
         core.run(Input::default(), false, Vec::new);
         ran += frame;
-        still += frame;
+        silence.lasts(frame);
         let memory = core.save_memory()?;
         if last != memory {
             last = memory.to_vec();
             is_met |= last == cut.memory;
-            still = 0.0;
+            silence = Silence::default();
+        }
+        if silence.wants_look(system) {
+            silence.looked(core.state().ok().and_then(|state| state.save_chip()));
         }
     }
     is_met.then_some(last)
@@ -235,10 +240,16 @@ impl<O: Output> Engine<O> {
             }
             self.output.saved(memory);
         }
-        if self.keeper.wants_state()
-            && let Ok(state) = self.core.state()
-        {
-            self.keeper.keep_state(state);
+        let (looks, keeps) = (self.keeper.wants_look(), self.keeper.wants_state());
+        if looks || keeps {
+            let state = self.core.state().ok();
+            if looks {
+                self.keeper
+                    .looked(state.as_ref().and_then(State::save_chip));
+            }
+            if keeps && let Some(state) = state {
+                self.keeper.keep_state(state);
+            }
         }
         Ok(())
     }

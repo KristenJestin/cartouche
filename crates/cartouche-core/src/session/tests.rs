@@ -1,6 +1,7 @@
 //! The timeline with a game running: the fake core of `cartouche-emu`, at its real speed.
 
 use std::io::{BufRead, BufReader, Write};
+use std::ops::Range;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::{MutexGuard, Weak};
@@ -123,15 +124,16 @@ fn causes(timeline: &Timeline) -> Vec<Cause> {
     entries(timeline).iter().map(|e| e.cause).collect()
 }
 
+/// Where they are in a state of the fake core, which looks like melonDS's, with a save of 512 bytes.
+const FRAME: Range<usize> = 32..36;
+const MEMORY: Range<usize> = 59..59 + 512;
+
 /// The frame and the save memory of a snapshot of the fake core.
 fn moment(timeline: &Timeline, id: &EntryId) -> (u32, Vec<u8>) {
     match timeline.content(id).unwrap() {
         Content::Snapshot(state) => {
-            let (frame, memory) = state.data.split_at(4);
-            (
-                u32::from_le_bytes(frame.try_into().unwrap()),
-                memory.to_vec(),
-            )
+            let frame = state.data[FRAME].try_into().unwrap();
+            (u32::from_le_bytes(frame), state.data[MEMORY].to_vec())
         }
         Content::Save(_) => panic!("not a snapshot"),
     }
@@ -248,8 +250,8 @@ fn after_a_ds_snapshot_only_what_the_game_then_saves_is_its_newest_save() {
     let session = device.start(&timeline, None).unwrap();
     // A moment from when the game's save was another one, just before it saves again.
     let old = forge(&session, |_, state| {
-        state.data[..4].copy_from_slice(&99_990u32.to_le_bytes());
-        state.data[4..].fill(1);
+        state.data[FRAME].copy_from_slice(&99_990u32.to_le_bytes());
+        state.data[MEMORY].fill(1);
     });
     session.go_back(&old).unwrap();
     assert_eq!(
@@ -667,13 +669,16 @@ fn a_save_made_just_before_leaving_is_finished_once_the_moment_is_kept() {
         let session = Session::start(&timeline, device.place(), None, output, |_| {}).unwrap();
         session.input(Buttons::A, None);
         let state = || session.with_player(Player::state).unwrap().data;
-        until("the game saves", || state()[4..] != [0xff; 512]);
+        until("the game saves", || state()[MEMORY] != [0xff; 512]);
         if away {
             session.away().unwrap();
             // The game may be killed from now on, or go on from where it was left.
             let list = entries(&timeline);
             assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
-            assert_eq!(state()[..4], moment(&timeline, &list[1].id).0.to_le_bytes());
+            assert_eq!(
+                state()[FRAME],
+                moment(&timeline, &list[1].id).0.to_le_bytes()
+            );
         }
         session.leave().unwrap();
         assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
@@ -1079,7 +1084,7 @@ fn a_save_left_unfinished_is_finished_from_any_entry_of_the_moment_it_was_left()
     let session = device.start(&timeline, None).unwrap();
     session.input(Buttons::A, None);
     let state = || session.with_player(Player::state).unwrap().data;
-    until("the game saves", || state()[4..] != [0xff; 512]);
+    until("the game saves", || state()[MEMORY] != [0xff; 512]);
     session.pause().unwrap();
     let asked = session.snapshot().unwrap();
     session.leave().unwrap();
@@ -1108,7 +1113,7 @@ fn a_save_finished_long_after_the_game_was_left_leaves_the_player_where_they_wer
         let session = device.start(&timeline, None).unwrap();
         session.input(Buttons::A, None);
         let state = || session.with_player(Player::state).unwrap().data;
-        until("the game saves", || state()[4..] != [0xff; 512]);
+        until("the game saves", || state()[MEMORY] != [0xff; 512]);
         // A folder in the way of the finished save, and of nothing else.
         let in_the_way = device.saves().join("game.sav.part");
         std::fs::create_dir(&in_the_way).unwrap();
@@ -1143,7 +1148,7 @@ fn a_game_that_cannot_be_brought_back_ends_where_the_player_left_it() {
         let session = device.start(&timeline, None).unwrap();
         session.input(Buttons::A, None);
         let state = || session.with_player(Player::state).unwrap().data;
-        until("the game saves", || state()[4..] != [0xff; 512]);
+        until("the game saves", || state()[MEMORY] != [0xff; 512]);
         session.pause().unwrap();
         let left = state();
         if away {
@@ -1155,7 +1160,7 @@ fn a_game_that_cannot_be_brought_back_ends_where_the_player_left_it() {
         }
         let (frame, memory) = moment(&timeline, &timeline.newest_left().unwrap());
         assert_eq!(
-            (&left[..4], &left[4..]),
+            (&left[FRAME], &left[MEMORY]),
             (&frame.to_le_bytes()[..], &memory[..])
         );
         // Its save was finished on the way, and nothing of the failure is in it.
@@ -1706,7 +1711,7 @@ impl Saving {
         let asked = session.snapshot().unwrap();
         session.input(Buttons::A, None);
         let state = || session.with_player(Player::state).unwrap().data;
-        until("the game saves", || state()[4..] != save(2));
+        until("the game saves", || state()[MEMORY] != save(2));
         session.input(Buttons::default(), None);
         Saving {
             device,
@@ -1743,7 +1748,7 @@ impl Saving {
 
     /// The save memory now.
     fn memory(&self) -> Vec<u8> {
-        self.session.with_player(Player::state).unwrap().data[4..].to_vec()
+        self.session.with_player(Player::state).unwrap().data[MEMORY].to_vec()
     }
 
     fn aside(&self) -> bool {

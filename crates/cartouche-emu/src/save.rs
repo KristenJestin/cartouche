@@ -25,10 +25,15 @@
 //! there, the next start lets the game run on from that state, unseen, until the save is whole
 //! ([`Cut`]).
 //!
-//! How the end of a save is known: the memory stays the same for [`quiet`], counted in time of the
-//! game. Nothing better is there to look at. melonDS DS shows the memory and nothing else; the
-//! save chip's "may be written" mark is in its states, but the chip takes it off after every page,
-//! so it is the same between two parts of a save and after the last.
+//! How the end of a save is known: a [`Silence`], counted in time of the game. That the memory stays
+//! the same is not enough: a DS game writes all of its save each time, and just after another one
+//! most of it is the same bytes. So the save chip is looked at too, in the states of melonDS DS: the
+//! address of the last page is there, and moves whatever is written.
+//!
+//! What this does not see: between two pages the game asks the chip whether it is ready, and then the
+//! chip looks the same whichever page came before. The game measured never rests there for more than
+//! 4 frames in a whole save. One that wrote the same bytes in bursts, and rested there at every look,
+//! would still be called finished too early.
 //!
 //! This module alone writes the first three. Whoever wants the game to start from another save asks
 //! [`replace_save`], while no game runs on it.
@@ -257,17 +262,78 @@ pub fn replace_save(disk: &mut dyn Disk, save: &Path, bytes: &[u8]) -> io::Resul
     Ok(())
 }
 
-/// How many seconds of the game the memory must stay the same for the game to have finished writing.
+/// After how many seconds of the game without a write the game has finished its save.
 ///
 /// Of the game, not of the clock: a game that runs slowly also writes slowly, and a device that
 /// slept wrote nothing at all.
 ///
 /// A real DS game wrote one save in four parts, at most 3.3 seconds apart: this is half as much
 /// again. No GBA game was seen to stop in the middle.
-pub(crate) fn quiet(system: System) -> f64 {
+fn quiet(system: System) -> f64 {
     match system {
         System::Gba => 1.0,
         System::Ds => 5.0,
+    }
+}
+
+/// When a DS game's save chip is looked at in a silence. It takes a state, which is too long to be
+/// done at each frame. Two looks alike are not enough: between two pages the game asks the chip
+/// whether it is ready, always the same way, and that is what one look in thirty falls on.
+const LOOKS: [f64; 3] = [1.0, 3.0, 5.0];
+
+/// How many seconds of the game the memory must stay the same when the chip says nothing: it cannot
+/// be seen, or the game never leaves it alone. A real game took 7.3 seconds to write a whole save,
+/// each time: this is twice as much.
+const UNSEEN: f64 = 15.0;
+
+/// How long a game has written nothing for, in seconds of the game.
+#[derive(Default)]
+pub(crate) struct Silence {
+    /// Since the memory changed.
+    same: f64,
+    /// Since the memory changed or the save chip was seen to have moved.
+    still: f64,
+    /// The save chip when it was last looked at.
+    chip: Option<Vec<u8>>,
+    /// How many looks at it were alike since then.
+    alike: usize,
+}
+
+impl Silence {
+    /// One more frame did not change the memory. After one that did, a silence begins anew.
+    pub fn lasts(&mut self, frame: f64) {
+        self.same += frame;
+        self.still += frame;
+    }
+
+    /// Whether the game has finished what it was writing.
+    pub fn is_over(&self, system: System) -> bool {
+        let is_seen = system == System::Gba || self.alike == LOOKS.len();
+        self.still >= quiet(system) && is_seen || self.same >= UNSEEN
+    }
+
+    /// Whether [`Silence::looked`] is to be told of the save chip now.
+    pub fn wants_look(&self, system: System) -> bool {
+        let next = LOOKS.get(self.alike);
+        system == System::Ds && next.is_some_and(|next| self.still >= *next)
+    }
+
+    /// `chip` is what the game's state says of it, if anything.
+    pub fn looked(&mut self, chip: Option<Vec<u8>>) {
+        if chip.is_some() && (self.chip.is_none() || self.chip == chip) {
+            self.alike += 1;
+        } else {
+            // The game wrote what was there already.
+            self.still = 0.0;
+            self.alike = 0;
+        }
+        self.chip = chip;
+    }
+
+    /// What was to be done at the end of it failed: it is over again in [`STILL`].
+    fn try_again(&mut self, system: System) {
+        self.still = quiet(system) - STILL;
+        self.same = self.same.min(UNSEEN - STILL);
     }
 }
 
@@ -280,8 +346,7 @@ const RESTLESS: Duration = Duration::from_secs(10);
 
 /// A change of the memory that `<save>` does not hold yet.
 struct Pending {
-    /// How many seconds of the game were run since the memory last changed.
-    still: f64,
+    silence: Silence,
     /// When the memory was last copied to the disk, or first changed.
     copied_at: Instant,
     /// Whether the unsettled file holds the memory as it is.
@@ -409,9 +474,9 @@ pub(crate) struct Keeper<D = RealDisk> {
     /// the save is finished.
     ahead: bool,
     /// The game ran on ahead from the memory as it is, and `<save>` is where that led: what is in
-    /// memory may be only a part of it. This is how many seconds the player has played on since. A
-    /// silence long enough says the game will not go on writing here: the memory is a save.
-    led_to_finished: Option<f64>,
+    /// memory may be only a part of it. This is the silence since the player plays on. Once it is
+    /// over, it says the game will not go on writing here: the memory is a save.
+    led_to_finished: Option<Silence>,
     /// The first silence of a save has just lasted long enough: see [`Keeper::wants_state`].
     wants_state: bool,
     help: Help,
@@ -507,15 +572,15 @@ impl<D: Disk> Keeper<D> {
         frame: f64,
     ) -> io::Result<Option<Finished>> {
         self.look(memory, now);
-        if let Some(still) = &mut self.led_to_finished {
-            *still += frame;
-            if *still >= quiet(self.system) {
-                self.led_to_finished = None;
+        if let Some(silence) = &mut self.led_to_finished {
+            silence.lasts(frame);
+            if silence.is_over(self.system) {
+                let silence = self.led_to_finished.take().unwrap_or_default();
                 if changed(memory, &self.finished) {
                     // Written just below. What the game did while nobody played is put aside.
                     self.strayed = true;
                     self.pending = Some(Pending {
-                        still: quiet(self.system),
+                        silence,
                         copied_at: now,
                         copied: false,
                         has_state: true,
@@ -526,11 +591,10 @@ impl<D: Disk> Keeper<D> {
         let Some(pending) = &mut self.pending else {
             return Ok(None);
         };
-        pending.still += frame;
-        let quiet = quiet(self.system);
-        if pending.still >= quiet {
-            // Should the write fail, this is when the next try is.
-            pending.still = quiet - STILL;
+        pending.silence.lasts(frame);
+        if pending.silence.is_over(self.system) {
+            // Should the write fail.
+            pending.silence.try_again(self.system);
             if !changed(memory, &self.finished) {
                 // It changed, then came back to what `<save>` holds: nothing new to keep.
                 self.files.forget_unsettled()?;
@@ -544,7 +608,7 @@ impl<D: Disk> Keeper<D> {
             self.finished = memory.to_vec();
             self.pending = None;
             self.strayed = false;
-            self.led_to_finished = self.ahead.then_some(0.0);
+            self.led_to_finished = self.ahead.then(Silence::default);
             self.forget_state();
             return Ok(Some(Finished { kept }));
         }
@@ -552,7 +616,8 @@ impl<D: Disk> Keeper<D> {
             return Ok(None);
         }
         // Once per silence, even if it fails.
-        if pending.still >= STILL && pending.still - frame < STILL {
+        let same = pending.silence.same;
+        if same >= STILL && same - frame < STILL {
             // A pause may have copied it already.
             if !pending.copied {
                 let files = &mut self.files;
@@ -617,6 +682,21 @@ impl<D: Disk> Keeper<D> {
         std::mem::take(&mut self.wants_state)
     }
 
+    /// Whether the save chip is to be given to [`Keeper::looked`] now.
+    pub fn wants_look(&self) -> bool {
+        let pending = self.pending.as_ref().map(|p| &p.silence);
+        let silence = pending.or(self.led_to_finished.as_ref());
+        silence.is_some_and(|silence| silence.wants_look(self.system))
+    }
+
+    /// See [`Silence::looked`].
+    pub fn looked(&mut self, chip: Option<Vec<u8>>) {
+        let pending = self.pending.as_mut().map(|p| &mut p.silence);
+        if let Some(silence) = pending.or(self.led_to_finished.as_mut()) {
+            silence.looked(chip);
+        }
+    }
+
     /// Without it, a save cut by a kill only stays unfinished.
     pub fn keep_state(&mut self, state: State) {
         self.help.write(state);
@@ -659,7 +739,7 @@ impl<D: Disk> Keeper<D> {
         };
         if holds(UNSETTLED, memory) && holds(UNSETTLED_IN, sha256(state).as_bytes()) {
             self.pending = Some(Pending {
-                still: 0.0,
+                silence: Silence::default(),
                 copied_at: now,
                 copied: true,
                 has_state: false,
@@ -684,7 +764,7 @@ impl<D: Disk> Keeper<D> {
         self.ahead = false;
         self.seen = memory.to_vec();
         if let Some(pending) = &mut self.pending {
-            pending.still = 0.0;
+            pending.silence = Silence::default();
         }
     }
 
@@ -698,7 +778,7 @@ impl<D: Disk> Keeper<D> {
         self.seen.extend_from_slice(memory);
         let before = self.pending.as_ref();
         self.pending = Some(Pending {
-            still: 0.0,
+            silence: Silence::default(),
             copied_at: before.map_or(now, |p| p.copied_at),
             copied: false,
             has_state: before.is_some_and(|p| p.has_state),
@@ -888,8 +968,9 @@ mod tests {
         let (mut keeper, kept) = Keeper::load(path.clone(), System::Ds, Some(&mut memory)).unwrap();
         assert_eq!((kept, &memory[..]), (None, &CAUGHT[..8]));
         let start = Instant::now();
-        let mut finish =
-            |frames| (0..frames).try_for_each(|_| keeper.watch(b"finished", start, 1.0).map(drop));
+        let mut finish = |frames| {
+            (0..frames).try_for_each(|_| keeper.frame(b"finished", start, 1.0, 0).map(drop))
+        };
         assert!(finish(6).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), OLD);
         std::fs::remove_dir(&way).unwrap();
@@ -979,23 +1060,40 @@ mod tests {
         let mut keeper = loaded.unwrap().0;
         let now = Instant::now();
         for _ in 0..2 {
-            assert_eq!(keeper.watch(&[2; 100], now, 0.6).unwrap(), None);
+            assert_eq!(keeper.frame(&[2; 100], now, 0.6, 0).unwrap(), None);
         }
         assert!(keeper.wants_state());
         // It fits, and leaves too little for another copy of the save.
         let state = beside(&path, UNSETTLED_STATE);
         std::fs::write(&state, [0; 450]).unwrap();
         for _ in 0..2 {
-            assert_eq!(keeper.watch(&[3; 100], now, 0.6).unwrap(), None);
+            assert_eq!(keeper.frame(&[3; 100], now, 0.6, 0).unwrap(), None);
         }
         assert_eq!(read(&beside(&path, UNSETTLED)).unwrap().unwrap(), [3; 100]);
         assert!(!state.exists());
         // The same when the save is finished.
         std::fs::write(&state, [0; 450]).unwrap();
-        let done = (0..8).any(|_| keeper.watch(&[3; 100], now, 0.6).unwrap().is_some());
+        let done = (0..8).any(|_| keeper.frame(&[3; 100], now, 0.6, 0).unwrap().is_some());
         assert!(done);
         assert_eq!(read(&path).unwrap().unwrap(), [3; 100]);
         assert!(!state.exists());
+    }
+
+    impl<D: Disk> Keeper<D> {
+        /// One frame, as the engine does it, of a game whose save chip shows `chip`.
+        fn frame(
+            &mut self,
+            memory: &[u8],
+            now: Instant,
+            frame: f64,
+            chip: u8,
+        ) -> io::Result<Option<Finished>> {
+            let done = self.watch(memory, now, frame);
+            if self.wants_look() {
+                self.looked(Some(vec![chip]));
+            }
+            done
+        }
     }
 
     /// A save of 8 bytes, watched at 60 frames per second.
@@ -1028,7 +1126,7 @@ mod tests {
         fn frames(&mut self, n: u32, memory: impl Fn(u32) -> Vec<u8>) -> bool {
             (0..n).fold(false, |saved, i| {
                 self.now += Duration::from_secs_f64(FRAME);
-                let wrote = self.keeper.watch(&memory(i), self.now, FRAME).unwrap();
+                let wrote = self.keeper.frame(&memory(i), self.now, FRAME, 0).unwrap();
                 saved | wrote.is_some()
             })
         }

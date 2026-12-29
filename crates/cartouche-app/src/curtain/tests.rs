@@ -42,6 +42,18 @@ impl Shown {
         self.images(60);
     }
 
+    /// Every card of the screen is drawn, which another thread does.
+    fn has_its_looks(&mut self) {
+        let is_settled = |shown: &Shown| {
+            let looks = shown.0.state.looks.as_ref();
+            looks.is_none_or(|looks| looks.is_settled())
+        };
+        while !is_settled(self) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.images(1);
+        }
+    }
+
     fn images(&mut self, count: usize) {
         for _ in 0..count {
             self.0.frame(IMAGE);
@@ -237,6 +249,12 @@ fn a_window_that_changes_size_or_turns_ends_it_at_once() {
 #[test]
 fn between_two_images_the_view_is_not_built_again() {
     let mut shown = Shown::new(2, PORTRAIT);
+    // Once before: a card that is drawn meanwhile changes the view when it comes.
+    for door in ["all-games", "close-search"] {
+        shown.press(door);
+        shown.has_its_looks();
+        shown.wait();
+    }
     shown.press("all-games");
     // Until the button that was pressed is back in its place.
     shown.images(8);

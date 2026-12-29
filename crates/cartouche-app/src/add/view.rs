@@ -79,6 +79,7 @@ pub(crate) fn add(s: &State, add: &Add, window: &Window, brush: Brush) -> El {
                 beside: app,
                 needs: 2.0 * CHOICE * stage.brush.grid.dot + 30.0,
                 words: page,
+                logo: None,
             },
         )
         // Android's back is Escape too.

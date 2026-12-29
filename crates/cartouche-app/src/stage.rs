@@ -7,6 +7,7 @@ use rune::{Color, El, ImageFilter, Pixels, PixelsWrap, ScrollSpec, Tx, col, el, 
 use crate::brush::{Brush, Button, HIGH};
 use crate::home::State;
 use crate::layout::Shape;
+use crate::logo::{self, Logo};
 use crate::looks::{Room, Subject, Wanted};
 use crate::pages::Window;
 use crate::sprites::Mark;
@@ -27,7 +28,7 @@ pub(crate) struct Stage<'a> {
 }
 
 /// What a page of words and a picture shows.
-pub(crate) struct Scene {
+pub(crate) struct Scene<'a> {
     pub key: &'static str,
     /// Above everything, or above the words.
     pub head: Option<El>,
@@ -37,6 +38,8 @@ pub(crate) struct Scene {
     /// How high the words are: a picture above them leaves them that much.
     pub needs: f32,
     pub words: El,
+    /// Over the middle of the picture.
+    pub logo: Option<&'a Logo>,
 }
 
 /// What a picture is of.
@@ -241,6 +244,10 @@ impl<'a> Stage<'a> {
             None => 0.0,
         };
         let mut screen = self.screen(scene.key);
+        let logo = |place: Rect| {
+            let size = (place.width, place.height);
+            (scene.logo).map(|logo| logo::over(logo, self.brush.grid, size))
+        };
         let wide = if self.is_upright() {
             width
         } else {
@@ -256,7 +263,8 @@ impl<'a> Stage<'a> {
         if !self.is_upright() {
             let left = self.brush.grid.snap(wide);
             let place = Rect::new(left, 0.0, width - left, height);
-            screen = screen.child(self.picture(s, &scene.beside, place, &[End::Left]));
+            let picture = self.picture(s, &scene.beside, place, &[End::Left]);
+            screen = screen.child(picture.children(logo(place)));
             page = page.justify_end();
         } else if let Some(of) = &scene.upright {
             let high = ((height - above) * 0.5).min(height - above - under - 22.0 - scene.needs);
@@ -264,6 +272,7 @@ impl<'a> Stage<'a> {
             // It goes with the words, when they do not all fit.
             let place = Rect::new(0.0, 0.0, width, high);
             let picture = self.picture(s, of, place, &[End::Bottom]);
+            let picture = picture.children(logo(place));
             page = page.pt(high + 14.0).justify_end().child(picture);
         }
         screen

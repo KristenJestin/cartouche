@@ -19,6 +19,7 @@ use crate::card::{Cut, Kind};
 use crate::controls::CHANGE_KEYS;
 use crate::home::{HOME, State};
 use crate::library::{Console as Made, Game, Place};
+use crate::logo::{self, Logo};
 use crate::looks::{self, Look, Subject, Wanted};
 use crate::pages::{self, Line, Window};
 use crate::palette::{DIM, Palette, Rgb, TEXT};
@@ -214,7 +215,8 @@ fn front(s: &State, game: &Game, card: &Card, is_bare: bool, now: SystemTime) ->
     }
     // What is drawn on it is a picture for who does not see it.
     let label = said.whole(game);
-    let mut face = face(&brush, game, card, look.as_ref(), &said, is_bare);
+    let logo = Some(&s.front_logo);
+    let mut face = face(&brush, game, card, look.as_ref(), &said, is_bare, logo);
     // Pressed five times in a row, its name opens the hidden measure.
     let [x, y, width, height] = card.cut.sign.map(|dots| f32::from(dots) * brush.grid.dot);
     face = face.child(
@@ -257,7 +259,7 @@ pub(crate) fn pressed_card(
         said.lines = vec![game.title.clone()];
     }
     let pose = brush.pose_of(&key);
-    let mut face = face(&brush, game, card, look.as_ref(), &said, false);
+    let mut face = face(&brush, game, card, look.as_ref(), &said, false, None);
     let dot = brush.grid.dot;
     let (wide, high) = (
         f32::from(card.cut.width) * dot,
@@ -302,7 +304,7 @@ fn stood(what: El, brush: &Brush, card: &Card, pose: Pose, face: El) -> El {
 }
 
 /// What a card shows of its game. `is_bare`: its picture is under the whole home, on its way to the
-/// game or back.
+/// game or back. `logo`: what is before its line, of the large one.
 fn face(
     brush: &Brush,
     game: &Game,
@@ -310,6 +312,7 @@ fn face(
     look: Option<&Look>,
     said: &Said,
     is_bare: bool,
+    logo: Option<&Logo>,
 ) -> El {
     let (cut, dot) = (card.cut, brush.grid.dot);
     let wide = f32::from(cut.width) * dot;
@@ -329,12 +332,15 @@ fn face(
         );
     }
     face.children(card.line.map(|place| {
-        let line = text(said.line(brush, place.width))
+        let words = said.line(brush, place.width);
+        let needs = rune::text::measure(words, &[], brush.words(), None).0;
+        let logo = logo.and_then(|logo| logo::before_line(brush, logo, needs, place.width));
+        let line = text(words)
             .key("line")
             .font(brush.words())
             .color(colour::words())
             .truncate();
-        let line = at(row(), place).inert().child(line);
+        let line = at(row(), place).inert().children(logo).child(line);
         if cut.kind == Kind::Small {
             line.justify_center()
         } else {

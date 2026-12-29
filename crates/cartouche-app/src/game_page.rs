@@ -24,6 +24,7 @@ use crate::games::Games;
 use crate::home::{RESULTS, Screen, State};
 use crate::layout::Shape;
 use crate::library::{Game, Place};
+use crate::logo::{self, Drawing, Logo};
 use crate::looks::{Subject, Wanted};
 use crate::mosaic::{self, Said};
 use crate::pages::Window;
@@ -63,6 +64,8 @@ pub(crate) struct GamePage {
     opener: String,
     /// How far it is scrolled.
     y: f32,
+    /// In front of its line.
+    pub logo: Logo,
 }
 
 /// Where the game is, when it was left, and how many times its saves were shared since the launch.
@@ -92,6 +95,7 @@ impl GamePage {
             read_for: None,
             opener: ALL_SAVES.into(),
             y: 0.0,
+            logo: Logo::new(Drawing::Small),
         }
     }
 
@@ -609,6 +613,8 @@ pub(crate) fn page(s: &State, page: &GamePage, window: &Window, now: SystemTime)
         ));
     // Its state, on a line with the console.
     let room = places.line.width - 60.0 * dot;
+    let line = said.line(&brush, room);
+    let needs = rune::text::measure(line, &[], brush.words(), None).0;
     let mut state = row()
         .key("game-state")
         .absolute(places.line.x, places.line.y)
@@ -618,10 +624,15 @@ pub(crate) fn page(s: &State, page: &GamePage, window: &Window, now: SystemTime)
         .inert()
         .child(mosaic::console(&brush, game.console))
         .child(
-            text(said.line(&brush, room))
-                .key("game-line")
-                .font(brush.words())
-                .color(colour::words()),
+            row()
+                .items_center()
+                .children(logo::before_line(&brush, &page.logo, needs, room))
+                .child(
+                    text(line)
+                        .key("game-line")
+                        .font(brush.words())
+                        .color(colour::words()),
+                ),
         );
     if window.is_upright() {
         state = state.justify_center();

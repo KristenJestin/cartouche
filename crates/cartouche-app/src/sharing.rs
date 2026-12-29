@@ -51,6 +51,12 @@ impl One {
         }
     }
 
+    /// What goes on now.
+    pub(crate) fn doing(&self) -> Doing {
+        let status = self.status.as_ref().filter(|_| self.is_running);
+        status.map_or(Doing::Nothing, |status| status.doing)
+    }
+
     #[cfg(test)]
     pub(crate) fn rests(&self) -> bool {
         !self.is_running

@@ -10,10 +10,11 @@ use crate::controls::CHANGE_KEYS;
 use crate::games::Server;
 use crate::home::State;
 use crate::layout::{Layout, Shape};
+use crate::logo;
 use crate::looks::{Look, Room, Subject, Wanted};
 use crate::mosaic::mosaic;
 use crate::palette::{DIM, Palette, Rgb, TEXT, WARNING};
-use crate::pixel::Frame;
+use crate::pixel::{Frame, icon_middle};
 use crate::sprites::Mark;
 use crate::strings;
 use crate::theme::{colour, motion, size, type_};
@@ -252,9 +253,10 @@ fn unreadable(why: &Error) -> Alone {
         title: strings::UNREADABLE_TITLE,
         words: strings::unreadable(why),
         action: ("open-again", strings::TRY_AGAIN, Mark::Restart),
-        press: |s, _| {
+        press: |s, tx| {
             if let Some(games) = &s.games {
                 games.start_again();
+                logo::ask_again(s, tx);
             }
         },
     }
@@ -265,7 +267,7 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
     let palette = Palette::house();
     let frame = window.layout.page();
     let wanted = Wanted {
-        game: Subject::default(),
+        game: Subject::ground(),
         room: Room::Frame(frame),
     };
     let look = s.looks.as_ref().and_then(|looks| looks.get(&wanted));
@@ -320,10 +322,14 @@ fn alone(s: &State, window: &Window, said: &Alone) -> El {
                         .map(|u| about_updates(u, &brush, room, false)),
                 ),
         );
+    let (x, y) = icon_middle(frame.fade);
+    let middle = (f32::from(frame.width) * x, f32::from(frame.height) * y);
+    let unit = window.layout.cell();
     el().key(said.key)
         .absolute(0.0, 0.0)
         .size(width, height)
-        .children(look.map(|look| image(&look, frame, window.layout.cell())))
+        .children(look.map(|look| image(&look, frame, unit)))
+        .child(s.large_logo.on_ground(middle, unit))
         .child(words)
 }
 
@@ -484,7 +490,10 @@ fn server_line(s: &State, brush: &Brush, room: f32) -> Option<Line> {
             match (server, &s.games) {
                 (Server::SignedOut, _) => s.sign_in_again(tx),
                 (_, Some(games)) if not_kept => games.not_kept_is_read(),
-                (_, Some(games)) => games.refresh(),
+                (_, Some(games)) => {
+                    games.refresh();
+                    logo::ask_again(s, tx);
+                }
                 _ => {}
             }
         })

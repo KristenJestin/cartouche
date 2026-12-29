@@ -20,6 +20,8 @@ use crate::strings;
 use crate::theme::{colour, motion, size, type_};
 
 pub(crate) const PLAY: &str = "play";
+/// The page over a game whose save is looked for.
+const LOOKING: &str = "looking";
 pub(crate) const TAKE: &str = "play-from-it";
 pub(crate) const STAY: &str = "stay-here";
 pub(crate) const WITHOUT: &str = "start-without";
@@ -332,6 +334,8 @@ fn asks(
             beside: of,
             needs,
             words,
+            // While it waits, and not while the player is asked.
+            logo: (key == LOOKING).then_some(&s.large_logo),
         },
     )
 }
@@ -347,7 +351,7 @@ fn looking(s: &State, play: &Play, stage: &Stage) -> El {
     );
     let of = game(s, play);
     let title = strings::LOOKING_FOR_SAVE;
-    asks(s, stage, "looking", of, title, vec![words], vec![without])
+    asks(s, stage, LOOKING, of, title, vec![words], vec![without])
 }
 
 /// The save of the server, or the moment that goes with it, before the game goes on.

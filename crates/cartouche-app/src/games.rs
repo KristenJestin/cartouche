@@ -15,6 +15,7 @@ use cartouche_library::{
     self as kept, Body, Download, Error, Files, Format, Key, LARGEST, Listing, NewSave, Save,
     SaveKey, Source, Vault, plain_text,
 };
+use cartouche_sync::Doing;
 use rune::{FileHandle, Waker};
 
 use crate::accounts::Accounts;
@@ -39,6 +40,16 @@ pub(crate) enum Server {
     Unreachable,
     /// It asks to sign in again, or the sign-in is not on this device any more.
     SignedOut,
+}
+
+/// What is known of the server for one game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Known {
+    pub is_away: bool,
+    /// Its last download did, and was not asked for again.
+    pub has_failed: bool,
+    /// What becomes of its saves.
+    pub doing: Doing,
 }
 
 /// The files being added.
@@ -81,6 +92,8 @@ pub(crate) struct State {
     /// `None`: this app cannot play.
     pub folders: Option<Folders>,
     pub shared: HashMap<Key, One>,
+    /// The games whose last download failed.
+    undone: HashSet<Key>,
     /// The games whose saves are shared next, one after the other.
     pub to_share: VecDeque<Key>,
     pub is_sharing: bool,
@@ -345,6 +358,16 @@ impl Games {
         }
     }
 
+    /// What goes on between this game and the server.
+    pub(crate) fn known_of(&self, key: &Key) -> Known {
+        let state = self.state();
+        Known {
+            is_away: state.look.server == Server::Unreachable,
+            has_failed: state.undone.contains(key),
+            doing: (state.shared.get(key)).map_or(Doing::Nothing, One::doing),
+        }
+    }
+
     /// The saves of this game, for whoever plays it.
     pub(crate) fn share_of(&self, key: Key) -> Share {
         Share::new(self.clone(), key)
@@ -492,7 +515,11 @@ impl Games {
             }
         };
         let download = library.download(source, &key);
-        self.state().downloads.insert(key, download.clone());
+        {
+            let mut state = self.state();
+            state.downloads.insert(key, download.clone());
+            state.undone.remove(&key);
+        }
         lock(&self.0.pages.state).stopped.remove(&key);
         self.0.pages.is_old();
         let games = self.clone();
@@ -503,6 +530,9 @@ impl Games {
                 let has_ended = |kept: &Download| kept.result().is_some();
                 if state.downloads.get(&key).is_some_and(has_ended) {
                     state.downloads.remove(&key);
+                }
+                if !matches!(result, Ok(()) | Err(Error::Stopped)) {
+                    state.undone.insert(key);
                 }
                 match result {
                     Ok(()) | Err(Error::Stopped) => {}

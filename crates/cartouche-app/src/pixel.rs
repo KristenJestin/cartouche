@@ -189,6 +189,8 @@ pub enum Image {
     Letter(char),
     /// The app's own drawing, when there is no game.
     Cartridge,
+    /// What is behind it alone.
+    Ground,
 }
 
 /// How the image goes away under the ground, and where it is.
@@ -328,6 +330,13 @@ fn draw(canvas: &mut Art, frame: Frame, image: &Image, palette: &Palette) {
             let art = cartridge(frame.fade, width, height, palette);
             (frame.dot, art, [0, 0])
         }
+        Image::Ground => {
+            let (width, height) = (
+                cells(frame.dot, canvas.width),
+                cells(frame.dot, canvas.height),
+            );
+            (frame.dot, field(width, height, palette), [0, 0])
+        }
     };
     let unit = usize::from(unit);
     for y in 0..canvas.height {
@@ -408,6 +417,30 @@ fn letter_art(letter: char, fade: Fade, width: usize, height: usize, palette: &P
     art
 }
 
+/// Where the middle of the icon is, from 0 to 1.
+pub(crate) fn icon_middle(fade: Fade) -> (f32, f32) {
+    match fade {
+        Fade::Side => (0.76, 0.4),
+        Fade::Wide => (0.66, 0.42),
+        Fade::Bare => (0.5, 0.48),
+        Fade::Tall => (0.5, 0.31),
+    }
+}
+
+/// The field a letter has, with nothing on it.
+fn field(width: usize, height: usize, palette: &Palette) -> Art {
+    let colours = palette.letter();
+    let mut art = Art::new(width, height, colours.field);
+    for y in 0..height {
+        for x in 0..width {
+            if (height - y) as f32 / height as f32 * 0.5 < bayer(x % 8, y % 8) - 0.55 {
+                art.set(x, y, colours.dots);
+            }
+        }
+    }
+    art
+}
+
 /// The icon of the app in dots, over the field a letter has.
 fn cartridge(fade: Fade, width: usize, height: usize, palette: &Palette) -> Art {
     const ICON: &str = include_str!("../../../assets/icon/cartouche.svg");
@@ -423,11 +456,12 @@ fn cartridge(fade: Fade, width: usize, height: usize, palette: &Palette) -> Art 
     let colours = palette.letter();
     let mut art = Art::new(width, height, colours.field);
     let (w, h) = (width as f32, height as f32);
-    let (size, x, y) = match fade {
-        Fade::Side => (h * 0.75, 0.76, 0.4),
-        Fade::Wide => (h * 0.8, 0.66, 0.42),
-        Fade::Bare => (w.min(h) * 0.8, 0.5, 0.48),
-        _ => (w.min(h * 0.5), 0.5, 0.31),
+    let (x, y) = icon_middle(fade);
+    let size = match fade {
+        Fade::Side => h * 0.75,
+        Fade::Wide => h * 0.8,
+        Fade::Bare => w.min(h) * 0.8,
+        Fade::Tall => w.min(h * 0.5),
     };
     // Drawn larger: the middle of a dot is one colour, its edge a mix of two.
     const FINE: usize = 5;

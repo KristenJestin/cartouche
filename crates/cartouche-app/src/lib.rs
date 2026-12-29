@@ -17,6 +17,7 @@ mod home;
 pub mod invented;
 pub mod layout;
 pub mod library;
+mod logo;
 pub mod looks;
 mod measure;
 mod mosaic;

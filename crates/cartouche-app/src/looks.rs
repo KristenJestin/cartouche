@@ -38,6 +38,8 @@ const LETTING_GO: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Subject {
     is_game: bool,
+    /// Of the app itself: its ground alone, for the logo that moves over it.
+    is_ground: bool,
     name: String,
     cover: Option<PathBuf>,
     logo: Option<PathBuf>,
@@ -50,6 +52,7 @@ impl Subject {
     pub fn of(game: &Game) -> Subject {
         Subject {
             is_game: true,
+            is_ground: false,
             name: game.title.clone(),
             cover: game.cover.clone(),
             logo: game.logo.clone(),
@@ -63,6 +66,14 @@ impl Subject {
         Subject {
             is_game: true,
             name: title.to_owned(),
+            ..Subject::default()
+        }
+    }
+
+    /// What is behind the logo of the app.
+    pub(crate) fn ground() -> Subject {
+        Subject {
+            is_ground: true,
             ..Subject::default()
         }
     }
@@ -449,6 +460,8 @@ fn framed(game: &Subject, frame: Frame) -> Made {
             (None, None) => Image::Letter(first_letter(&game.name)),
         };
         (image, seen.palette)
+    } else if game.is_ground {
+        (Image::Ground, Palette::house())
     } else {
         (Image::Cartridge, Palette::house())
     };

@@ -24,6 +24,8 @@ use crate::games::Games;
 use crate::invented;
 use crate::layout::{Layout, Place, Shape};
 use crate::library::{Console, Game, Library, Place as Kept};
+use crate::logo;
+use crate::logo::{Drawing, Logo};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
 use crate::mosaic::{self, BAND, CARD, RESUME};
@@ -121,6 +123,13 @@ pub struct State {
     /// The button in pixels the keyboard or the gamepad is on, by its key.
     pub(crate) focused: Option<String>,
     pub(crate) presses: Presses,
+    /// In front of the line of the game the home shows large, and which one that is.
+    pub(crate) front_logo: Logo,
+    pub(crate) front_logo_of: Option<Game>,
+    /// On the screens that have nothing else to show: no game yet, a save that is looked for.
+    pub(crate) large_logo: Logo,
+    /// The app is not on the screen.
+    pub(crate) is_hidden: bool,
     /// What is drawn on every screen but a game.
     pub(crate) sheet: Sheet,
     /// The system asks for less motion. As the view last heard it.
@@ -231,6 +240,10 @@ impl State {
             left_home: None,
             focused: None,
             presses: Presses::default(),
+            front_logo: Logo::new(Drawing::Small),
+            front_logo_of: None,
+            large_logo: Logo::new(Drawing::Large),
+            is_hidden: false,
             sheet: Sheet::default(),
             is_still: Cell::new(false),
             window: Cell::new(None),
@@ -491,6 +504,7 @@ impl State {
 
     /// The app left the screen, or came back to it.
     pub(crate) fn seen(&mut self, seen: bool, tx: &mut Tx) {
+        self.is_hidden = !seen;
         if let (true, Some(updates)) = (seen, &self.updates) {
             updates.came_back();
         }
@@ -626,7 +640,9 @@ impl State {
         changed |= self.poll_passage(now, tx);
         changed |= self.poll_curtain(now, tx);
         changed |= self.poll_saves(tx);
-        changed | self.poll_measure(now, tx)
+        changed |= self.poll_measure(now, tx);
+        self.poll_logos(now, tx);
+        changed
     }
 
     /// Back from another screen, the grid is where it was left. Under the page of one of its games
@@ -680,8 +696,13 @@ impl State {
             (Kept::Elsewhere { downloading, .. }, Some(key), Some(games)) => {
                 if *downloading {
                     games.stop(&key);
-                } else if !games.download(key) {
-                    self.say(strings::SIGN_IN_FIRST, tx);
+                } else {
+                    let is_again = games.known_of(&key).has_failed;
+                    if !games.download(key) {
+                        self.say(strings::SIGN_IN_FIRST, tx);
+                    } else if is_again {
+                        logo::ask_again(self, tx);
+                    }
                 }
             }
             (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {

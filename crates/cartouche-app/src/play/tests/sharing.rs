@@ -16,6 +16,9 @@ use rune::{NetworkKind, NetworkStatus};
 use serde_json::json;
 
 use super::*;
+use crate::home::Screen;
+use crate::library::{Game, Place};
+use crate::logo::Ink;
 use crate::play::menu::RESUME;
 use crate::play::view::{STAY, TAKE, WITHOUT};
 use crate::saves::SAVES;
@@ -1808,4 +1811,140 @@ fn the_offer_is_answered_from_every_window() {
         phone.all_is_reached("the offer", window);
         assert!(phone.shows("opens-on-title"));
     }
+}
+
+// What the logo says of it.
+
+fn is_lit(phone: &Phone) -> bool {
+    let pose = phone.screen.state.front_logo.pose();
+    pose.is_some_and(|pose| pose.inks.contains(&Ink::Lit))
+}
+
+/// No request with this in its path, of this method, is answered for as long as it holds.
+fn holds_back(server: &FakeRomm, method: &'static str, part: &'static str) -> Gate {
+    let is_open = Arc::new(AtomicBool::new(false));
+    let seen = is_open.clone();
+    server.instead(move |request| {
+        let is_one = request.method == method && request.path.contains(part);
+        while is_one && !seen.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    });
+    Gate(is_open)
+}
+
+#[test]
+fn the_logo_looks_around_while_a_save_is_looked_for_and_is_never_over_a_game() {
+    let server = server_with(QUIET);
+    server.has_save(3, 7, "Comet Drift.srm", &there(1));
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    let gate = Gate::on(&server);
+    phone.opens_the_game();
+    phone.until("it says that it looks", |phone| phone.shows(WITHOUT));
+    let looks = |phone: &Phone| phone.screen.state.large_logo.pose();
+    // The home is still there, under what plays.
+    let is_over_the_game = |phone: &Phone| {
+        let all = phone.screen.elements().into_iter();
+        let mut over = all.skip_while(|each| each.key.as_deref() != Some("play"));
+        over.any(|each| each.key.as_deref() == Some("logo"))
+    };
+    phone.until("the logo looks around", |phone| {
+        is_over_the_game(phone) && looks(phone).is_some_and(|pose| pose.look.0 != 0)
+    });
+    gate.opens();
+    phone.is_offered();
+    assert!(!is_over_the_game(&phone), "it does not look any more");
+    phone.answers(TAKE);
+    phone.until_it_plays();
+    assert!(!is_over_the_game(&phone));
+    assert_eq!(looks(&phone), None);
+}
+
+#[test]
+fn the_logo_shows_a_save_that_leaves_and_one_that_comes() {
+    let server = server_with(SAVES_SOON);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(SAVES_SOON);
+    let gate = holds_back(&server, "POST", "/saves");
+    phone.opens_the_game();
+    phone.until_it_plays();
+    phone.until_saved_here();
+    phone.back();
+    phone.click("leave-game");
+    phone.until("a light", is_lit);
+    gate.opens();
+    phone.rests();
+    assert!(!is_lit(&phone));
+
+    has_made_at(&server, 9, now() + 60, &there(9));
+    let gate = holds_back(&server, "GET", "/content");
+    phone.has_network(false);
+    phone.has_network(true);
+    phone.until("a light", is_lit);
+    gate.opens();
+    phone.rests();
+    assert!(!is_lit(&phone));
+}
+
+#[test]
+fn the_logo_sleeps_out_of_its_slot_while_the_server_is_away() {
+    let server = server_with(QUIET);
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    let pose = |phone: &Phone| phone.screen.state.front_logo.pose().unwrap();
+    let before = pose(&phone);
+    is_down(&server);
+    phone.games().refresh();
+    phone.until("it is out and asleep", |phone| {
+        pose(phone).slot > 0 && pose(phone).lids == 2
+    });
+    is_back(&server);
+    phone.games().refresh();
+    phone.until("it is back", |phone| pose(phone) == before);
+}
+
+#[test]
+fn the_logo_leans_when_a_download_failed_and_trying_again_blows_on_it() {
+    let server = server_with(QUIET);
+    server.has(8, "Paper Kites.gba", b"save=512\nanother");
+    let device = Device::of(&server, "phone");
+    let mut phone = device.opens(QUIET);
+    let elsewhere = |phone: &Phone| {
+        let games = phone.screen.state.library.as_ref()?.games().iter();
+        let is_there = |game: &&Game| matches!(game.place, Place::Elsewhere { .. });
+        games.clone().find(is_there).cloned()
+    };
+    phone.until("the other game", |phone| elsewhere(phone).is_some());
+    let game = elsewhere(&phone).unwrap();
+    phone
+        .screen
+        .update(move |state, tx| state.open_card(&game, tx));
+    let pose = |phone: &Phone| match &phone.screen.state.screen {
+        Screen::Game(page) => page.logo.pose().unwrap(),
+        _ => panic!("no page"),
+    };
+    phone.settle();
+    server.instead(|request: &Request| {
+        let is_file = request.path.contains("/files/");
+        is_file.then(|| Answer::detail(404, "Not found"))
+    });
+    let press = |phone: &mut Phone| {
+        let Screen::Game(page) = &phone.screen.state.screen else {
+            panic!("no page");
+        };
+        let game = page.game.clone();
+        phone
+            .screen
+            .update(move |state, tx| state.press_game(&game, tx));
+    };
+    press(&mut phone);
+    phone.until("it leans", |phone| pose(phone).is_tilted);
+    is_back(&server);
+    press(&mut phone);
+    phone.until("it blows", |phone| pose(phone).puff > 0);
+    phone.until("it is in its slot", |phone| {
+        !pose(phone).is_tilted && pose(phone).slot == 0
+    });
 }

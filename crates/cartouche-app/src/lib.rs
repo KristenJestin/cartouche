@@ -61,7 +61,7 @@ pub fn app(source: Source) -> App<State> {
 
 /// The same, which says when a newer version is out. Not in a local build.
 pub fn app_with(source: Source, updates: Option<Updates>) -> App<State> {
-    started(source, updates, None)
+    started(source, updates, None, false)
 }
 
 /// The same, which can play, and opens a game at once if it is given one.
@@ -71,13 +71,24 @@ pub fn app_that_plays(
     machine: Machine,
     game: Option<PathBuf>,
 ) -> App<State> {
-    started(source, updates, Some((machine, game)))
+    started(source, updates, Some((machine, game)), false)
+}
+
+/// The same, as the player opens it: the logo first leaves the place of the system's icon.
+pub fn app_that_opens(
+    source: Source,
+    updates: Option<Updates>,
+    machine: Machine,
+    game: Option<PathBuf>,
+) -> App<State> {
+    started(source, updates, Some((machine, game)), true)
 }
 
 fn started(
     source: Source,
     updates: Option<Updates>,
     machine: Option<(Machine, Option<PathBuf>)>,
+    opens: bool,
 ) -> App<State> {
     let recorder = Rc::new(RefCell::new(measure::Recorder::default()));
     let (encoded, presented) = (recorder.clone(), recorder.clone());
@@ -99,6 +110,7 @@ fn started(
     if let Some((machine, game)) = machine {
         state = state.with_machine(machine, game);
     }
+    state.opening = opens.then(logo::Opening::new);
     spec.with_state(state)
         .on_key_capture(State::key_first)
         .on_visibility(State::seen)
@@ -143,7 +155,7 @@ pub fn run() {
     if let Some(updates) = &updates {
         updates.start();
     }
-    let app = app_that_plays(Source::Games(games), updates, machine, game);
+    let app = app_that_opens(Source::Games(games), updates, machine, game);
     let state = app.handle();
     platform::gamepads(move |event| state.update_if(|state, tx| state.gamepad(event, tx)));
     app.run();

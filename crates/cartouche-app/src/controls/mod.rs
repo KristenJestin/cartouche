@@ -137,6 +137,7 @@ impl State {
             Change::Pressed(..) if !self.controls.is_listening => false,
             Change::Pressed(pad, control) => {
                 self.controls.by_pad = true;
+                self.cut_opening(tx);
                 let device = self.controls.pads.device(pad);
                 let of = Of::pad(device.unwrap_or(&Default::default()));
                 if self.is_awaiting_key() {

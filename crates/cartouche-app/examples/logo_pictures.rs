@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cartouche_app::library::{Game, Library as Shown, Place};
-use cartouche_app::{Folders, Games, Machine, Source, State, app, app_that_plays, invented};
+use cartouche_app::{
+    Folders, Games, Machine, Source, State, app, app_that_opens, app_that_plays, invented,
+};
 use cartouche_library::{Files, Library};
 use fake::{Answer, FakeRomm};
 use rune::render::write_png;
@@ -80,7 +82,7 @@ impl Screen {
         let all = self.stepper.runtime().elements();
         let logo = all
             .iter()
-            .rfind(|each| each.key.as_deref() == Some("logo"))?;
+            .rfind(|each| matches!(each.key.as_deref(), Some("logo" | "opening-cartridge")))?;
         let [x, y, width, height] = logo.rect.map(|side| (side * self.scale).round() as usize);
         let frame = self.stepper.read_rgba_buffer().unwrap();
         let line = frame.width as usize * 4;
@@ -107,6 +109,22 @@ impl Screen {
                 let file = format!("{name}-pose-{:05}.png", image * 1000 / 60);
                 write_png(&self.folder.join(file), width, height, &part).unwrap();
                 last = part;
+            }
+        }
+    }
+
+    /// Whole pictures, one for each step of what moves.
+    fn steps(&mut self, name: &str, steps: usize) {
+        self.stepper.step_frame().unwrap();
+        let mut last = self.logo().map(|logo| logo.2);
+        self.draw(&format!("{name}-0"));
+        let mut step = 1;
+        for _ in 0..600 {
+            self.stepper.step_frame().unwrap();
+            let logo = self.logo().map(|logo| logo.2);
+            if step < steps && logo != last {
+                self.draw(&format!("{name}-{step}"));
+                (step, last) = (step + 1, logo);
             }
         }
     }
@@ -166,6 +184,23 @@ fn main() {
         let source = Source::Library(Shown::new(games));
         Screen::new(app(source), &folder, &window)
     };
+
+    // The app opens: whole pictures, a step of the logo each.
+    for (name, games) in [("opening", few.clone()), ("opening-empty", Vec::new())] {
+        let machine = Machine {
+            folders: Folders {
+                cores: folder.clone(),
+                data: folder.clone(),
+            },
+            speakers: None,
+            touch_buttons: true,
+        };
+        let source = Source::Library(Shown::new(games));
+        let app = app_that_opens(source, None, machine, None);
+        let mut screen = Screen::new(app, &folder, &window);
+        screen.steps(name, 8);
+        screen.costs(&format!("{name}, over"), 120);
+    }
 
     // No game yet.
     let mut screen = of(Vec::new());

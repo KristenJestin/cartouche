@@ -161,6 +161,11 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         let top = if has_head { 6.0 + Stage::HEAD } else { 14.0 };
         root = root.child(pages::notice(words, &window, top));
     }
+    if let Some(opening) = s.opening.as_ref().filter(|_| !cx.is_reduced_motion()) {
+        root = root
+            .child(opening.shown((width, height), window.layout.scale))
+            .on_any_press(|s: &mut State, _, _, tx: &mut Tx| s.cut_opening(tx));
+    }
     // Not over a game being played.
     let takes_files = matches!(
         s.screen,

@@ -28,6 +28,9 @@ class CartoucheActivity : RuneActivity() {
         System.loadLibrary(nativeLibraryName())
         Updates.start(applicationContext)
         super.onCreate(savedInstanceState)
+        // Android would fade its own picture away over the app's first image, which is the same one:
+        // the logo leaves from there.
+        if (Build.VERSION.SDK_INT >= 31) splashScreen.setOnExitAnimationListener { it.remove() }
         Play.created(this)
         Gamepads.created(applicationContext)
     }

@@ -6,11 +6,14 @@
 //!
 //! The unit is a dot of the small drawing, and a time is a number of images, fifteen to a second.
 
+mod opening;
 mod shown;
 
+pub(crate) use opening::Opening;
 #[cfg(test)]
-use shown::{Goes, News, Says};
+use shown::Goes;
 pub(crate) use shown::{Logo, ask_again, before_line, over};
+use shown::{News, Says};
 
 use crate::palette::Rgb;
 use crate::sprites::OUTLINE;

@@ -340,6 +340,10 @@ impl State {
     /// Called at each image, once all else moved: one logo at most does, and only when nothing else
     /// does.
     pub(crate) fn poll_logos(&mut self, now: f64, tx: &mut Tx) {
+        if self.opening.is_some() {
+            // It is on its way there.
+            return;
+        }
         let is_passing = self.passage.as_ref().is_some_and(|it| !it.is_waiting());
         let goes = if self.is_still.get() {
             Goes::Never

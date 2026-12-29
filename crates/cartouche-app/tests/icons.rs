@@ -58,13 +58,11 @@ fn android_shows_the_same_cartridge_while_the_app_starts() {
     assert!(MANIFEST.contains("android:theme=\"@style/Cartouche\""));
     let since_12 = res("values-v31/styles.xml");
     assert!(since_12.contains("windowSplashScreenBackground\">@color/icon_ground<"));
-    assert!(
-        since_12.contains("windowSplashScreenAnimatedIcon\">@drawable/ic_launcher_foreground<")
-    );
+    assert!(since_12.contains("windowSplashScreenAnimatedIcon\">@drawable/splash_logo<"));
     assert!(res("values/styles.xml").contains("windowBackground\">@drawable/splash<"));
     let before = res("drawable/splash.xml");
     assert!(before.contains("@color/icon_ground"));
-    assert!(before.contains("@drawable/ic_launcher_foreground"));
+    assert!(before.contains("@drawable/splash_logo"));
 }
 
 #[test]

@@ -396,8 +396,19 @@ fn a_slow_start_leaves_the_home_and_says_starting() {
     assert!(phone.sees_home() && phone.play().is_some());
     assert_eq!(line(&phone).as_deref(), Some(crate::strings::STARTING));
     assert_eq!(phone.home_seen(), Some(HomeSeen::Whole));
+    // The file is known, and nothing more is done: one notch of three.
+    let deep = |phone: &Phone| phone.screen.state.large_logo.pose().map(|pose| pose.y);
+    phone.until("the first notch", |phone| deep(phone) == Some(2));
+    phone.settle();
+    assert_eq!(deep(&phone), Some(2));
+    let all = phone.screen.elements();
+    let logo = all.iter().rfind(|each| each.key.as_deref() == Some("logo"));
+    let [x, y, wide, high] = logo.expect("the logo").rect;
+    let (middle, top) = phone.screen.state.passage.as_ref().unwrap().middle();
+    assert!((x + wide / 2.0 - middle).abs() < 3.0 && (y + high / 2.0 - top).abs() < 3.0);
     drop(held);
     phone.until("then the same passage", Phone::has_picture);
+    assert_eq!(deep(&phone), None, "never over a game that runs");
     phone.until("it is over", Phone::is_through);
     assert!(phone.shows("top-screen"));
 }

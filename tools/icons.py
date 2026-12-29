@@ -172,18 +172,19 @@ def android():
             f'<resources>\n    <color name="icon_ground">{ground}</color>\n</resources>\n'
         ),
         # Before Android 12 the launch shows the window's background: the same cartridge, at the
-        # size Android 12 gives it.
+        # size Android 12 gives it. It is the one in pixels that then moves: splash_logo.xml comes
+        # from src/logo, whose test says when it is not the same any more.
         "drawable/splash.xml": resources(
             '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
             '    <item android:drawable="@color/icon_ground" />\n'
-            '    <item android:drawable="@drawable/ic_launcher_foreground"\n'
+            '    <item android:drawable="@drawable/splash_logo"\n'
             '        android:width="288dp" android:height="288dp" android:gravity="center" />\n'
             "</layer-list>\n"
         ),
         "values/styles.xml": resources(theme.format("")),
         "values-v31/styles.xml": resources(theme.format(
             '        <item name="android:windowSplashScreenBackground">@color/icon_ground</item>\n'
-            '        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>\n'
+            '        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_logo</item>\n'
         )),
     }
     for name, content in files.items():

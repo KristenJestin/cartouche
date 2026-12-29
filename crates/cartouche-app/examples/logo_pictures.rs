@@ -16,7 +16,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cartouche_app::library::{Game, Library as Shown, Place};
-use cartouche_app::{Folders, Games, Machine, Source, State, app, app_that_plays, invented};
+use cartouche_app::update::{self, Installer, Step, Updates};
+use cartouche_app::{
+    Folders, Games, Machine, Source, State, app, app_that_opens, app_that_plays, app_with, invented,
+};
 use cartouche_library::{Files, Library};
 use fake::{Answer, FakeRomm};
 use rune::render::write_png;
@@ -80,7 +83,7 @@ impl Screen {
         let all = self.stepper.runtime().elements();
         let logo = all
             .iter()
-            .rfind(|each| each.key.as_deref() == Some("logo"))?;
+            .rfind(|each| matches!(each.key.as_deref(), Some("logo" | "opening-cartridge")))?;
         let [x, y, width, height] = logo.rect.map(|side| (side * self.scale).round() as usize);
         let frame = self.stepper.read_rgba_buffer().unwrap();
         let line = frame.width as usize * 4;
@@ -111,6 +114,51 @@ impl Screen {
         }
     }
 
+    /// Whole pictures, one for each step of what moves.
+    fn steps(&mut self, name: &str, steps: usize) {
+        self.stepper.step_frame().unwrap();
+        let mut last = self.logo().map(|logo| logo.2);
+        self.draw(&format!("{name}-0"));
+        let mut step = 1;
+        for _ in 0..600 {
+            self.stepper.step_frame().unwrap();
+            let logo = self.logo().map(|logo| logo.2);
+            if step < steps && logo != last {
+                self.draw(&format!("{name}-{step}"));
+                (step, last) = (step + 1, logo);
+            }
+        }
+    }
+
+    /// Whole pictures of the poses it has until this is there. The images are as fast as they can,
+    /// so that what the disk does seems slow.
+    fn steps_until(&mut self, name: &str, most: usize, is: impl Fn(&Screen) -> bool) {
+        self.draw(&format!("{name}-0"));
+        let mut last = self.logo().map(|logo| logo.2);
+        let mut step = 1;
+        for _ in 0..100_000 {
+            if is(self) {
+                return;
+            }
+            self.stepper.step_frame().unwrap();
+            let logo = self.logo().map(|logo| logo.2);
+            if step < most && logo != last {
+                self.draw(&format!("{name}-{step}"));
+                (step, last) = (step + 1, logo);
+            }
+        }
+        panic!("never: the end of {name}");
+    }
+
+    /// From the top.
+    fn keys(&self, start: &str) -> Vec<String> {
+        let all = self.stepper.runtime().elements().into_iter();
+        let keys = all.filter_map(|each| Some((each.rect[1], each.key?.to_string())));
+        let mut keys: Vec<_> = keys.filter(|(_, key)| key.starts_with(start)).collect();
+        keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        keys.into_iter().map(|(_, key)| key).collect()
+    }
+
     /// The middle and the longest of what images cost: the update, then what draws it.
     fn costs(&mut self, name: &str, images: usize) {
         let mut times: Vec<[f64; 2]> = (0..images)
@@ -125,6 +173,14 @@ impl Screen {
             format!("{:.3} / {:.3} / {:.3}", at(50), at(95), at(100))
         };
         println!("{name}: update {} ms, encode {} ms", of(0), of(1));
+    }
+}
+
+struct Nobody;
+
+impl Installer for Nobody {
+    fn install(&self, _: &Path) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -166,6 +222,23 @@ fn main() {
         let source = Source::Library(Shown::new(games));
         Screen::new(app(source), &folder, &window)
     };
+
+    // The app opens: whole pictures, a step of the logo each.
+    for (name, games) in [("opening", few.clone()), ("opening-empty", Vec::new())] {
+        let machine = Machine {
+            folders: Folders {
+                cores: folder.clone(),
+                data: folder.clone(),
+            },
+            speakers: None,
+            touch_buttons: true,
+        };
+        let source = Source::Library(Shown::new(games));
+        let app = app_that_opens(source, None, machine, None);
+        let mut screen = Screen::new(app, &folder, &window);
+        screen.steps(name, 8);
+        screen.costs(&format!("{name}, over"), 120);
+    }
 
     // No game yet.
     let mut screen = of(Vec::new());
@@ -324,4 +397,89 @@ fn main() {
         }
         is_open.store(true, Ordering::SeqCst);
     }
+
+    // A game that is slow to start, then to go back to a moment.
+    let server = FakeRomm::start();
+    let kept = Library::open(&device.path().join("slow").join("library")).unwrap();
+    let game = device.path().join(NAME);
+    let slow = "pitch=0\n".repeat(20_000_000);
+    std::fs::write(&game, format!("{slow}{SCRIPT}")).unwrap();
+    kept.add(&Files::new([game])).unwrap();
+    drop(kept);
+    let mut screen = launch(&server, "slow");
+    let plays = |screen: &Screen| screen.stepper.runtime().find("top-screen").is_some();
+    screen.until("resume");
+    screen.rest(1500);
+    screen.click("resume");
+    screen.until("top-screen");
+    screen.rest(1500);
+    let back = |screen: &mut Screen| {
+        let runtime = screen.stepper.runtime_mut();
+        runtime.back_gesture(BackGestureEvent::Committed);
+        screen.rest(500);
+    };
+    back(&mut screen);
+    screen.draw("kept-0");
+    screen.click("snapshot");
+    // The flash is an image long.
+    let mut last = screen.logo().map(|logo| logo.2);
+    let mut step = 1;
+    for _ in 0..900 {
+        screen.stepper.step_frame().unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        let logo = screen.logo().map(|logo| logo.2);
+        if logo != last && step < 4 {
+            screen.draw(&format!("kept-{step}"));
+            (step, last) = (step + 1, logo);
+        }
+    }
+    screen.click("resume-game");
+    screen.rest(4000);
+    back(&mut screen);
+    screen.click("leave-game");
+    screen.until("resume");
+    screen.rest(2000);
+    screen.click("resume");
+    screen.steps_until("start", 6, plays);
+    screen.until("top-screen");
+    screen.rest(1500);
+    back(&mut screen);
+    screen.click("leave-game");
+    screen.until("resume");
+    screen.rest(2000);
+    screen.click("saves");
+    screen.rest(1500);
+    // The one after where the player is.
+    let rows = screen.keys("entry-");
+    let other = rows.iter().find(|row| !row.starts_with(&rows[0]));
+    screen.click(other.expect("another moment"));
+    screen.rest(1000);
+    let go = screen.keys("go-").pop().expect("its button");
+    screen.click(&go);
+    screen.steps_until("back", 12, plays);
+
+    // A new version of the app comes.
+    let place = update::Place {
+        memory: device.path().join("updates.json"),
+        download: device.path().join("update"),
+    };
+    let next = "0.2.0".parse().unwrap();
+    let installed = "0.1.0".parse().unwrap();
+    let updates = Updates::new(installed, "http://127.0.0.1:9", place, Nobody);
+    updates.set_step(Step::Offered(next));
+    let source = Source::Library(Shown::new(few.clone()));
+    let app = app_with(source, Some(updates.clone()));
+    let mut screen = Screen::new(app, &folder, &window);
+    screen.rest(1500);
+    screen.draw("update-0");
+    let percents = [0, 20, 45, 70, 99].map(|percent| Step::Downloading(next, percent));
+    let ends = [Step::Installing(next), Step::Failed(next)];
+    for (n, step) in percents.into_iter().chain(ends).enumerate() {
+        updates.set_step(step);
+        screen.rest(900);
+        screen.draw(&format!("update-{}", n + 1));
+    }
+    updates.set_step(Step::Downloading(next, 45));
+    screen.rest(900);
+    screen.costs("home, a version comes", 300);
 }

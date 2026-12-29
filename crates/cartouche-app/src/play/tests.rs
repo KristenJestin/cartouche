@@ -2,6 +2,7 @@
 //! reaches it (`cartouche-emu/tests/fake-core`). No sound output is ever opened but a fake one.
 
 mod gamepad;
+mod logo;
 mod moved;
 mod page;
 mod passage;

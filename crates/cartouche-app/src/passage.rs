@@ -15,6 +15,7 @@ use crate::brush::Grid;
 use crate::game_page;
 use crate::home::{Screen, State};
 use crate::library::Game;
+use crate::logo::Logo;
 use crate::looks::{Picture, Wanted};
 use crate::mosaic;
 use crate::pages::Window;
@@ -202,6 +203,17 @@ impl Passage {
         is_late.then_some((self.is_shown, self.game))
     }
 
+    /// The logo over what was pressed, once the game takes its time.
+    pub(crate) fn logo(&self, logo: &Logo) -> Option<El> {
+        self.starting()?;
+        let (_, (left, top)) = self.home();
+        let (x, y) = (left + self.middle.0, top + self.middle.1);
+        let grid = self.grid();
+        // Another card is not as large as the one of the last game.
+        let unit = if self.is_shown { grid.unit } else { grid.dot };
+        Some(logo.on_ground((x / unit, y / unit), unit))
+    }
+
     pub(crate) fn home_seen(&self) -> HomeSeen {
         match self.stage {
             Stage::Waiting { .. } | Stage::Fading => HomeSeen::Whole,
@@ -283,14 +295,18 @@ impl Passage {
     }
 
     /// The points to a dot of what comes in a circle: a square of the slate.
-    fn dot(&self) -> f32 {
+    fn unit(&self) -> f32 {
+        self.grid().unit
+    }
+
+    fn grid(&self) -> Grid {
         let layout = self.window.get().layout;
-        Grid::new(layout.window, layout.scale).unit
+        Grid::new(layout.window, layout.scale)
     }
 
     /// What is not seen of a game that comes in a circle, from its card.
     fn circle(&self) -> (u32, u32, Vec<u8>) {
-        let dot = self.dot();
+        let dot = self.unit();
         let dots = |points: f32| (points / dot).ceil().max(1.0) as usize;
         let window = self.window.get().layout.window;
         let (columns, lines) = (dots(window.0), dots(window.1));
@@ -310,7 +326,7 @@ impl Passage {
         let (width, height) = self.window.get().layout.window;
         let tile = if self.stage == Stage::Fading {
             let (columns, lines) = self.holes.size();
-            [columns, lines].map(|dots| dots as f32 * self.dot())
+            [columns, lines].map(|dots| dots as f32 * self.unit())
         } else {
             [8.0 * unit; 2]
         };

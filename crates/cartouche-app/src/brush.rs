@@ -157,6 +157,8 @@ pub(crate) struct Brush<'a> {
 pub(crate) struct Button {
     pub key: String,
     pub mark: Option<Mark>,
+    /// What is drawn in the place of the icon, and how wide it is.
+    pub sign: Option<(El, f32)>,
     /// The key that does the same, in the place of the icon.
     pub cap: Option<String>,
     pub name: String,
@@ -188,6 +190,7 @@ impl Button {
         Button {
             key: key.into(),
             mark: Some(mark),
+            sign: None,
             cap: None,
             name: name.into(),
             label: None,
@@ -266,6 +269,7 @@ impl Brush<'_> {
     /// What is before the name.
     fn sign_width(&self, button: &Button) -> f32 {
         match (&button.cap, button.mark) {
+            _ if let Some((_, wide)) = &button.sign => *wide,
             (Some(cap), _) => self.width_of(cap).ceil() + 8.0 * self.grid.dot,
             (None, Some(_)) => self.icon_side(),
             (None, None) => 0.0,
@@ -557,6 +561,8 @@ impl Brush<'_> {
             .filter(|hint| pad + taken + 2.0 * pad + self.width_of(hint) <= width);
         let place = Rect::new(start, top, sign, face);
         let sign = match (button.cap, button.mark) {
+            _ if button.sign.is_some() => (button.sign)
+                .map(|(sign, _)| sign.absolute(start, top + grid.centred(0.0, face, 16.0 * dot))),
             (Some(cap), _) => Some(
                 el().absolute(start, top + grid.centred(0.0, face, 18.0 * dot))
                     .size(sign, 18.0 * dot)

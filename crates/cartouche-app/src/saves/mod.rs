@@ -14,7 +14,8 @@ use cartouche_core::layout::Console;
 use cartouche_core::{EntryId, Timeline};
 use cartouche_library::Key;
 use rune::{
-    FileDialogOptions, FileHandle, FileHandleResult, LiveRegion, ScrollAnchor, ScrollPos, Tx,
+    FileDialogOptions, FileHandle, FileHandleResult, LiveRegion, Pixels, ScrollAnchor, ScrollPos,
+    Tx,
 };
 
 use crate::home::{Screen, State};
@@ -126,9 +127,33 @@ impl Saves {
             .or_else(|| rows.opens_on())
     }
 
+    /// Where it goes back to, and what both moments look like: the one of now, when it has a
+    /// picture, then the other one.
+    pub(crate) fn rewinds(&self) -> Option<Option<[Pixels; 2]>> {
+        let Some(Doing::GoingBack(Some(to))) = &self.doing else {
+            return None;
+        };
+        let pictures = self.pictures.as_ref();
+        let get = |id: &EntryId| pictures.and_then(|pictures| pictures.get(id));
+        let now = self.rows.as_ref().and_then(|rows| rows.resumes.as_ref());
+        let (now, then) = (now.and_then(get), get(to));
+        // The first one may still be on its way.
+        let is_all = pictures.is_some_and(Pictures::is_settled);
+        Some(
+            then.filter(|_| is_all)
+                .map(|then| [now.unwrap_or_else(|| then.clone()), then]),
+        )
+    }
+
     /// The game is on its way to another moment.
-    fn is_moving(&self) -> bool {
+    pub(crate) fn is_moving(&self) -> bool {
         matches!(self.doing, Some(Doing::GoingBack(_)))
+    }
+
+    /// As while the game goes there, for as long as a test wants.
+    #[cfg(test)]
+    pub(crate) fn pretend(&mut self, to: Option<EntryId>) {
+        self.doing = to.map(|to| Doing::GoingBack(Some(to)));
     }
 
     #[cfg(test)]

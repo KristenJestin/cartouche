@@ -38,6 +38,7 @@ use pointer::Pointer;
 use sound::{Keeper, Speakers};
 
 use crate::brush::{Grid, Sheet};
+use crate::logo::{Drawing, Logo};
 use crate::measure::Recorder;
 use crate::palette::{Palette, Rgb};
 use crate::platform;
@@ -155,7 +156,7 @@ pub(crate) struct Play {
     keys: Vec<Key>,
     pointer: Pointer,
     lights: Lights,
-    /// Of what is offered, once it is.
+    /// Of what is offered, or was just kept, once it is.
     pictures: Option<Pictures>,
     pub(crate) sheet: Sheet,
     /// The game's own colours.
@@ -165,6 +166,8 @@ pub(crate) struct Play {
     pub(crate) back_on: &'static str,
     /// When the snapshot was taken, while the menu it was asked from is open.
     kept: Option<String>,
+    /// Beside that: a flash, then its picture.
+    pub(crate) kept_logo: Logo,
     title_presses: (u32, f64),
     is_retired: bool,
 }
@@ -201,6 +204,7 @@ impl Play {
             sheet: Sheet::default(),
             back_on: menu::RESUME,
             kept: None,
+            kept_logo: Logo::new(Drawing::Small),
             title: title.into_owned(),
             game: Game::start(
                 start,
@@ -375,9 +379,9 @@ impl Play {
         asks || self.failure.is_some() || self.stopped.is_some()
     }
 
-    /// Reads the picture of the moment on offer. Returns whether it came.
-    pub(crate) fn look_at_offer(&mut self, waker: &Waker) -> bool {
-        if !matches!(self.mode, Mode::Offered(_)) {
+    /// Reads the picture of the moment on offer, or of the one just kept. Returns whether it came.
+    pub(crate) fn look_at_moment(&mut self, waker: &Waker) -> bool {
+        if !matches!(self.mode, Mode::Offered(_)) && self.kept.is_none() {
             self.pictures = None;
             return false;
         }
@@ -391,12 +395,18 @@ impl Play {
     }
 
     /// What the moment on offer looks like, when it was sent with it.
-    fn offered_picture(&self) -> Option<rune::Pixels> {
+    pub(crate) fn offered_picture(&self) -> Option<rune::Pixels> {
         let Mode::Offered(offer) = &self.mode else {
             return None;
         };
         let entry = offer.newer.entry.as_ref()?;
         self.pictures.as_ref()?.get(entry)
+    }
+
+    /// The picture of the snapshot just taken, once it is read.
+    pub(crate) fn kept_picture(&self) -> Option<rune::Pixels> {
+        self.kept.as_ref()?;
+        self.pictures.as_ref()?.get(&self.game.last_snapshot()?)
     }
 
     /// The offer, once it can be answered.
@@ -453,6 +463,7 @@ impl Play {
             (Asked::Reset, Err(_)) => drop(self.turn_to(Mode::Paused)),
             (Asked::Snapshot, Ok(())) => {
                 self.kept = Some(moment(std::time::SystemTime::now()).1);
+                self.kept_logo.forget();
             }
             _ => {}
         }
@@ -478,6 +489,11 @@ impl Play {
     /// The game runs, or did.
     pub(crate) fn has_started(&self) -> bool {
         self.console.is_some()
+    }
+
+    /// How much of its start is done, from 0 to 1.
+    pub(crate) fn started_part(&self) -> f32 {
+        self.game.started_part()
     }
 
     fn is_over(&self) -> bool {

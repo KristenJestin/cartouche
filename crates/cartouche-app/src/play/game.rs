@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
@@ -123,15 +123,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What a start does, each after the one before: its file is known, its saves are open, it runs.
+const STEPS: u8 = 3;
+
 #[derive(Default)]
 struct Shared {
     step: Mutex<Step>,
+    /// How many of [`STEPS`] are done.
+    done: AtomicU8,
     session: RwLock<Option<Session>>,
     /// While the game runs. The folder of the saves is free once this is gone too.
     timeline: Mutex<Option<Timeline>>,
     /// The timeline has entries that the game added by itself.
     added: Arc<AtomicBool>,
     answer: Mutex<Option<Answer>>,
+    /// The snapshot the player asked for last.
+    snapshot: Mutex<Option<EntryId>>,
     /// It did not start where it was left.
     elsewhere: AtomicBool,
     /// It goes on from the moment of its last picture.
@@ -191,7 +198,11 @@ impl Game {
                     *lock(&theirs.step) = step;
                     waker();
                 };
-                let opened = match open(what, &folders) {
+                let is_done = |steps| {
+                    theirs.done.store(steps, Ordering::Release);
+                    waker();
+                };
+                let opened = match open(what, &folders, is_done) {
                     Ok(opened) => opened,
                     Err(error) => return say(Step::Failed(error.to_string())),
                 };
@@ -232,6 +243,7 @@ impl Game {
                             .session
                             .write()
                             .unwrap_or_else(PoisonError::into_inner) = Some(session);
+                        is_done(STEPS);
                         say(Step::Running(opened.lent.console));
                         let stopped = obey(&theirs, &inbox, &opened, not_saved, &waker);
                         *lock(&theirs.timeline) = None;
@@ -259,6 +271,11 @@ impl Game {
         lock(&self.shared.step).clone()
     }
 
+    /// How much of the start is really done, from 0 to 1.
+    pub fn started_part(&self) -> f32 {
+        f32::from(self.shared.done.load(Ordering::Acquire)) / f32::from(STEPS)
+    }
+
     /// Why a save could not be written, once.
     pub fn take_failure(&self) -> Option<String> {
         lock(&self.failed).take()
@@ -267,6 +284,11 @@ impl Game {
     /// The end of what was asked last, once.
     pub fn take_answer(&self) -> Option<Answer> {
         lock(&self.shared.answer).take()
+    }
+
+    /// The snapshot the player asked for last, once it is there.
+    pub fn last_snapshot(&self) -> Option<EntryId> {
+        lock(&self.shared.snapshot).clone()
     }
 
     pub fn timeline(&self) -> Option<Timeline> {
@@ -448,11 +470,16 @@ struct Opened {
     lent: Arc<Lent>,
 }
 
-fn open(what: Start, folders: &Folders) -> Result<Opened, Error> {
+fn open(what: Start, folders: &Folders, is_done: impl Fn(u8)) -> Result<Opened, Error> {
     let (console, timeline) = match what.saves {
         Some(saves) => saves,
-        None => open_saves(&what.file, folders)?,
+        None => {
+            let (system, id) = identify(&what.file)?;
+            is_done(1);
+            open_folder(&folders.saves_of(&id), system)?
+        }
     };
+    is_done(2);
     let folder = timeline.folder().to_owned();
     Ok(Opened {
         file: what.file,
@@ -726,7 +753,9 @@ fn obey(
             Order::Pause => session.pause(),
             Order::Away => session.away(),
             Order::Resume => session.resume(),
-            Order::Snapshot => session.snapshot().map(drop),
+            Order::Snapshot => session.snapshot().map(|id| {
+                *lock(&shared.snapshot) = Some(id);
+            }),
             Order::Reset => session.reset(),
             Order::GoBack(to) => {
                 let done = session.go_back(to);

@@ -25,7 +25,7 @@ use crate::invented;
 use crate::layout::{Layout, Place, Shape};
 use crate::library::{Console, Game, Library, Place as Kept};
 use crate::logo;
-use crate::logo::{Drawing, Logo};
+use crate::logo::{Drawing, Logo, Opening};
 use crate::looks::{Looks, Subject};
 use crate::measure::{self, Pass, Recorder};
 use crate::mosaic::{self, BAND, CARD, RESUME};
@@ -128,6 +128,10 @@ pub struct State {
     pub(crate) front_logo_of: Option<Game>,
     /// On the screens that have nothing else to show: no game yet, a save that is looked for.
     pub(crate) large_logo: Logo,
+    /// The one of the version of the app that comes.
+    pub(crate) update_logo: Logo,
+    /// Until the logo is at its place on the home.
+    pub(crate) opening: Option<Opening>,
     /// The app is not on the screen.
     pub(crate) is_hidden: bool,
     /// What is drawn on every screen but a game.
@@ -241,8 +245,10 @@ impl State {
             focused: None,
             presses: Presses::default(),
             front_logo: Logo::new(Drawing::Small),
+            update_logo: Logo::new(Drawing::Small),
             front_logo_of: None,
             large_logo: Logo::new(Drawing::Large),
+            opening: None,
             is_hidden: false,
             sheet: Sheet::default(),
             is_still: Cell::new(false),
@@ -635,13 +641,14 @@ impl State {
         changed |= self.poll_controls(now, tx);
         changed |= self.poll_play(now, tx);
         if let (Screen::Play(play), Some(waker)) = (&mut self.screen, &self.waker) {
-            changed |= play.look_at_offer(waker);
+            changed |= play.look_at_moment(waker);
         }
         changed |= self.poll_passage(now, tx);
         changed |= self.poll_curtain(now, tx);
         changed |= self.poll_saves(tx);
         changed |= self.poll_measure(now, tx);
-        self.poll_logos(now, tx);
+        changed |= self.poll_opening(now, tx);
+        changed |= self.poll_logos(now, tx);
         changed
     }
 
@@ -820,6 +827,7 @@ impl State {
 
     /// Before anything on the screen: the arrows, which are also a gamepad's directions.
     pub(crate) fn key_first(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
+        self.cut_opening(tx);
         // A field keeps the arrows for its words, and a gamepad could not leave it.
         if tx.focused() == Some(ADDRESS_FIELD) {
             match key.key {

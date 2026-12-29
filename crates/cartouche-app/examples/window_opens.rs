@@ -3,8 +3,8 @@
 
 use std::time::{Duration, Instant};
 
-use cartouche_app::Source;
 use cartouche_app::library::Library;
+use cartouche_app::{Folders, Machine, Source};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -15,7 +15,17 @@ fn opened() -> bool {
 }
 
 fn main() {
-    let app = cartouche_app::app(Source::Library(Library::default()));
+    let folder = std::env::temp_dir().join("cartouche-window-opens");
+    let machine = Machine {
+        folders: Folders {
+            cores: folder.clone(),
+            data: folder,
+        },
+        speakers: None,
+        touch_buttons: false,
+    };
+    let library = Source::Library(Library::default());
+    let app = cartouche_app::app_that_opens(library, None, machine, None);
     let handle = app.handle();
     let start = Instant::now();
     std::thread::spawn(move || {

@@ -520,7 +520,9 @@ impl Updates {
         Ok(())
     }
 
-    fn set_step(&self, step: Step) {
+    /// Also for a test, or a picture.
+    #[doc(hidden)]
+    pub fn set_step(&self, step: Step) {
         let mut state = self.state();
         state.step = step;
         self.tell(&mut state);

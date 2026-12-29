@@ -76,8 +76,9 @@ pub enum Beginning {
 }
 
 /// How far the game may run on, at most, to finish a save: a DS game takes seconds to write one, and
-/// it is only finished after a silence. They are computed much faster than they are played.
-const RUN_ON: Duration = Duration::from_secs(20);
+/// it is only finished after a silence, the longest being `UNSEEN` in `save.rs`. They are computed
+/// much faster than they are played.
+const RUN_ON: Duration = Duration::from_secs(30);
 
 /// How long the player may wait, at a start after the program was killed in the middle of a save,
 /// for that save to be finished.

@@ -55,8 +55,9 @@ impl State {
     }
 
     /// What melonDS says of the cartridge's save chip: its last command and where it was in the save
-    /// then. It changes with every page the game writes, the same bytes included. What it is
-    /// exactly is of no matter, only that it is another.
+    /// then. It moves while the game writes, the same bytes included, but is the same each time the
+    /// game asks whether the chip is ready. What it is exactly is of no matter, only that it is
+    /// another.
     pub(crate) fn save_chip(&self) -> Option<Vec<u8>> {
         if !is_of_pinned_format(System::Ds, &self.data) {
             return None;

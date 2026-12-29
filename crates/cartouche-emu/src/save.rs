@@ -30,6 +30,11 @@
 //! most of it is the same bytes. So the save chip is looked at too, in the states of melonDS DS: the
 //! address of the last page is there, and moves whatever is written.
 //!
+//! What this does not see: between two pages the game asks the chip whether it is ready, and then the
+//! chip looks the same whichever page came before. The game measured never rests there for more than
+//! 4 frames in a whole save. One that wrote the same bytes in bursts, and rested there at every look,
+//! would still be called finished too early.
+//!
 //! This module alone writes the first three. Whoever wants the game to start from another save asks
 //! [`replace_save`], while no game runs on it.
 

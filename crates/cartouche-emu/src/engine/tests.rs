@@ -832,10 +832,10 @@ fn a_save_that_never_stops_being_written_is_left_unfinished() {
         assert_eq!(device.save(), Some(whole), "{name}");
         assert!(device.unsettled() == Some(caught), "{name}");
         assert!(device.saved().is_empty());
-        // Twenty seconds of the game, and not one more.
+        // Thirty seconds of the game, and not one more.
         let log = device.log();
         assert!(
-            log.contains("frame 1298 ") && !log.contains("frame 1302 "),
+            log.contains("frame 1898 ") && !log.contains("frame 1902 "),
             "{log}"
         );
     }
@@ -1274,6 +1274,20 @@ fn a_save_cut_by_a_kill_while_it_writes_the_same_bytes_is_finished_at_the_next_s
         assert_eq!(device.save(), Some(same_middle(true)));
         assert_eq!(device.unsettled(), None);
     }
+}
+
+#[test]
+fn a_save_cut_by_a_kill_is_finished_at_the_next_start_when_the_chip_says_nothing() {
+    let mut device = Device::new();
+    device.has_save(&parts(0));
+    let setup = device.game("a.nds", &format!("{SAME_MIDDLE}\nchip=hidden"));
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, 140);
+    device.kill(game);
+    assert_eq!(device.unsettled(), Some(same_middle(false)));
+
+    let mut game = device.start(setup);
+    assert_eq!(game.engine.core.save_memory().unwrap(), same_middle(true));
 }
 
 #[test]

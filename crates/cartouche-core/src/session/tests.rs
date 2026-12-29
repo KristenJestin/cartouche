@@ -1372,11 +1372,15 @@ fn what_going_back_puts_aside_is_there_before_the_choice_is_noted() {
     let output = App(device.seen.clone());
     let session = Session::start(&timeline, device.place(), None, output, is_late).unwrap();
     device.play();
+    let frames = || device.seen.frames.load(Ordering::Relaxed);
+    let from = frames();
     let moment = session.snapshot().unwrap();
     device.play();
     // The writer is still busy with the first when the second comes.
     session.go_back(&moment).unwrap();
-    device.play();
+    // Further than the first time: as far, it would be the same save, which has its entry.
+    let back = frames();
+    until("the game goes further", || frames() > back + (back - from));
     session.go_back(&moment).unwrap();
     let after = timeline.last_chosen().unwrap().after;
     session.drain();

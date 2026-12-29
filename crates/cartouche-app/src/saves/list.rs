@@ -86,7 +86,7 @@ fn local(time: SystemTime) -> LocalTime {
 }
 
 impl Rows {
-    fn read(timeline: &Timeline, is_played: bool) -> Rows {
+    pub(crate) fn read(timeline: &Timeline, is_played: bool) -> Rows {
         let resumes = if is_played {
             None
         } else {

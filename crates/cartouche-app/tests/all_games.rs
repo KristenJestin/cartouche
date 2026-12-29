@@ -213,7 +213,7 @@ fn a_card_is_pressed_with_a_finger_and_the_keyboard_reaches_every_one() {
     for window in WINDOWS {
         let mut screen = Screen::all(2, window);
         screen.click(&card(1));
-        assert!(screen.shows("notice"), "{window:?}");
+        assert!(screen.shows("game-screen"), "{window:?}");
     }
     for window in WINDOWS {
         let mut screen = Screen::all(6, window);

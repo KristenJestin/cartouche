@@ -436,7 +436,7 @@ fn a_small_card_is_pressed_with_a_finger_and_with_the_keyboard() {
         for count in [2, 6, 30] {
             let mut screen = Screen::new(library(count), window);
             screen.click(&card(1));
-            assert!(screen.shows("notice"), "{count} games in {window:?}");
+            assert!(screen.shows("game-screen"), "{count} games in {window:?}");
         }
     }
     let mut screen = Screen::new(library(6), DESKTOP);
@@ -447,7 +447,7 @@ fn a_small_card_is_pressed_with_a_finger_and_with_the_keyboard() {
         }
     }
     screen.press(Key::Enter);
-    assert!(screen.shows("notice"));
+    assert!(screen.shows("game-screen"));
 }
 
 #[test]

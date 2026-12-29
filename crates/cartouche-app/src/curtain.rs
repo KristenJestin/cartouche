@@ -43,9 +43,9 @@ pub(crate) struct Curtain {
     opens: bool,
     /// The window it started in, and its scale.
     window: ((f32, f32), f32),
-    door: Door,
+    pub(crate) door: Door,
     /// Whether the place of the door is known.
-    is_aimed: bool,
+    pub(crate) is_aimed: bool,
     /// From 0, the screen under, to 1, the one above.
     gone: f64,
     /// The image before.

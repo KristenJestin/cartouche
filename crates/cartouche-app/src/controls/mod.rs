@@ -9,6 +9,7 @@ use cartouche_core::layout::Button;
 use cartouche_input::{Action, Change, Control, Event, Of, Pads, Store, Way};
 use rune::{Key, KeyEvent, PhysicalInput, PhysicalKeyCode, Tx, dom_code};
 
+use crate::game_page::MAIN;
 use crate::home::{Screen, State};
 use crate::play::{From, Mode, Then};
 use crate::strings;
@@ -119,6 +120,8 @@ impl State {
                 if matches!(self.screen, Screen::Home) && !self.is_covered() {
                     // One press goes on with the last game.
                     tx.focus_when_shown("resume", true);
+                } else if matches!(self.screen, Screen::Game(_)) && !self.is_covered() {
+                    tx.focus_when_shown(MAIN, true);
                 }
                 self.pads_came_or_left(tx);
                 true

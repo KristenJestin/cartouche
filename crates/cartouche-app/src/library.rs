@@ -59,6 +59,11 @@ pub enum Place {
 }
 
 impl Game {
+    /// Whether this is the same game, whatever became of it.
+    pub fn is(&self, other: &Game) -> bool {
+        (self.key, &self.title) == (other.key, &other.title)
+    }
+
     /// What names it in a list: a list that changes keeps its place around the games it still has.
     pub fn name_in_list(&self, index: usize) -> String {
         self.key

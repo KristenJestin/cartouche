@@ -431,12 +431,8 @@ impl Games {
         let game = games.iter().find(|game| game.key == key);
         let folder = game.and_then(|game| Some((game.console, folder_of(game, folders)?)));
         if let Some((console, folder)) = folder {
-            let system = match console {
-                kept::Console::Gba => cartouche_emu::System::Gba,
-                kept::Console::Ds => cartouche_emu::System::Ds,
-            };
             // Whoever has them open now shares them, or the next time does.
-            if let Ok((console, timeline)) = open_folder(&folder, system) {
+            if let Ok((console, timeline)) = open_folder(&folder, system_of(console)) {
                 self.share(&key, &lend(folder, console, timeline), false);
             }
         }
@@ -480,6 +476,26 @@ fn move_folders(from: &Path, to: &Path) {
 fn listed_in(library: &kept::Library, key: &Key) -> Option<Key> {
     let games = library.games();
     games.iter().find(|game| game.key == *key)?.listed
+}
+
+impl Games {
+    /// Where the saves of a game that is here are, whether it was ever played or not.
+    pub(crate) fn saves_of(&self, key: &Key) -> Option<(System, std::path::PathBuf)> {
+        let (library, folders) = {
+            let state = self.state();
+            (state.library.clone()?, state.folders.clone()?)
+        };
+        let games = library.games();
+        let game = games.iter().find(|game| game.key == *key)?;
+        Some((system_of(game.console), folder_of(game, &folders)?))
+    }
+}
+
+fn system_of(console: kept::Console) -> System {
+    match console {
+        kept::Console::Gba => System::Gba,
+        kept::Console::Ds => System::Ds,
+    }
 }
 
 pub(crate) fn folder_of(game: &kept::Game, folders: &Folders) -> Option<std::path::PathBuf> {

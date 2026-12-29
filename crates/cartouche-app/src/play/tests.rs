@@ -3,6 +3,7 @@
 
 mod gamepad;
 mod moved;
+mod page;
 mod passage;
 mod placing;
 mod reach;

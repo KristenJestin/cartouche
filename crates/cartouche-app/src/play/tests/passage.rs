@@ -88,7 +88,7 @@ impl Phone {
         self.frame();
     }
 
-    fn is_through(&self) -> bool {
+    pub(super) fn is_through(&self) -> bool {
         self.screen.state.passage.is_none()
     }
 
@@ -102,7 +102,7 @@ impl Phone {
         self.shows("resume") && self.place("resume")[2] > 0.0
     }
 
-    fn has_picture(&self) -> bool {
+    pub(super) fn has_picture(&self) -> bool {
         self.shows("passage-picture") || self.shows("passage-screen")
     }
 
@@ -495,9 +495,10 @@ fn once_it_is_over_nothing_is_drawn_for_it_any_more() {
     assert_eq!(phone.screen.live_only_warnings(), &[] as &[String]);
 }
 
-/// Its picture is not the one the home shows large: the game comes out of the card.
+/// There is no picture of it yet to become the game, which comes out of what its page shows.
 #[test]
-fn a_game_started_from_a_small_card_comes_from_that_card() {
+fn a_game_never_played_comes_from_the_picture_of_its_page() {
+    use crate::game_page::MAIN;
     for window in SHAPES {
         let mut phone = Phone::with(GAME, window, window != DESKTOP, true);
         phone.until("the home", |phone| phone.shows("resume"));
@@ -513,14 +514,16 @@ fn a_game_started_from_a_small_card_comes_from_that_card() {
             state.library = Some(std::rc::Rc::new(crate::library::Library::new(all)));
         });
         phone.settle();
-        let [x, y, width, height] = phone.place("card-2");
         phone.click("card-2");
+        phone.settle();
+        assert!(phone.play().is_none() && phone.shows("game-screen"));
+        let [x, y, width, height] = phone.place("game-look");
+        phone.click(MAIN);
         let passage = phone.screen.state.passage.as_ref().expect("a passage");
-        let middle = passage.middle();
-        let is_near = |one: f32, other: f32| (one - other).abs() < 1.0;
-        let what = format!("{middle:?} in {window:?}");
-        assert!(is_near(middle.0, x + width / 2.0), "{what}");
-        assert!(is_near(middle.1, y + height / 2.0), "{what}");
+        let (left, top) = passage.middle();
+        let what = format!("{:?} in {window:?}", (left, top));
+        assert!(left > x && left < x + width, "{what}");
+        assert!(top > y && top < y + height, "{what}");
         phone.until("the game is there", Phone::is_through);
         assert!(phone.play().is_some_and(Play::has_come), "in {window:?}");
         assert!(!phone.has_picture() && !phone.sees_home());

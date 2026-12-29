@@ -10,6 +10,7 @@ use crate::add::{self, EXTENSIONS};
 use crate::all_games;
 use crate::brush::{Button, HIGH};
 use crate::curtain::{Curtain, WAVE};
+use crate::game_page;
 use crate::home::{MEASURED, Measure, Screen, State};
 use crate::layout::Layout;
 use crate::measure::Pass;
@@ -65,13 +66,14 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     let curtain = s.curtain();
     let left = curtain.map(Curtain::left);
     let is_leaving_home = matches!(left, Some(Screen::Home));
-    let home_shows = match passage {
-        Some(passage) => passage.home_seen() != HomeSeen::Nothing,
-        None => matches!(s.screen, Screen::Home) || is_leaving_home,
-    } && !s.is_covered();
     let is_played = matches!(s.screen, Screen::Play(_));
+    // The game of a page starts from it, and not from the home.
+    let page = s.page();
+    let is_under = passage.map_or(!is_played, |p| p.home_seen() != HomeSeen::Nothing);
+    let is_home = is_under && page.is_none() && matches!(s.screen, Screen::Home | Screen::Play(_));
+    let home_shows = (is_home || is_leaving_home) && !s.is_covered();
     let mut home = pages::home(s, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1);
-    if let Some(passage) = passage {
+    if let (Some(passage), None) = (passage, page) {
         home = passage.over_home(home, play::square((width, height), layout.scale));
     }
     if home_shows && (is_played || is_leaving_home) {
@@ -81,21 +83,51 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     root = root
         .children(s.passage_ground())
         .child(home.hidden(!home_shows));
+    let left_page = match left {
+        Some(Screen::Game(page)) => Some(&**page),
+        _ => None,
+    };
+    // They stay under the page of one of them, where they were.
+    let is_all = matches!(s.screen, Screen::Search);
+    let is_leaving_all = matches!(left, Some(Screen::Search));
+    let has_all = page
+        .or(left_page)
+        .is_some_and(game_page::GamePage::is_from_all);
+    if is_all || is_leaving_all || has_all {
+        let is_hidden = s.is_covered() || !(is_all || is_leaving_all);
+        let mut all = all_games::all(s, &window, cx.wall_time()).hidden(is_hidden);
+        if let Some(curtain) =
+            curtain.filter(|_| is_leaving_home || matches!(s.screen, Screen::Home))
+        {
+            all = curtain.over(all);
+        } else if !is_all {
+            all = all.inert().a11y_hidden();
+        }
+        root = root.child(all);
+    }
+    if let Some(page) = page.or(left_page) {
+        let shows = is_under || left_page.is_some();
+        let mut page =
+            game_page::page(s, page, &home_window, cx.wall_time()).absolute(home_at.0, home_at.1);
+        if let Some(passage) = passage {
+            page = passage.over_home(page, play::square((width, height), layout.scale));
+        }
+        if let Some(curtain) = curtain {
+            page = curtain.over(page);
+        } else if is_played {
+            page = page.inert().a11y_hidden();
+        }
+        root = root.child(page.hidden(!shows || s.is_covered()));
+    }
     match &s.screen {
-        Screen::Home => {
+        Screen::Home | Screen::Game(_) => {
             let left = passage.and_then(|passage| passage.left());
             root = root.children(left.map(|(left, window, at)| {
                 let left = play::view::play(s, left, &window, passage).inert();
                 left.absolute(at.0, at.1)
             }));
         }
-        Screen::Search => {
-            let all = all_games::all(s, &window, cx.wall_time()).hidden(s.is_covered());
-            root = root.child(match curtain {
-                Some(curtain) => curtain.over(all),
-                None => all,
-            });
-        }
+        Screen::Search => {}
         Screen::Add(add) => {
             root = root.child(add::view::add(s, add, &window, s.brush(Palette::house())))
         }
@@ -107,9 +139,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Play(play) => {
             root = root.child(play::view::play(s, play, &window, passage).hidden(s.is_covered()))
         }
-    }
-    if let (Some(curtain), Some(Screen::Search)) = (curtain, left) {
-        root = root.child(curtain.over(all_games::all(s, &window, cx.wall_time())));
     }
     if let Some(screen) = &s.controls.screen {
         let palette = match &s.screen {
@@ -128,12 +157,15 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(words) = &s.notice {
         // Under the way back of the screens that have one at the top.
-        let has_head = s.is_covered() || matches!(s.screen, Screen::Add(_));
+        let has_head = s.is_covered() || matches!(s.screen, Screen::Add(_) | Screen::Game(_));
         let top = if has_head { 6.0 + Stage::HEAD } else { 14.0 };
         root = root.child(pages::notice(words, &window, top));
     }
     // Not over a game being played.
-    let takes_files = matches!(s.screen, Screen::Home | Screen::Search | Screen::Add(_));
+    let takes_files = matches!(
+        s.screen,
+        Screen::Home | Screen::Search | Screen::Add(_) | Screen::Game(_)
+    );
     if s.games.is_none() || !takes_files || s.saves.is_some() {
         return root;
     }

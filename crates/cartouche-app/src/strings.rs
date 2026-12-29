@@ -25,6 +25,8 @@ pub const ON_YOUR_SERVER: &str = "On your server";
 pub const ALL_GAMES: &str = "All games";
 /// Beside "All games", where there is only room for a word.
 pub const ADD: &str = "Add";
+/// What a press on a small card of the home does.
+pub const OPEN: &str = "Open";
 pub const EARLIER_SAVES: &str = "Earlier saves";
 pub const SEARCH: &str = "Search";
 pub const CLEAR_SEARCH: &str = "Clear the search";
@@ -174,6 +176,10 @@ pub const NOT_WHERE_LEFT: &str =
 pub const NO_SAVES_TITLE: &str = "No save yet";
 pub const NO_SAVES_TEXT: &str =
     "Those the game makes come here, with your snapshots. You can also import one.";
+/// On the page of a game.
+pub const GAMES: &str = "Games";
+pub const ALL_SAVES: &str = "All saves";
+pub const SAVES_WILL_BE_HERE: &str = "Those the game makes will be here, with their picture.";
 pub const SAVE_IN_GAME: &str = "These are only snapshots, and an update may make them unusable. \
      Save in the game too.";
 pub const IMPORT: &str = "Import";
@@ -522,6 +528,14 @@ pub fn day_of(day: &str, count: usize) -> String {
     match count {
         1 => format!("{day}, 1 save"),
         count => format!("{day}, {count} saves"),
+    }
+}
+
+/// The way to all the saves of a game.
+pub fn all_saves(count: Option<usize>) -> String {
+    match count {
+        Some(count) if count > 1 => format!("All {count} saves"),
+        _ => ALL_SAVES.to_owned(),
     }
 }
 

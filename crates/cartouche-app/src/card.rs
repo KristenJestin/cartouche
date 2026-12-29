@@ -4,9 +4,10 @@
 
 use rune::SvgRasterOptions;
 
+use crate::library::Console;
 use crate::palette::{CardColours, Rgb, contrast, lightness, mix};
 use crate::pixel::{Art, bayer};
-use crate::sprites::{OUTLINE, Sprite};
+use crate::sprites::{Mark, OUTLINE, Sprite};
 use crate::theme::{self, type_};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,7 +18,31 @@ pub enum Kind {
     Side,
     /// The logo alone, or the cover with the name.
     Small,
+    /// Not a card: the page of a game. Its picture in a frame, whole, and the logo out of it or over
+    /// its end. Around both there is nothing.
+    Page {
+        /// What is drawn when there is no picture at all.
+        console: Console,
+        is_centred: bool,
+    },
 }
+
+impl Kind {
+    fn is_centred(self) -> bool {
+        matches!(
+            self,
+            Kind::Small
+                | Kind::Page {
+                    is_centred: true,
+                    ..
+                }
+        )
+    }
+}
+
+/// What is around the picture of a page, in dots: on three sides, then under it.
+pub(crate) const FRAME: usize = 3;
+pub(crate) const FRAME_UNDER: usize = 8;
 
 /// The face of a card, in dots, from its top left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,6 +116,7 @@ pub(crate) fn draw(cut: &Cut, has: &Has, colours: &CardColours) -> (Sprite, bool
     let mut face = Sprite::new(cut.width.into(), cut.height.into());
     match cut.kind {
         Kind::Small => small(&mut face, cut, has, sign.as_ref(), colours),
+        Kind::Page { console, .. } => framed(&mut face, cut, has.has_picture, console, colours),
         _ => melted(&mut face, cut, has.has_picture, colours),
     }
     if let Some(sign) = &sign {
@@ -100,7 +126,9 @@ pub(crate) fn draw(cut: &Cut, has: &Has, colours: &CardColours) -> (Sprite, bool
         }
         face.put(sign, (x, y));
     }
-    edges(&mut face, colours);
+    if !matches!(cut.kind, Kind::Page { .. }) {
+        edges(&mut face, colours);
+    }
     (face, sign.is_some())
 }
 
@@ -116,8 +144,79 @@ fn place(cut: &Cut, sign: &Sprite, has: &Has) -> (usize, usize) {
         Kind::Large if has.has_picture => (x, y + free_y),
         Kind::Large => (x, (y + free_y) * 3 / 5),
         Kind::Side => (x, y + free_y / 2),
+        // On the words under it.
+        Kind::Page {
+            is_centred: true, ..
+        } => (x + free_x / 2, y + free_y),
+        Kind::Page { .. } => (x, y + free_y / 2),
         Kind::Small if has.logo.is_none() && has.cover.is_some() => (x + free_x / 2, y + free_y),
         Kind::Small => (x + free_x / 2, y + free_y / 2),
+    }
+}
+
+/// The frame of the picture of a page, or the console of the game when there is no picture.
+fn framed(
+    face: &mut Sprite,
+    cut: &Cut,
+    has_picture: bool,
+    console: Console,
+    colours: &CardColours,
+) {
+    const LIGHT: usize = 2;
+    const BASE: usize = 4;
+    let [left, top, wide, high] = cut.picture.map(usize::from);
+    let mark = match console {
+        Console::Ds => Mark::Ds,
+        Console::Gba => Mark::Gba,
+    };
+    let art = mark.drawn(OUTLINE);
+    let size = (high / 2 / art.height).min(wide / 2 / art.width).max(1);
+    let (art_left, art_top) = (
+        wide.saturating_sub(art.width * size) / 2,
+        (high * 44 / 100).saturating_sub(art.height * size / 2),
+    );
+    for y in 0..high + FRAME + FRAME_UNDER {
+        for x in 0..wide + 2 * FRAME {
+            // From the picture.
+            let inside = |at: usize, long: usize| at.checked_sub(FRAME).filter(|at| *at < long);
+            let colour = if let (Some(i), Some(j)) = (inside(x, wide), inside(y, high)) {
+                if has_picture {
+                    continue;
+                }
+                let dither = bayer(i / 2 % 8, j / 2 % 8);
+                let part = |at: usize, from: usize, long: usize| {
+                    at.checked_sub(from)
+                        .map(|at| at / size)
+                        .filter(|at| *at < long)
+                };
+                let on = part(i, art_left, art.width).zip(part(j, art_top, art.height));
+                if on.is_some_and(|(x, y)| art.at(x, y).is_some()) {
+                    let down = (j - art_top) as f32 / (art.height * size) as f32;
+                    if down > dither {
+                        colours.main.face
+                    } else {
+                        colours.main.light
+                    }
+                } else {
+                    let (wide, high) = (wide as f32, high as f32);
+                    let away = (i as f32 - wide / 2.0).hypot(j as f32 - high * 0.45);
+                    let tone = 3.2 - away / wide * 4.6 + dither;
+                    colours.tones[tone.clamp(0.0, 3.0) as usize]
+                }
+            } else {
+                let is_ring =
+                    |at: usize, long: usize| (FRAME - LIGHT..long + FRAME + LIGHT).contains(&at);
+                let is_across = is_ring(x, wide);
+                if is_across && is_ring(y, high) {
+                    colours.light
+                } else if is_across && (0..BASE).contains(&(y.wrapping_sub(high + FRAME + LIGHT))) {
+                    colours.base
+                } else {
+                    OUTLINE
+                }
+            };
+            face.set(left + x - FRAME, top + y - FRAME, colour);
+        }
     }
 }
 
@@ -483,7 +582,7 @@ fn name_in(
     // Of each dot, the line of words it is of, counted from one.
     let mut on = vec![0; width * height];
     for (rank, (line, long)) in lines.iter().enumerate() {
-        let mut left = if kind == Kind::Small {
+        let mut left = if kind.is_centred() {
             (width.saturating_sub(long * size)) / 2
         } else {
             4

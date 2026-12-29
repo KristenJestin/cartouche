@@ -7,6 +7,7 @@ mod brush;
 mod card;
 mod controls;
 mod curtain;
+mod game_page;
 mod games;
 /// The fake GitHub of the tests, for those that are inside the crate.
 #[cfg(test)]

@@ -19,6 +19,7 @@ use crate::add::{ADDRESS_FIELD, Add};
 use crate::brush::{Brush, Grid, Sheet};
 use crate::controls::Controls;
 use crate::curtain::{Curtain, Door};
+use crate::game_page::{self, GamePage};
 use crate::games::Games;
 use crate::invented;
 use crate::layout::{Layout, Place, Shape};
@@ -74,6 +75,8 @@ pub(crate) enum Screen {
     Add(Add),
     Measure(Measure),
     Play(Box<Play>),
+    /// The page of a game, over the home or over all the games.
+    Game(Box<GamePage>),
 }
 
 pub(crate) enum Measure {
@@ -104,6 +107,8 @@ pub struct State {
     pub(crate) games: Option<Games>,
     pub(crate) looks: Option<Rc<Looks>>,
     pub(crate) screen: Screen,
+    /// The page the game being played was started from: the player comes back to it.
+    pub(crate) played_from: Option<Box<GamePage>>,
     /// From the home to a game, or back: only what is drawn of it.
     pub(crate) passage: Option<Passage>,
     /// From one screen to another: likewise.
@@ -133,7 +138,7 @@ pub struct State {
     pub(crate) found: Rc<Vec<usize>>,
     /// The only console whose games are found. `None`: both.
     pub(crate) filter: Option<Console>,
-    /// All games was the screen at the last image.
+    /// All games was the screen at the last image, or was kept under the page of a game.
     was_all: bool,
     searched: String,
 
@@ -219,6 +224,7 @@ impl State {
             arriving: Arriving::default(),
             looks: None,
             screen: Screen::Home,
+            played_from: None,
             passage: None,
             curtain: None,
             has_curtains: Cell::new(false),
@@ -282,9 +288,13 @@ impl State {
         }
         // One game at a time: the one before ends first.
         self.passage = None;
-        self.screen = Screen::Home;
+        if let Screen::Game(mut page) = std::mem::replace(&mut self.screen, Screen::Home) {
+            page.lets_go();
+            self.played_from = Some(page);
+        }
         // Before the game looks for its emulator, which an update may just have moved.
         if !self.tell_updates(true) {
+            self.screen = self.under_game();
             self.say(strings::UPDATE_FIRST, tx);
             return false;
         }
@@ -301,6 +311,20 @@ impl State {
         tx.set_keep_awake(true);
         tx.focus_when_shown(play::view::PLAY, false);
         true
+    }
+
+    /// What a game was started from, once it is over.
+    pub(crate) fn under_game(&mut self) -> Screen {
+        self.played_from.take().map_or(Screen::Home, Screen::Game)
+    }
+
+    /// The page of a game that is shown, or that a game was started from.
+    pub(crate) fn page(&self) -> Option<&GamePage> {
+        match &self.screen {
+            Screen::Game(page) => Some(page),
+            Screen::Play(_) => self.played_from.as_deref(),
+            _ => None,
+        }
     }
 
     /// A new version is never installed over a game being played. Returns whether one may start.
@@ -418,8 +442,13 @@ impl State {
             // The game just left is the last one played: its card is the first.
             self.home_y = 0.0;
             tx.scroll_to_instant(HOME, 0.0, 0.0);
+            tx.scroll_to_instant(game_page::PAGE, 0.0, 0.0);
             if self.controls.pads.any() {
-                tx.focus_when_shown(RESUME, self.controls.by_pad);
+                let on = match self.screen {
+                    Screen::Game(_) => game_page::MAIN,
+                    _ => RESUME,
+                };
+                tx.focus_when_shown(on, self.controls.by_pad);
             }
             if failed {
                 self.say(strings::SAVE_FAILED, tx);
@@ -429,7 +458,9 @@ impl State {
 
     pub(crate) fn end_game(&mut self, tx: &mut Tx) {
         self.played_key = None;
-        self.screen = Screen::Home;
+        if matches!(self.screen, Screen::Play(_)) {
+            self.screen = self.under_game();
+        }
         // For what the games became meanwhile.
         tx.wake_after(Duration::ZERO);
         self.tell_updates(false);
@@ -540,6 +571,9 @@ impl State {
         if let Some(saves) = &self.saves {
             return saves.is_settled();
         }
+        if matches!(&self.screen, Screen::Game(page) if !page.is_settled()) {
+            return false;
+        }
         self.library.is_some() && self.looks.as_ref().is_some_and(|looks| looks.is_settled())
     }
 
@@ -566,6 +600,7 @@ impl State {
         // meanwhile.
         if !matches!(self.screen, Screen::Play(_)) {
             changed |= self.poll_games(tx);
+            changed |= self.poll_page(tx);
             changed |= self.poll_add(tx);
             changed |= self.poll_looks(now, tx);
         } else if self.passage.is_some() || self.saves.is_some() || self.shows_a_page() {
@@ -594,7 +629,8 @@ impl State {
         changed | self.poll_measure(now, tx)
     }
 
-    /// Back from another screen, as the page of a game, the grid is where it was left.
+    /// Back from another screen, the grid is where it was left. Under the page of one of its games
+    /// it never went away: putting it back would take the player's next scroll for its own.
     fn keep_the_place_in_all(&mut self, tx: &mut Tx) {
         let is_all = matches!(self.screen, Screen::Search);
         if is_all
@@ -607,7 +643,7 @@ impl State {
                 tx.scroll_to_y(RESULTS, y);
             }
         }
-        self.was_all = is_all;
+        self.was_all = is_all || self.page().is_some_and(GamePage::is_from_all);
     }
 
     fn poll_looks(&self, now: f64, tx: &mut Tx) -> bool {
@@ -628,9 +664,8 @@ impl State {
         let mut changed = games.take_changed();
         if let Some(library) = games.take_library() {
             self.library = Some(Rc::new(library));
-            if matches!(self.screen, Screen::Search) {
-                self.search();
-            }
+            // They may be under the page of one of them.
+            self.search();
             changed = true;
         }
         if let Some(why) = games.take_failed().last() {
@@ -639,12 +674,7 @@ impl State {
         changed
     }
 
-    /// A press on a small card of the home.
-    pub(crate) fn open_card(&mut self, game: &Game, tx: &mut Tx) {
-        self.press_game(game, tx);
-    }
-
-    /// A press on a game: plays it, brings it to the device, or stops bringing it.
+    /// The one button of a game: plays it, brings it to the device, or stops bringing it.
     pub(crate) fn press_game(&mut self, game: &Game, tx: &mut Tx) {
         match (&game.place, game.key, &self.games) {
             (Kept::Elsewhere { downloading, .. }, Some(key), Some(games)) => {
@@ -657,10 +687,9 @@ impl State {
             (Kept::OnDevice(Some(file)), key, _) if self.machine.is_some() => {
                 let palette = self.palette_of(game);
                 let share = self.share_of(key);
-                let is_from_home = matches!(self.screen, Screen::Home) && !self.is_covered();
-                let is_shown = self
-                    .shown()
-                    .is_some_and(|shown| (shown.key, &shown.title) == (key, &game.title));
+                let is_seen = matches!(self.screen, Screen::Home | Screen::Game(_));
+                let is_from_home = is_seen && !self.is_covered();
+                let is_shown = self.shown().is_some_and(|shown| shown.is(game));
                 self.open_game(file.clone(), share, tx);
                 self.played_key = key;
                 if let Screen::Play(play) = &mut self.screen {
@@ -739,7 +768,13 @@ impl State {
 
     /// A key that nothing on the screen took.
     pub(crate) fn key(&mut self, key: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.is_covered() || !matches!(self.screen, Screen::Home) {
+        if self.is_covered() {
+            return false;
+        }
+        if matches!(self.screen, Screen::Game(_)) {
+            return self.page_key(key, tx);
+        }
+        if !matches!(self.screen, Screen::Home) {
             return false;
         }
         match &key.key {
@@ -789,6 +824,11 @@ impl State {
             tx.focus(RESUME, true);
             return true;
         }
+        let is_page = matches!(self.screen, Screen::Game(_)) && !self.is_covered();
+        if is_page && is_arrow && tx.focused().is_none() {
+            tx.focus(game_page::MAIN, true);
+            return true;
+        }
         if is_home && key.key == Key::Down && tx.focus_within(BAND) && self.is_last_of_band(tx) {
             // Whichever button is the nearest, this one is the one to play with.
             tx.focus(RESUME, true);
@@ -817,6 +857,11 @@ impl State {
 
     /// A button of a gamepad, by what it is on the console. Returns whether the home took it.
     pub(crate) fn home_button(&mut self, button: Button, tx: &mut Tx) -> bool {
+        let is_page = matches!(self.screen, Screen::Game(_)) && !self.is_covered();
+        if is_page && button == Button::X {
+            self.open_page_saves(None, tx);
+            return true;
+        }
         if self.is_covered() || !matches!(self.screen, Screen::Home) || self.shown().is_none() {
             return false;
         }
@@ -828,14 +873,20 @@ impl State {
         true
     }
 
-    /// The large card is where it is without a scroll: beside the others it never moves.
+    /// The large picture is where it is without a scroll: beside the others it never moves.
     pub(crate) fn is_front_in_place(&self) -> bool {
+        if let Some(page) = self.page() {
+            return page.is_at_top();
+        }
         let layout = self.layout.get();
         self.home_y <= 0.0 || layout.is_some_and(|layout| layout.shape != Shape::Portrait)
     }
 
-    /// The last game played, which is the large one.
+    /// The game that is shown large: the one of the page, or the last one played.
     pub(crate) fn shown(&self) -> Option<&Game> {
+        if let Some(page) = self.page() {
+            return Some(&page.game);
+        }
         self.library.as_ref()?.games().first()
     }
 
@@ -873,7 +924,7 @@ impl State {
     /// The button of the home that opens all the games, in the colours of the game beside it.
     fn door_to_all(&self) -> Door {
         Door {
-            key: "all-games".into(),
+            key: mosaic::ALL.into(),
             palette: self
                 .shown()
                 .map_or_else(Palette::house, |game| self.palette_of(game)),

@@ -179,6 +179,14 @@ impl State {
         self.open_saves(game.title.clone(), looks, played, clerk);
     }
 
+    /// The same, with this entry open.
+    pub(crate) fn open_saves_at(&mut self, game: &Game, id: EntryId, tx: &mut Tx) {
+        self.open_saves_of(game, tx);
+        if let Some(saves) = &mut self.saves {
+            saves.chosen = Some(id);
+        }
+    }
+
     /// The saves of the game that is paused.
     pub(crate) fn open_saves_in_game(&mut self, tx: &mut Tx) {
         let (Screen::Play(play), Some(waker)) = (&self.screen, self.waker.clone()) else {
@@ -254,9 +262,10 @@ impl State {
             return;
         }
         self.saves = None;
-        let opener = match self.screen {
-            Screen::Play(_) => SAVES_IN_GAME,
-            _ => SAVES,
+        let opener = match &mut self.screen {
+            Screen::Play(_) => SAVES_IN_GAME.into(),
+            Screen::Game(page) => page.back_from_saves(),
+            _ => SAVES.to_owned(),
         };
         tx.focus_when_shown(opener, self.controls.by_pad);
     }
@@ -516,7 +525,7 @@ impl State {
         match told {
             None => {}
             Some(Told::Shown) => {
-                let first = saves.rows.as_ref().and_then(|rows| rows.opens_on());
+                let first = saves.chosen();
                 // It may be far down the list, after a clock was set back.
                 if let Some(id) = first {
                     tx.scroll_into_view(key_of(id));

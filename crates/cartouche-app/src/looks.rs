@@ -303,10 +303,12 @@ impl Looks {
         let looks = shelf.looks.iter().filter_map(|(wanted, kept)| {
             let (look, _) = kept.look.as_ref()?;
             let is_it = wanted.game.is_same_game(game);
-            is_it.then_some((wanted.game.logo == game.logo, look.palette))
+            let rank = (wanted.game.logo == game.logo, kept.asked);
+            is_it.then_some((rank, look.palette))
         });
-        // Its logo says more of its colours than its cover.
-        let best = looks.max_by_key(|(has_logo, _)| *has_logo);
+        // Its logo says more of its colours than its cover, and what is on the screen more than
+        // what was there before it.
+        let best = looks.max_by_key(|(rank, _)| *rank);
         best.map(|(_, palette)| palette)
     }
 
@@ -644,5 +646,40 @@ mod tests {
             assert_eq!(size(&after), size(&before));
             assert_eq!(looks.palette(&with), Some(after.palette));
         }
+    }
+
+    #[test]
+    fn a_game_has_the_colours_it_was_last_drawn_with() {
+        let folder = tempfile::tempdir().unwrap();
+        let few = crate::invented::few(folder.path()).unwrap();
+        let game = few.games().iter().find(|game| game.picture.is_some());
+        let played = Subject {
+            cover: None,
+            logo: None,
+            ..Subject::of(game.unwrap())
+        };
+        let new = Subject {
+            played: None,
+            ..played.clone().without_picture()
+        };
+        let looks = Looks::new(Arc::new(|| {}));
+        let wanted = |game: &Subject, width| Wanted {
+            game: game.clone(),
+            room: Room::Card(Cut {
+                kind: Kind::Small,
+                width,
+                height: 160,
+                picture: [0, 0, width, 90],
+                sign: [9, 60, 150, 50],
+                foot: 0,
+                is_named_below: false,
+                dot: 2,
+            }),
+        };
+        // It was seen in several places before it was played.
+        let before = [200, 210, 220, 230].map(|width| shown(&looks, &wanted(&new, width)).palette);
+        let after = shown(&looks, &wanted(&played, 200)).palette;
+        assert_ne!(after, before[0]);
+        assert_eq!(looks.palette(&played), Some(after));
     }
 }

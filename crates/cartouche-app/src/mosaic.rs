@@ -15,7 +15,7 @@ use rune::{
 pub(crate) use self::places::Card;
 use self::places::{Other, Places, Room};
 use crate::brush::{Brush, Button, lit, pressable};
-use crate::card::Kind;
+use crate::card::{Cut, Kind};
 use crate::controls::CHANGE_KEYS;
 use crate::home::{HOME, State};
 use crate::library::{Console as Made, Game, Place};
@@ -31,6 +31,9 @@ use crate::theme::{colour, motion, size};
 
 /// The button that plays the last game.
 pub(crate) const RESUME: &str = "resume";
+/// The large card, and the button that opens all the games.
+const FRONT: &str = "front";
+pub(crate) const ALL: &str = "all-games";
 /// What is said at the top of the home.
 pub(crate) const BAND: &str = "band-lines";
 
@@ -134,6 +137,22 @@ pub(crate) fn beside(s: &State, on: &str, is_right: bool) -> Option<String> {
     }
 }
 
+/// What a game is pressed by on the home, and what of it takes the keyboard: its card, or the button
+/// that leads to it.
+pub(crate) fn door_to(s: &State, game: &Game) -> (String, String) {
+    let games = s.library.as_ref().map(|library| library.games());
+    let games = games.unwrap_or_default();
+    let rank = games.iter().position(|one| one.is(game));
+    let shown = s.window().map_or(0, |window| {
+        places::shown(window.layout.shape, games.len().saturating_sub(1))
+    });
+    match rank {
+        Some(0) => (FRONT.into(), RESUME.into()),
+        Some(rank) if rank <= shown => (card_key(rank), card_key(rank)),
+        _ => (ALL.into(), ALL.into()),
+    }
+}
+
 /// Where a picture of this size is on the large card, as long as nothing scrolled.
 pub(crate) fn picture_place(s: &State, window: &Window, size: (usize, usize)) -> Option<[f32; 4]> {
     let games = s.library.as_ref()?.games();
@@ -146,35 +165,21 @@ pub(crate) fn picture_place(s: &State, window: &Window, size: (usize, usize)) ->
     Some([front.place.x + x, front.place.y + y, width, height])
 }
 
-/// The middle of the card of a game, by its rank.
-pub(crate) fn middle(s: &State, window: &Window, rank: usize) -> Option<(f32, f32)> {
+/// The middle of the picture of the large card.
+pub(crate) fn middle(s: &State, window: &Window) -> Option<(f32, f32)> {
     let games = s.library.as_ref()?.games();
-    let places =
-        (rank < games.len()).then(|| places(s, window, games, Band::new(s, window).height))?;
-    let card = match rank.checked_sub(1) {
-        None => &places.front,
-        Some(other) => places.others.get(other)?,
-    };
-    let is_inside = rank > 0 || window.is_upright();
-    let gone = if is_inside { s.home_y } else { 0.0 };
-    let Rect {
-        x,
-        y,
-        width,
-        height,
-    } = card.place;
-    // Of the large one, that of its picture.
-    let height = match rank {
-        0 => f32::from(card.cut.picture[3]) * s.brush(Palette::house()).grid.dot,
-        _ => height,
-    };
-    Some((x + width / 2.0, y + height / 2.0 - gone))
+    let front = (!games.is_empty()).then(|| places(s, window, games, Band::new(s, window).height));
+    let front = front?.front;
+    let gone = if window.is_upright() { s.home_y } else { 0.0 };
+    let high = f32::from(front.cut.picture[3]) * s.brush(Palette::house()).grid.dot;
+    let Rect { x, y, width, .. } = front.place;
+    Some((x + width / 2.0, y + high / 2.0 - gone))
 }
 
-fn wanted(game: &Game, card: &Card) -> Wanted {
+pub(crate) fn wanted(game: &Game, cut: Cut) -> Wanted {
     Wanted {
         game: Subject::of(game),
-        room: looks::Room::Card(card.cut),
+        room: looks::Room::Card(cut),
     }
 }
 
@@ -183,22 +188,22 @@ pub(crate) fn front_look(s: &State, window: &Window) -> Option<Wanted> {
     let games = s.library.as_ref()?.games();
     let game = games.first()?;
     let places = places(s, window, games, Band::new(s, window).height);
-    Some(wanted(game, &places.front))
+    Some(wanted(game, places.front.cut))
 }
 
 /// How a game looks on its card, and its colours, which are known before.
-fn look(s: &State, game: &Game, card: &Card) -> (Option<Look>, Palette) {
+pub(crate) fn look(s: &State, game: &Game, cut: Cut) -> (Option<Look>, Palette) {
     let look = s
         .looks
         .as_ref()
-        .and_then(|looks| looks.get(&wanted(game, card)));
+        .and_then(|looks| looks.get(&wanted(game, cut)));
     let palette = look.as_ref().map(|look| look.palette);
     (look, palette.unwrap_or_else(|| s.palette_of(game)))
 }
 
 /// The card of the last game played.
 fn front(s: &State, game: &Game, card: &Card, is_bare: bool, now: SystemTime) -> El {
-    let (look, palette) = look(s, game, card);
+    let (look, palette) = look(s, game, card.cut);
     let brush = s.brush(palette);
     let mut said = Said::of(game, now);
     if matches!(
@@ -226,7 +231,7 @@ fn front(s: &State, game: &Game, card: &Card, is_bare: bool, now: SystemTime) ->
             }))
             .child(at(buttons(s, &brush, game, &said, place), place));
     }
-    stood(el().key("front"), &brush, card, Pose::Rest, face)
+    stood(el().key(FRONT), &brush, card, Pose::Rest, face)
         .role("group")
         .label(label)
 }
@@ -244,16 +249,11 @@ pub(crate) fn pressed_card(
     card: &Card,
     now: SystemTime,
 ) -> El {
-    let (look, palette) = look(s, game, card);
+    let (look, palette) = look(s, game, card.cut);
     let brush = s.brush(palette);
     let mut said = Said::of(game, now);
-    let starting = s.passage.as_ref().and_then(Passage::starting);
-    let is_starting = starting.is_some_and(|(is_front, of)| !is_front && of == game.key);
-    if is_starting {
-        said.lines = vec![strings::STARTING.into()];
-    }
     let label = said.whole(game);
-    if card.cut.is_named_below && !is_starting {
+    if card.cut.is_named_below {
         said.lines = vec![game.title.clone()];
     }
     let pose = brush.pose_of(&key);
@@ -266,22 +266,6 @@ pub(crate) fn pressed_card(
     if let Some(percent) = said.percent {
         let place = Rect::new(4.0 * dot, high - 4.0 * dot, wide - 8.0 * dot, 0.0);
         face = face.child(bar(&brush, percent, place));
-    }
-    if is_starting && card.line.is_none() {
-        // It has no line of words: it takes one for that.
-        let line = 18.0 * dot;
-        face = face.child(
-            el().key("starting")
-                .absolute(0.0, high - line - dot)
-                .size(wide, line)
-                .center()
-                .fill(colour::rgb(palette.card.base))
-                .child(
-                    text(strings::STARTING)
-                        .font(brush.words())
-                        .color(colour::words()),
-                ),
-        );
     }
     let game = game.clone();
     let card = stood(
@@ -327,66 +311,11 @@ fn face(
     said: &Said,
     is_bare: bool,
 ) -> El {
-    let (cut, dot, scale) = (card.cut, brush.grid.dot, brush.grid.scale);
-    let (wide, high) = (f32::from(cut.width) * dot, f32::from(cut.height) * dot);
-    let mut face = el();
-    let whole = |what: El| what.absolute(0.0, 0.0).size(wide, high).inert();
-    let [x, y, width, height] = cut.picture.map(|dots| f32::from(dots) * dot);
-    if let Some(look) = look {
-        if let Some(picture) = look.picture.as_ref().filter(|_| !is_bare) {
-            let [left, top, w, h] = cut.picture_at(picture.size).map(|side| side as f32 / scale);
-            face = face.child(
-                el().key("picture")
-                    .absolute(x, y)
-                    .size(width, height)
-                    .inert()
-                    .pixels_wrap(
-                        picture.image.pixels(),
-                        [left - x, top - y, w, h],
-                        PixelsWrap::Extend,
-                    )
-                    .image_filter(ImageFilter::Nearest),
-            );
-        }
-        if is_bare {
-            // Through all that is under: the home is drawn apart, see `Passage::over_home`.
-            face = face.child(
-                el().key("hole")
-                    .absolute(x, y)
-                    .size(width, height)
-                    .inert()
-                    .fill(Color::BLACK)
-                    .blend_mode(BlendMode::DstOut),
-            );
-        }
-        face = face.child(
-            whole(el().key("look"))
-                .pixels(look.image.pixels())
-                .image_filter(ImageFilter::Nearest),
-        );
-    } else {
-        // For a moment, while it is drawn.
-        face = face.child(whole(el().key("ground")).fill(colour::rgb(brush.palette.card.tones[1])));
-    }
-    if !cut.is_named_below && look.is_some_and(|look| !look.is_named) {
-        let [x, y, width, height] = cut.sign.map(|dots| f32::from(dots) * dot);
-        let lines = (height / (16.0 * dot)).floor().max(1.0) as usize;
-        let name = text(&game.title)
-            .font(brush.words())
-            .color(colour::words())
-            .max_lines(lines);
-        let name = row()
-            .absolute(x + 2.0 * dot, y)
-            .size(width - 4.0 * dot, height)
-            .inert()
-            .child(name);
-        face = face.child(if cut.kind == Kind::Small {
-            name.center()
-        } else {
-            name.items_end()
-        });
-    }
-    face = face.child(console(brush, game.console));
+    let (cut, dot) = (card.cut, brush.grid.dot);
+    let wide = f32::from(cut.width) * dot;
+    let mut face = el()
+        .children(drawn(brush, game, cut, look, is_bare))
+        .child(console(brush, game.console).absolute(0.0, 0.0));
     if let Some(mark) = said.elsewhere {
         let side = 17.0 * dot;
         let place = Rect::new(0.0, 0.0, side, side);
@@ -414,8 +343,88 @@ fn face(
     }))
 }
 
-/// Of which console a game is, in a corner of its card.
-fn console(brush: &Brush, console: Made) -> El {
+/// A game in its cut: its picture, what is drawn over it, and its name when that is not drawn.
+pub(crate) fn drawn(
+    brush: &Brush,
+    game: &Game,
+    cut: Cut,
+    look: Option<&Look>,
+    is_bare: bool,
+) -> Vec<El> {
+    let (dot, scale) = (brush.grid.dot, brush.grid.scale);
+    let (wide, high) = (f32::from(cut.width) * dot, f32::from(cut.height) * dot);
+    let mut all = Vec::new();
+    let whole = |what: El| what.absolute(0.0, 0.0).size(wide, high).inert();
+    let [x, y, width, height] = cut.picture.map(|dots| f32::from(dots) * dot);
+    if let Some(look) = look {
+        if let Some(picture) = look.picture.as_ref().filter(|_| !is_bare) {
+            let [left, top, w, h] = cut.picture_at(picture.size).map(|side| side as f32 / scale);
+            all.push(
+                el().key("picture")
+                    .absolute(x, y)
+                    .size(width, height)
+                    .inert()
+                    .pixels_wrap(
+                        picture.image.pixels(),
+                        [left - x, top - y, w, h],
+                        PixelsWrap::Extend,
+                    )
+                    .image_filter(ImageFilter::Nearest),
+            );
+        }
+        if is_bare {
+            // Through all that is under: the home is drawn apart, see `Passage::over_home`.
+            all.push(
+                el().key("hole")
+                    .absolute(x, y)
+                    .size(width, height)
+                    .inert()
+                    .fill(Color::BLACK)
+                    .blend_mode(BlendMode::DstOut),
+            );
+        }
+        all.push(
+            whole(el().key("look"))
+                .pixels(look.image.pixels())
+                .image_filter(ImageFilter::Nearest),
+        );
+    } else {
+        // For a moment, while it is drawn.
+        let ground = if matches!(cut.kind, Kind::Page { .. }) {
+            el().absolute(x, y).size(width, height).inert()
+        } else {
+            whole(el())
+        };
+        all.push(
+            ground
+                .key("ground")
+                .fill(colour::rgb(brush.palette.card.tones[1])),
+        );
+    }
+    if !cut.is_named_below && look.is_some_and(|look| !look.is_named) {
+        let [x, y, width, height] = cut.sign.map(|dots| f32::from(dots) * dot);
+        let lines = (height / (16.0 * dot)).floor().max(1.0) as usize;
+        let name = text(&game.title)
+            .font(brush.words())
+            .color(colour::words())
+            .max_lines(lines);
+        let name = row()
+            .absolute(x + 2.0 * dot, y)
+            .size(width - 4.0 * dot, height)
+            .inert()
+            .child(name);
+        all.push(match cut.kind {
+            Kind::Small => name.center(),
+            Kind::Page {
+                is_centred: true, ..
+            } => name.items_end().justify_center(),
+            _ => name.items_end(),
+        });
+    }
+    all
+}
+/// Of which console a game is.
+pub(crate) fn console(brush: &Brush, console: Made) -> El {
     let dot = brush.grid.dot;
     let (mark, icon) = match console {
         Made::Gba => (Mark::Gba, 19.0 * dot),
@@ -424,7 +433,6 @@ fn console(brush: &Brush, console: Made) -> El {
     let high = 17.0 * dot;
     row()
         .key("console")
-        .absolute(0.0, 0.0)
         .h(high)
         .pl(4.0 * dot)
         .pr(3.0 * dot)
@@ -446,7 +454,7 @@ fn console(brush: &Brush, console: Made) -> El {
 }
 
 /// How much of a game came, in whole squares.
-fn bar(brush: &Brush, percent: u64, place: Rect) -> El {
+pub(crate) fn bar(brush: &Brush, percent: u64, place: Rect) -> El {
     let dot = brush.grid.dot;
     let here = brush.grid.dots(place.width * percent as f32 / 100.0);
     el().key("progress")
@@ -464,15 +472,8 @@ fn bar(brush: &Brush, percent: u64, place: Rect) -> El {
 fn buttons(s: &State, brush: &Brush, game: &Game, said: &Said, place: Rect) -> El {
     const GAP: f32 = 10.0;
     let grid = brush.grid;
-    let (pressed, of) = (game.clone(), game.clone());
-    let main = Button {
-        label: Some(format!("{}, {}", said.action, game.title)),
-        is_held: s.passage.as_ref().is_some_and(Passage::is_pressed),
-        ..Button::new(RESUME, said.mark, said.action, move |s, tx| {
-            s.press_game(&pressed, tx);
-        })
-    }
-    .main();
+    let of = game.clone();
+    let main = main_button(s, RESUME, game, said);
     let saves = Button {
         label: Some(strings::EARLIER_SAVES.into()),
         colours: Some(brush.palette.card.second),
@@ -508,13 +509,26 @@ fn buttons(s: &State, brush: &Brush, game: &Game, said: &Said, place: Rect) -> E
         .child(brush.button(saves, (beside, high), (0.0, 0.0)))
 }
 
+/// Continue, Play, Get this game, Get the rest or Stop: whatever the game is ready for.
+pub(crate) fn main_button(s: &State, key: &str, game: &Game, said: &Said) -> Button {
+    let pressed = game.clone();
+    Button {
+        label: Some(format!("{}, {}", said.action, game.title)),
+        is_held: s.passage.as_ref().is_some_and(Passage::is_pressed),
+        ..Button::new(key, said.mark, said.action, move |s, tx| {
+            s.press_game(&pressed, tx);
+        })
+    }
+    .main()
+}
+
 /// Between two of the buttons that are always there.
 const TOOL_GAP: f32 = 10.0;
 
 /// All games, Add and Keys.
 fn tools_marked() -> [Button; 3] {
     [
-        pages::all_button("all-games"),
+        pages::all_button(ALL),
         pages::add_button("add"),
         pages::keys_button(CHANGE_KEYS),
     ]
@@ -615,8 +629,14 @@ fn hints(s: &State, brush: &Brush) -> El {
         let does = text(does).font(brush.words()).color(colour::words_dim());
         Some(row().gap(5.0 * dot).items_center().child(cap).child(does))
     };
+    let is_on_card = s.focused.as_deref().is_some_and(|on| on.starts_with(CARD));
+    let enter = if is_on_card {
+        strings::OPEN
+    } else {
+        strings::PLAY
+    };
     let all = [
-        hint(strings::ENTER, Some(Console::A), strings::PLAY),
+        hint(strings::ENTER, Some(Console::A), enter),
         hint("S", Some(Console::X), strings::SAVES),
         hint("G", Some(Console::Y), strings::ALL_GAMES),
         hint(strings::ARROWS, None, strings::MOVE),
@@ -631,19 +651,19 @@ fn hints(s: &State, brush: &Brush) -> El {
 }
 
 /// What is said of a game, and what pressing it does.
-struct Said {
+pub(crate) struct Said {
     /// The same in fewer and fewer words: a card has the room it has.
-    lines: Vec<String>,
+    pub lines: Vec<String>,
     action: &'static str,
     mark: Mark,
     /// Of it that came to the device.
-    percent: Option<u64>,
+    pub percent: Option<u64>,
     /// The game is not here, or not whole.
     elsewhere: Option<Mark>,
 }
 
 impl Said {
-    fn of(game: &Game, now: SystemTime) -> Said {
+    pub(crate) fn of(game: &Game, now: SystemTime) -> Said {
         let here = |lines: Vec<String>, action| Said {
             lines,
             action,
@@ -693,12 +713,12 @@ impl Said {
     }
 
     /// All a card says, for a screen reader.
-    fn whole(&self, game: &Game) -> String {
+    pub(crate) fn whole(&self, game: &Game) -> String {
         format!("{}, {}, {}", game.title, game.console.name(), self.lines[0])
     }
 
     /// The most that is said in so much room.
-    fn line(&self, brush: &Brush, room: f32) -> &str {
+    pub(crate) fn line(&self, brush: &Brush, room: f32) -> &str {
         let fits = |line: &&String| rune::text::measure(line, &[], brush.words(), None).0 <= room;
         let line = self.lines.iter().find(fits).or(self.lines.last());
         line.map_or("", String::as_str)

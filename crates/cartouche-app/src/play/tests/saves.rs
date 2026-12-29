@@ -25,7 +25,7 @@ fn saved() -> Vec<u8> {
 }
 
 impl Phone {
-    fn press(&mut self, key: &str) {
+    pub(super) fn press(&mut self, key: &str) {
         self.click(key);
         self.frame();
     }
@@ -43,18 +43,18 @@ impl Phone {
         }
     }
 
-    fn update(&mut self, what: impl FnOnce(&mut State, &mut rune::Tx) + Send + 'static) {
+    pub(super) fn update(&mut self, what: impl FnOnce(&mut State, &mut rune::Tx) + Send + 'static) {
         self.app.update(what);
         self.frame();
     }
 
-    fn at_home((name, script): (&str, &str), window: (f32, f32)) -> Phone {
+    pub(super) fn at_home((name, script): (&str, &str), window: (f32, f32)) -> Phone {
         let mut phone = Phone::with((name, script), window, true, true);
         phone.until("the home", |phone| phone.shows("resume"));
         phone
     }
 
-    fn game_file(&self) -> PathBuf {
+    pub(super) fn game_file(&self) -> PathBuf {
         let library = self.screen.state.library.clone().unwrap();
         match &library.games()[0].place {
             crate::library::Place::OnDevice(Some(file)) => file.clone(),
@@ -63,7 +63,7 @@ impl Phone {
     }
 
     /// Its saves, while nothing else has them open.
-    fn timeline_of(&self, file: &std::path::Path) -> Timeline {
+    pub(super) fn timeline_of(&self, file: &std::path::Path) -> Timeline {
         let machine = self.screen.state.machine.as_ref().unwrap();
         open_saves(file, &machine.folders).unwrap().1
     }
@@ -74,7 +74,7 @@ impl Phone {
     }
 
     /// The game is on the screen, with nothing over it.
-    fn runs(&mut self) {
+    pub(super) fn runs(&mut self) {
         self.until("the game runs", |phone| {
             phone.shows("top-screen") && !phone.shows("sheet") && !phone.shows("saves-screen")
         });
@@ -91,7 +91,7 @@ impl Phone {
         });
     }
 
-    fn leave(&mut self) {
+    pub(super) fn leave(&mut self) {
         if !self.shows("sheet") {
             self.back();
         }
@@ -102,7 +102,7 @@ impl Phone {
         self.settle();
     }
 
-    fn open_saves(&mut self, from: &str) {
+    pub(super) fn open_saves(&mut self, from: &str) {
         self.press(from);
         self.until("the list is read", |phone| {
             let saves = phone.screen.state.saves.as_ref();
@@ -111,7 +111,7 @@ impl Phone {
         self.settle();
     }
 
-    fn entries(&self) -> Vec<Entry> {
+    pub(super) fn entries(&self) -> Vec<Entry> {
         let saves = self.screen.state.saves.as_ref().unwrap();
         let rows = saves.rows.as_ref().unwrap().all.iter();
         rows.filter_map(|row| match &row.listed {
@@ -121,7 +121,7 @@ impl Phone {
         .collect()
     }
 
-    fn entry(&self, cause: Cause) -> Entry {
+    pub(super) fn entry(&self, cause: Cause) -> Entry {
         let found = self.entries().into_iter().find(|e| e.cause == cause);
         found.unwrap_or_else(|| panic!("no {cause:?} in {:?}", self.entries()))
     }
@@ -134,7 +134,7 @@ impl Phone {
         entries.find(|entry| entry.id == id).unwrap()
     }
 
-    fn take_snapshot(&mut self) {
+    pub(super) fn take_snapshot(&mut self) {
         self.press("snapshot");
         self.until("it is kept", |phone| {
             phone.screen.state.notice == Some(strings::SNAPSHOT_KEPT.into())
@@ -154,7 +154,7 @@ impl Phone {
     }
 
     /// The frame of the game it was last brought back to, and how many times it was.
-    fn back_to(&self) -> (u32, usize) {
+    pub(super) fn back_to(&self) -> (u32, usize) {
         let log = self.log();
         let all = log.lines().filter_map(|l| l.strip_prefix("back to frame "));
         let all: Vec<u32> = all.map(|frame| frame.parse().unwrap()).collect();

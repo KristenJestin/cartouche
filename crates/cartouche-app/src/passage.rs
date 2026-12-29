@@ -12,9 +12,10 @@ use cartouche_library::Key;
 use rune::{BlendMode, El, ImageFilter, Live, NativeSurface, Pixels, SurfaceFit, Tx, el};
 
 use crate::brush::Grid;
+use crate::game_page;
 use crate::home::{Screen, State};
 use crate::library::Game;
-use crate::looks::Picture;
+use crate::looks::{Picture, Wanted};
 use crate::mosaic;
 use crate::pages::Window;
 use crate::palette::Rgb;
@@ -379,15 +380,12 @@ impl State {
         self.left_home = passage.home;
         passage.is_shown = is_shown;
         passage.next = now + motion::PATIENCE;
-        let games = self.library.as_ref().map(|library| library.games());
-        let rank = games.and_then(|games| {
-            let is_it = |one: &Game| (one.key, &one.title) == (game.key, &game.title);
-            games.iter().position(is_it)
-        });
         let (width, height) = window.layout.window;
-        passage.middle = rank
-            .and_then(|rank| mosaic::middle(self, &window, rank))
-            .unwrap_or((width / 2.0, height / 2.0));
+        let middle = match self.page() {
+            Some(_) => game_page::middle(self, &window),
+            None => mosaic::middle(self, &window),
+        };
+        passage.middle = middle.unwrap_or((width / 2.0, height / 2.0));
         if is_shown {
             passage.still = self.shown_picture(&window);
         }
@@ -447,7 +445,8 @@ impl State {
         let Some(mut passage) = self.passage.take().filter(|_| is_leaving) else {
             return;
         };
-        if let Screen::Play(mut play) = std::mem::replace(&mut self.screen, Screen::Home) {
+        let under = self.under_game();
+        if let Screen::Play(mut play) = std::mem::replace(&mut self.screen, under) {
             play.retire();
             passage.left = Some(play);
         }
@@ -462,7 +461,7 @@ impl State {
     /// whether that changed.
     fn aim(&self, passage: &mut Passage, [left, top, width, height]: [f32; 4]) -> bool {
         let (home, (x, y)) = passage.home();
-        let road = mosaic::picture_place(self, &home, passage.size).map(|place| Road {
+        let road = self.picture_place(&home, passage.size).map(|place| Road {
             home: place,
             game: [left - x, top - y, width, height],
             scale: home.layout.scale,
@@ -470,10 +469,24 @@ impl State {
         std::mem::replace(&mut passage.road, road) != road
     }
 
+    fn picture_place(&self, home: &Window, size: (usize, usize)) -> Option<[f32; 4]> {
+        match self.page() {
+            Some(page) => Some(game_page::picture_place(self, page, home, size)),
+            None => mosaic::picture_place(self, home, size),
+        }
+    }
+
+    fn front_look(&self, home: &Window) -> Option<Wanted> {
+        match self.page() {
+            Some(page) => Some(game_page::wanted(self, page, home)),
+            None => mosaic::front_look(self, home),
+        }
+    }
+
     /// The last picture of the game the home shows large, when nothing covers it.
     fn shown_picture(&self, window: &Window) -> Option<Picture> {
         let looks = self.looks.as_ref()?;
-        let wanted = mosaic::front_look(self, window)?;
+        let wanted = self.front_look(window)?;
         let is_there = looks.is_shown(&wanted) && self.is_front_in_place();
         let picture = looks.get(&wanted).filter(|_| is_there)?.picture;
         picture.filter(|picture| picture.is_last)
@@ -484,7 +497,7 @@ impl State {
         let played = |game: &Game| game.last_played.map_or(0, seconds);
         let is_it = |game: &Game| game.key == passage.game && played(game) >= passage.left_at;
         let (home, _) = passage.home();
-        let wanted = mosaic::front_look(self, &home);
+        let wanted = self.front_look(&home);
         self.shown().is_some_and(is_it)
             && (self.looks.as_ref().zip(wanted)).is_some_and(|(looks, wanted)| {
                 // Asked for before the home shows it.
@@ -599,7 +612,7 @@ impl State {
         let Stage::Leaving { closed } = passage.stage else {
             return false;
         };
-        let is_home = matches!(self.screen, Screen::Home) && !self.is_covered();
+        let is_home = matches!(self.screen, Screen::Home | Screen::Game(_)) && !self.is_covered();
         let is_ending = closed.is_some()
             || matches!(&self.screen, Screen::Play(play) if matches!(play.mode, Mode::Leaving));
         let window = passage.window.get();

@@ -7,7 +7,7 @@ use cartouche_library::{SaveId, SaveKey};
 use serde::{Deserialize, Serialize};
 
 /// Goes up when this app learns to read more kinds of saves: those passed over are tried again.
-pub const READER: u32 = 1;
+pub const READER: u32 = 2;
 /// How many times in a row the same save may fail before the others go first.
 const PATIENCE: u32 = 3;
 
@@ -15,9 +15,10 @@ const PATIENCE: u32 = 3;
 pub struct State {
     /// Every save the server ever listed.
     pub there: BTreeMap<SaveKey, There>,
-    /// The entries of this device that were sent.
+    /// The entries that were sent from this device.
     pub sent: BTreeSet<SaveId>,
-    /// Those that were no longer there while the game started from them, and left a second time.
+    /// Those that were no longer there while the game started from them, and leave a second time,
+    /// or go back there when they came from there.
     /// Never a third: the player removes them.
     #[serde(default)]
     pub again: BTreeSet<SaveId>,
@@ -92,6 +93,9 @@ pub struct There {
     /// The place of the newest entry here when it was first seen with that time.
     pub after: u64,
     pub fate: Fate,
+    /// The entries that held it before, cut to what was then the size of the game's saves.
+    #[serde(default)]
+    pub cut: Vec<SaveId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -109,7 +113,7 @@ pub enum Fate {
     },
     /// The entry that holds it.
     Here(SaveId),
-    /// The entry of this device that was sent.
+    /// The entry that was sent from this device.
     Ours(SaveId),
 }
 
@@ -132,6 +136,17 @@ impl Failed {
     /// Whether the others go before it.
     pub fn is_late(&self) -> bool {
         self.times >= PATIENCE
+    }
+}
+
+impl There {
+    /// The entries that hold it, whole or cut.
+    pub fn holders(&self) -> impl Iterator<Item = &SaveId> {
+        let now = match &self.fate {
+            Fate::Here(id) | Fate::Ours(id) => Some(id),
+            _ => None,
+        };
+        now.into_iter().chain(&self.cut)
     }
 }
 

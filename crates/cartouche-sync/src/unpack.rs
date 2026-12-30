@@ -28,6 +28,11 @@ pub fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
             matches!(end.as_deref(), Some("sav" | "srm" | "dsv"))
         });
     }
+    // DeSmuME writes the same save under both names.
+    let is_sav = |name: &String| name.to_lowercase().ends_with(".sav");
+    if names.iter().any(is_sav) {
+        names.retain(|name| !name.to_lowercase().ends_with(".dsv"));
+    }
     let [name] = &names[..] else {
         return Err(if names.is_empty() {
             "the zip holds no save".into()

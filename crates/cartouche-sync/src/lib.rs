@@ -11,7 +11,7 @@
 //!   save would pass for the newest on every other device. Once the player goes back to it and the
 //!   game saves, that save leaves;
 //! - snapshots, unless the app says what plays the game ([`Sync::with_moments`]);
-//! - what came from another device: it is there already;
+//! - what came from another device: it is there already, unless the server lost it (see below);
 //! - what was made for another player or another server ([`Sync::sending`]).
 //!
 //! **The snapshots** load in one version of one emulator only, but there they go on from the exact
@@ -40,9 +40,15 @@
 //! everything is looked at again, and the ids find what is already here or there.
 //!
 //! **What the server no longer has** is not sent again: the player may have removed it. Except the
-//! save the game starts from, once. [`Status::only_here`] counts all that will not leave.
+//! save the game starts from, once, whether it was made here or came from that same server. All that
+//! is there is read first: an older copy of the same bytes is enough. [`Status::only_here`] counts
+//! all that will not leave.
 //!
 //! **What comes** is the newest first, to be offered at once, then the others from the oldest.
+//!
+//! **What was cut** to the size of the game's saves, when that size was still too small, is taken
+//! again from what was received once the game makes larger ones: another entry, with the same date.
+//! The first one stays.
 //!
 //! **What is offered** ([`Sync::newer`]) starts nothing by itself. Until the player answered once,
 //! it is the newest save of the server, whatever was made here. Once the player stays with what

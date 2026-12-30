@@ -222,6 +222,30 @@ fn new_ids(leaves_the_old_line: bool) {
 }
 
 #[test]
+fn a_received_save_goes_back_once_to_a_server_that_lost_it() {
+    let server = with_a_game();
+    let (phone, computer) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    server.has_save(3, 7, "Comet Drift.srm", &[1; 512]);
+    server.dates(3, 100);
+    assert_eq!(offered(&server, phone.path()), Some((100, 1)));
+    // The player starts from it.
+    plays(phone.path(), 100, &[1; 512]);
+    server.state().saves.clear();
+    for sent in [1, 0, 0] {
+        let (timeline, sync, romm, game) = launch(&server, phone.path());
+        let done = sync.run(&romm, &game, &|| ()).unwrap();
+        assert_eq!(done, Done { received: 0, sent });
+        assert_eq!(entries(&timeline).len(), 1);
+        assert_eq!(server.state().saves.len(), 1);
+    }
+    // It has its date there, not the one of the day it went back.
+    assert_eq!(offered(&server, computer.path()), Some((100, 1)));
+    server.state().saves.clear();
+    offered(&server, phone.path());
+    assert!(server.state().saves.is_empty(), "removed on purpose");
+}
+
+#[test]
 fn the_games_save_goes_back_to_a_server_that_lost_it() {
     let server = with_a_game();
     let folder = tempfile::tempdir().unwrap();

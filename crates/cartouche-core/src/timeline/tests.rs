@@ -945,6 +945,37 @@ fn a_gba_save_with_the_time_of_its_clock_is_a_save() {
     assert_eq!(timeline.export(&id).unwrap(), [7; 131_072]);
 }
 
+/// VBA Next writes two memories one after the other: 128 KB, then the 8 KB of another chip. When
+/// both hold something, nothing says which one is the game's.
+#[test]
+fn a_gba_save_of_136_kb_is_refused_with_its_reason_when_its_last_8_kb_hold_data() {
+    const K: usize = 1 << 10;
+    let folder = folder();
+    let timeline = Timeline::open(folder.path(), System::Gba).unwrap();
+    let mut file = vec![1; 136 * K];
+    file[128 * K..].fill(2);
+    // One byte is enough.
+    let mut nearly_empty = vec![0xFF; 136 * K];
+    nearly_empty[..128 * K].fill(1);
+    nearly_empty[128 * K] = 2;
+    let refused = |file: &[u8], expected: &str| {
+        let error = timeline.import(file).unwrap_err().to_string();
+        assert!(error.contains("it is 136 KB, and"), "{error}");
+        assert!(error.ends_with(expected), "{error}");
+    };
+    refused(&file, "128 KB");
+    refused(&nearly_empty, "128 KB");
+    // Knowing the size of the game's saves does not tell more.
+    timeline.game_saves(&vec![9; 128 * K]).unwrap();
+    refused(&file, "this game's saves are 128 KB");
+    assert_eq!(timeline.contents(), [9]);
+    // An empty second memory is no data.
+    let id = timeline
+        .import(&[vec![3; 128 * K], vec![0xFF; 8 * K]].concat())
+        .unwrap();
+    assert_eq!(timeline.export(&id).unwrap(), vec![3; 128 * K]);
+}
+
 #[test]
 fn a_save_cut_for_the_game_keeps_what_was_brought() {
     let folder = folder();

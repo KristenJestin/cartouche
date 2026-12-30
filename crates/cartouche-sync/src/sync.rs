@@ -208,7 +208,7 @@ impl Sync {
             let id = save_id(&entry.id);
             if entry.cause == Cause::Unfinished {
                 unfinished += 1;
-            } else if !self.leaves(entry) || state.sent.contains(&id) {
+            } else if !self.waits(entry, &state, &there) {
                 only_here += usize::from(!there.contains(&*entry.sha256));
             } else if let Some(failed) = state.unsent.get(&id).filter(|f| f.is_late()) {
                 refused.push(Unsent {
@@ -450,6 +450,19 @@ impl Sync {
     fn leaves(&self, entry: &Entry) -> bool {
         is_ours(entry) && (self.may_leave)(entry)
     }
+
+    /// Whether it is still to be sent: what this device made, or what goes back to the server that
+    /// had it, as long as nothing newer came there. `there` is what [`there_now`] says.
+    fn waits(&self, entry: &Entry, state: &State, there: &HashSet<&str>) -> bool {
+        let id = save_id(&entry.id);
+        let goes_back = || {
+            entry.from.is_some()
+                && state.again.contains(&id)
+                && !there.contains(&*entry.sha256)
+                && !has_newer(state, entry)
+        };
+        !state.sent.contains(&id) && (self.leaves(entry) || goes_back())
+    }
 }
 
 struct News {
@@ -478,13 +491,17 @@ impl Run<'_> {
     fn whole(&mut self) -> Result<Done, Error> {
         self.now(Doing::Looking);
         lock(&self.sync.now).is_unlisted = self.sync.plays.is_some();
+        let mut done = Done::default();
         let saves = self.source.saves(self.game)?;
         self.take(&saves)?;
+        self.take_whole(&mut done)?;
         // The server may take its time to say which snapshots it has: a save that may leave does not
         // wait for that. One that is held until the first answer does, since they may hold it.
         self.lists_early = self.next()?.is_none();
-        let mut done = Done::default();
         let failed = self.receive(saves, &mut done)?;
+        // One that was here under another name was only known by its bytes.
+        self.take_whole(&mut done)?;
+        self.send_back()?;
         if self.lists_early {
             self.list_moments()?;
         }
@@ -523,9 +540,7 @@ impl Run<'_> {
         let entries = self.sync.entries();
         let after = newest_order(&self.sync.timeline);
         let size = self.sync.timeline.save_size();
-        let current = self.sync.timeline.current_save()?;
         let holder = |id: &SaveId| entries.iter().find(|entry| save_id(&entry.id) == *id);
-        let ours: Vec<_> = entries.iter().filter(|e| self.sync.leaves(e)).collect();
         self.change(|state| {
             for there in state.there.values_mut() {
                 there.listed = false;
@@ -537,7 +552,10 @@ impl Run<'_> {
                     .or_insert_with(|| seen(save, after, Fate::New));
                 if there.made != seconds(save.made) {
                     // The same bytes came back: what the server says now is what counts.
-                    *there = seen(save, after, there.fate.clone());
+                    *there = There {
+                        cut: std::mem::take(&mut there.cut),
+                        ..seen(save, after, there.fate.clone())
+                    };
                 }
                 there.listed = true;
                 let is_done = match &there.fate {
@@ -553,7 +571,9 @@ impl Run<'_> {
                 }
                 there.fate = match save.id.as_ref().and_then(holder) {
                     // The app was stopped before it could note it.
-                    Some(entry) if entry.from.is_none() => {
+                    Some(entry)
+                        if entry.from.is_none() || state.again.contains(&save_id(&entry.id)) =>
+                    {
                         let id = save_id(&entry.id);
                         state.sent.insert(id);
                         state.unsent.remove(&id);
@@ -566,17 +586,106 @@ impl Run<'_> {
                     },
                 };
             }
-            // The server lost the save the game starts from: it leaves again, once. The older ones do
-            // not: the player may have removed them.
-            let current = current.as_ref().and_then(|id| holder(&save_id(id)));
-            let mut ours = ours.into_iter().rev();
-            if let Some(current) = current
-                && let Some(entry) = ours.find(|entry| entry.sha256 == current.sha256)
-                && !there_now(state, &entries).contains(&*entry.sha256)
-                && state.sent.contains(&save_id(&entry.id))
-                && state.again.insert(save_id(&entry.id))
+        })
+    }
+
+    /// Saves that were cut while the game's own were still smaller are taken again from what was
+    /// received, as other entries: the server is asked for nothing.
+    fn take_whole(&mut self, done: &mut Done) -> Result<(), Error> {
+        let timeline = &self.sync.timeline;
+        let Some(size) = timeline.save_size() else {
+            return Ok(());
+        };
+        let entries = self.sync.entries();
+        let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
+        let there = lock(&self.sync.state).there.clone();
+        for (key, there) in there {
+            let entry = holder(&there).as_ref().and_then(find);
+            let Some(entry) = entry.filter(|entry| entry.size < size) else {
+                continue;
+            };
+            let Some(from) = entry.from.clone() else {
+                continue;
+            };
+            // A damaged one, or one that is really smaller, stays as it is.
+            let Ok(save) = timeline.as_received(&entry.id) else {
+                continue;
+            };
+            if !matches!(timeline.save_in(&save), Ok(fits) if fits.len() as u64 > entry.size) {
+                continue;
+            }
+            // The same on every device, and each time.
+            let id = id_of(&entry.id.to_string(), entry.time);
+            let whole = Received {
+                id: id.clone(),
+                from,
+                time: entry.time,
+                save,
+            };
+            // Without space for it, the next run tries again: the others, and what is to be sent, do
+            // not wait for it.
+            if timeline.receive(whole).is_err() {
+                continue;
+            }
+            done.received += usize::from(find(&id).is_none());
+            self.change(|state| {
+                if let Some(there) = state.there.get_mut(&key) {
+                    there.cut.push(save_id(&entry.id));
+                    there.fate = Fate::Here(save_id(&id));
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The server lost the save the game starts from: it leaves again, once. The older ones do not:
+    /// the player may have removed them. Nor does one that came from there, once a newer one is
+    /// there: every device that has it would bring it back.
+    fn send_back(&mut self) -> Result<(), Error> {
+        let current = self.sync.timeline.current_save()?;
+        let entries = self.sync.entries();
+        let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
+        let current = current.as_ref().and_then(find);
+        let sync = self.sync;
+        self.change(|state| {
+            // Those that came from there and have not left yet are chosen again each time: the player
+            // may have gone on since.
+            for entry in entries.iter().filter(|entry| entry.from.is_some()) {
+                let id = save_id(&entry.id);
+                if !state.sent.contains(&id) {
+                    state.again.remove(&id);
+                }
+            }
+            let Some(current) = current else {
+                return;
+            };
+            let same = || {
+                let entries = entries.iter().rev();
+                entries.filter(|entry| entry.sha256 == current.sha256)
+            };
+            // One that is still to be read may be an older copy of it.
+            let is_all_read = can_be_read(state).all(|there| holder(there).is_some());
+            if !is_all_read || there_now(state, &entries).contains(&*current.sha256) {
+                return;
+            }
+            if let Some(entry) = same().find(|entry| sync.leaves(entry)) {
+                let id = save_id(&entry.id);
+                if state.sent.contains(&id) && state.again.insert(id) {
+                    state.sent.remove(&id);
+                }
+                return;
+            }
+            let mut ids = same().map(|entry| save_id(&entry.id));
+            if !sync.is_answered()
+                || has_newer(state, current)
+                || ids.clone().any(|id| state.again.contains(&id))
             {
-                state.sent.remove(&save_id(&entry.id));
+                return;
+            }
+            // Never one of another server, or of another player there.
+            let came: HashSet<_> = state.there.values().flat_map(There::holders).collect();
+            if let Some(id) = ids.find(|id| came.contains(id)) {
+                state.again.insert(id);
             }
         })
     }
@@ -766,22 +875,23 @@ impl Run<'_> {
 
     /// The next entry to send, and how many there are with it.
     fn next(&self) -> Result<Option<(Entry, usize)>, Error> {
-        if self.sync.is_held()? {
-            return Ok(None);
-        }
-        let mut ours = self.sync.entries();
-        ours.retain(|entry| self.sync.leaves(entry));
+        // What goes back to the server was never a fresh start.
+        let is_held = self.sync.is_held()?;
+        let entries = self.sync.entries();
         let state = lock(&self.sync.state);
-        ours.retain(|entry| {
-            let id = save_id(&entry.id);
-            !state.sent.contains(&id) && !self.tried.contains(&id)
-        });
-        let left = ours.len();
+        let there = there_now(&state, &entries);
+        let leaves = |entry: &&Entry| {
+            self.sync.waits(entry, &state, &there)
+                && !self.tried.contains(&save_id(&entry.id))
+                && (!is_held || entry.from.is_some())
+        };
+        let leaving: Vec<_> = entries.iter().filter(leaves).collect();
+        let left = leaving.len();
         let turn = |entry: &Entry| turn(state.unsent.get(&save_id(&entry.id)));
-        let next = ours
+        let next = leaving
             .into_iter()
             .min_by_key(|entry| (turn(entry), entry.order));
-        Ok(next.map(|next| (next, left)))
+        Ok(next.map(|next| (next.clone(), left)))
     }
 
     /// Notes that a save could not be sent, and says whether the others now go before it.
@@ -815,6 +925,7 @@ fn seen(save: &Save, after: u64, fate: Fate) -> There {
         listed: true,
         after,
         fate,
+        cut: Vec::new(),
     }
 }
 
@@ -827,6 +938,11 @@ fn can_be_read(state: &State) -> impl Iterator<Item = &There> {
     };
     let listed = state.there.values().filter(|there| there.listed);
     listed.filter(can_be)
+}
+
+/// Whether the server has a save that is later than this entry, and that can be read.
+fn has_newer(state: &State, entry: &Entry) -> bool {
+    can_be_read(state).any(|there| there.made > seconds(entry.time))
 }
 
 /// The entry that holds a save of the server.
@@ -866,13 +982,8 @@ fn failed(fate: &Fate) -> Option<&Failed> {
 /// The sha256 of the saves that are on the server, as far as their bytes are known here.
 fn there_now<'a>(state: &State, entries: &'a [Entry]) -> HashSet<&'a str> {
     let listed = state.there.values().filter(|there| there.listed);
-    let ids: HashSet<String> = listed
-        .filter_map(|there| match &there.fate {
-            Fate::Here(id) | Fate::Ours(id) => Some(id.to_string()),
-            _ => None,
-        })
-        .collect();
-    let is_there = |entry: &&Entry| ids.contains(&entry.id.to_string());
+    let ids: HashSet<SaveId> = listed.flat_map(There::holders).copied().collect();
+    let is_there = |entry: &&Entry| ids.contains(&save_id(&entry.id));
     let there = entries.iter().filter(is_there);
     there.map(|entry| &*entry.sha256).collect()
 }

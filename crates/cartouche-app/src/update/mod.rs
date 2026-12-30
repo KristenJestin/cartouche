@@ -34,6 +34,12 @@ const RETRY_AFTER: Duration = Duration::from_secs(15 * 60);
 /// How often an app left open wonders whether it is time to look.
 const WONDER_EVERY: Duration = Duration::from_secs(60);
 
+/// How often an app opened during an installation asks whether it goes on.
+const FOLLOW_EVERY: Duration = Duration::from_millis(500);
+/// Longer than an installation takes. One that never ends does not keep the player from their games
+/// for ever: at worst the game that then starts is cut.
+const FREED_AFTER: Duration = Duration::from_secs(2 * 60);
+
 /// A version's page, for the player to read or to download from.
 const PAGE: &str = "https://github.com/KristenJestin/cartouche/releases/tag";
 
@@ -55,6 +61,12 @@ pub trait Installer: Send + Sync {
     /// `Way::Itself`: puts in place what `prepare` made. No game runs, and none starts before it
     /// returns. When it fails, the version that runs is still whole in its place.
     fn install(&self, file: &Path) -> Result<(), String>;
+
+    /// Whether the system still installs what an earlier launch of the app gave it, and may stop
+    /// this one too. Asked at launch, then until it no longer does.
+    fn is_installing(&self) -> bool {
+        false
+    }
 
     /// The player just pressed the button: what the system wants to ask them is asked now.
     fn wanted(&self) {}
@@ -128,7 +140,9 @@ struct State {
     memory: Memory,
     step: Step,
     playing: bool,
-    /// The file is there, and waits for the end of the game.
+    /// How many files of other apps are being written: see `hold`.
+    held: usize,
+    /// The file is there, and waits for the end of the game, or of what is written.
     ready: bool,
     /// The system installs, and stops the app when it wants.
     handed: bool,
@@ -144,6 +158,13 @@ struct State {
     waker: Option<Waker>,
 }
 
+impl State {
+    /// The app must not be stopped now.
+    fn is_busy(&self) -> bool {
+        self.playing || self.held > 0
+    }
+}
+
 struct Shared {
     installed: Version,
     releases: String,
@@ -156,6 +177,17 @@ struct Shared {
 /// The updates of the running app. A clone is another handle on the same ones.
 #[derive(Clone)]
 pub struct Updates(Arc<Shared>);
+
+/// Nothing is installed for as long as it lives.
+pub(crate) struct Hold(Updates);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.held -= 1;
+        self.0.go_on(&mut state);
+    }
+}
 
 impl Updates {
     /// Reads what was remembered; `start` begins to look.
@@ -175,6 +207,8 @@ impl Updates {
             let _ = fs::remove_dir_all(&place.download);
         }
         let releases = releases.into();
+        // Before a game may start.
+        let handed = installer.is_installing();
         let updates = Self(Arc::new(Shared {
             installed,
             place,
@@ -185,8 +219,9 @@ impl Updates {
                 memory,
                 step: Step::UpToDate,
                 playing: false,
+                held: 0,
                 ready: false,
-                handed: false,
+                handed,
                 changed: false,
                 check: None,
                 looking: false,
@@ -201,6 +236,10 @@ impl Updates {
 
     /// Looks as an app that is opened does, then for as long as it runs.
     pub fn start(&self) {
+        if self.state().handed {
+            let updates = self.clone();
+            thread::spawn(move || updates.follow());
+        }
         let updates = self.clone();
         thread::spawn(move || {
             updates.came_back();
@@ -209,6 +248,17 @@ impl Updates {
                 updates.wonder();
             }
         });
+    }
+
+    /// Follows the installation an earlier launch began, until it ends without stopping this one.
+    fn follow(&self) {
+        // `tools/android-update-test.sh` looks for these words.
+        eprintln!("an installation of an earlier launch goes on");
+        let since = now(&self.state());
+        while self.0.installer.is_installing() && !is_older(&self.state(), since, FREED_AFTER) {
+            thread::sleep(FOLLOW_EVERY);
+        }
+        self.not_installed(false);
     }
 
     /// The app is in front of the player again. Does not wait for the answer.
@@ -284,23 +334,36 @@ impl Updates {
     /// Says that a game starts or ends. Returns whether it may: none starts once the system
     /// installs, for the app is then stopped without a word.
     pub fn set_playing(&self, playing: bool) -> bool {
-        let ready = {
-            let mut state = self.state();
-            if playing && state.handed {
-                return false;
-            }
-            state.playing = playing;
-            if playing {
-                state.check = None;
-            }
-            self.tell(&mut state);
-            !playing && std::mem::take(&mut state.ready)
-        };
-        if ready {
+        let mut state = self.state();
+        if playing && state.handed {
+            return false;
+        }
+        state.playing = playing;
+        if playing {
+            state.check = None;
+        }
+        self.tell(&mut state);
+        self.go_on(&mut state);
+        true
+    }
+
+    /// Holds the installation back while a file of another app is written, which is emptied first.
+    /// `None` once the system installs: the app may be stopped before the end.
+    pub(crate) fn hold(&self) -> Option<Hold> {
+        let mut state = self.state();
+        if state.handed {
+            return None;
+        }
+        state.held += 1;
+        Some(Hold(self.clone()))
+    }
+
+    /// Installs what was waiting, if nothing holds it back any more.
+    fn go_on(&self, state: &mut State) {
+        if !state.is_busy() && std::mem::take(&mut state.ready) {
             let updates = self.clone();
             thread::spawn(move || updates.hand_over());
         }
-        true
     }
 
     pub fn betas(&self) -> bool {
@@ -379,9 +442,9 @@ impl Updates {
             {
                 let mut state = updates.state();
                 state.step = Step::Installing(release.version);
-                state.ready = state.playing;
+                state.ready = state.is_busy();
                 updates.tell(&mut state);
-                if state.playing {
+                if state.ready {
                     return;
                 }
             }
@@ -458,6 +521,8 @@ impl Updates {
 
     fn offer(&self, state: &mut State) {
         state.step = match &state.memory.offer {
+            // An earlier launch began it.
+            Some(release) if state.handed => Step::Installing(release.version),
             Some(release) => Step::Offered(release.version),
             None => Step::UpToDate,
         };
@@ -501,7 +566,7 @@ impl Updates {
         self.0.installer.prepare(&self.file())?;
         // Held to the end: a game that starts waits, and finds its emulator where it then is.
         let mut state = self.state();
-        if state.playing {
+        if state.is_busy() {
             state.ready = true;
             return Ok(());
         }

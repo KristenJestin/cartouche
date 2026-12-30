@@ -31,12 +31,12 @@ impl Phone {
     }
 
     /// Opens an entry, then goes back to it.
-    fn go_back_to(&mut self, entry: &Entry) {
+    pub(super) fn go_back_to(&mut self, entry: &Entry) {
         self.choose(entry);
         self.press(&go_key(&entry.id));
     }
 
-    fn choose(&mut self, entry: &Entry) {
+    pub(super) fn choose(&mut self, entry: &Entry) {
         if !self.shows(&go_key(&entry.id)) {
             self.press(&key_of(&entry.id));
             self.settle();
@@ -146,7 +146,7 @@ impl Phone {
         saves.and_then(|s| s.said()).unwrap_or_default().to_owned()
     }
 
-    fn until_said(&mut self, words: &str) {
+    pub(super) fn until_said(&mut self, words: &str) {
         self.until(&format!("“{words}”"), |phone| {
             phone.said().contains(words)
         });
@@ -161,7 +161,7 @@ impl Phone {
         (all.last().copied().unwrap_or_default(), all.len())
     }
 
-    fn pick(&mut self, file: Option<FileHandle>) {
+    pub(super) fn pick(&mut self, file: Option<FileHandle>) {
         self.screen.resolve_file_dialog_handle(file).unwrap();
         self.frame();
     }
@@ -547,7 +547,7 @@ fn the_saves_close_at_once_and_leave_the_game_free_to_start() {
 // The list.
 
 /// A game played once, then `count` saves brought to it.
-fn with_many(count: u32, window: (f32, f32)) -> Phone {
+pub(super) fn with_many(count: u32, window: (f32, f32)) -> Phone {
     let mut phone = Phone::at_home(EARLY, window);
     phone.play_from_home();
     phone.saves_by_itself();

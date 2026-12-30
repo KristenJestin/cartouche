@@ -4,6 +4,7 @@ mod github;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -40,9 +41,15 @@ struct System {
     wanted: Arc<Mutex<usize>>,
     /// Those of an app in which a game starts while the system takes the file.
     interrupted: Arc<Mutex<Option<Updates>>>,
+    /// It does not let go of what an earlier launch gave it.
+    installs: Arc<AtomicBool>,
 }
 
 impl Installer for System {
+    fn is_installing(&self) -> bool {
+        self.installs.load(Ordering::Relaxed)
+    }
+
     fn wanted(&self) {
         *self.wanted.lock().unwrap() += 1;
     }
@@ -348,6 +355,48 @@ fn no_game_starts_once_the_system_replaces_the_app() {
 
     // The player refused: the app stays, and plays.
     updates.not_installed(false);
+    assert!(updates.set_playing(true));
+}
+
+#[test]
+fn an_app_opened_again_during_an_installation_starts_no_game_until_it_ends() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    let next = version("0.1.0-beta.5");
+    let killed = phone.open("0.1.0-beta.4");
+    reaches(&killed, &Step::Offered(next));
+    killed.install();
+    until("installation", || phone.handed().len() == 1);
+
+    phone.system.installs.store(true, Ordering::Relaxed);
+    let updates = phone.open("0.1.0-beta.4");
+    assert!(!updates.set_playing(true), "a game starts and will be cut");
+    assert_eq!(updates.step(), Step::Installing(next));
+    updates.install();
+    thread::sleep(Duration::from_secs(1));
+    assert!(!updates.set_playing(true), "it is forgotten");
+    assert_eq!(phone.handed().len(), 1, "it is installed twice");
+
+    // It failed: a version that is in its place would have stopped the app.
+    phone.system.installs.store(false, Ordering::Relaxed);
+    reaches(&updates, &Step::Offered(next));
+    assert!(updates.set_playing(true));
+}
+
+#[test]
+fn an_installation_of_an_earlier_launch_that_never_ends_frees_the_player_after_two_minutes() {
+    let phone = Phone::new();
+    phone.server.publish_apks(&["v0.1.0-beta.5"]);
+    phone.system.installs.store(true, Ordering::Relaxed);
+    let next = version("0.1.0-beta.5");
+    let updates = phone.open("0.1.0-beta.4");
+    // What a look finds meanwhile may be what is being installed: it is not offered.
+    reaches(&updates, &Step::Installing(next));
+    updates.skip(MINUTE);
+    thread::sleep(Duration::from_secs(1));
+    assert!(!updates.set_playing(true), "too soon");
+    updates.skip(MINUTE);
+    reaches(&updates, &Step::Offered(next));
     assert!(updates.set_playing(true));
 }
 

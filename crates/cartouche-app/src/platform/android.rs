@@ -56,6 +56,23 @@ impl System {
 }
 
 impl Installer for System {
+    fn is_installing(&self) -> bool {
+        let ask = || {
+            let mut env = self.vm.attach_current_thread().map_err(text)?;
+            let class = env.get_object_class(&self.object).map_err(text)?;
+            let answer = env.call_static_method(class, "isInstalling", "()Z", &[]);
+            if answer.is_err() {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+            }
+            answer.and_then(|answer| answer.z()).map_err(text)
+        };
+        ask().unwrap_or_else(|error: String| {
+            eprintln!("the installations could not be read: {error}");
+            false
+        })
+    }
+
     fn wanted(&self) {
         if let Err(error) = self.call("wanted", None) {
             eprintln!("the notification could not be asked for: {error}");

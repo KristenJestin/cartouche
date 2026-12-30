@@ -14,6 +14,7 @@ use rune::{FileHandle, LocalTime, Waker};
 
 use crate::play::{Folders, left, open_saves};
 use crate::strings;
+use crate::update::Updates;
 
 /// More than any save, zipped or with what some apps add to it: a film picked by mistake is not
 /// read whole.
@@ -220,7 +221,8 @@ pub(crate) enum Job {
     Import(FileHandle),
     /// What the file held.
     Add(Result<Vec<u8>, String>),
-    Export(EntryId, FileHandle),
+    /// With what may stop the app before the end.
+    Export(EntryId, FileHandle, Option<Updates>),
 }
 
 pub(crate) enum Did {
@@ -254,11 +256,18 @@ impl Clerk {
         std::thread::spawn(move || {
             let mut timeline = timeline;
             for job in inbox {
-                if let (Job::Export(id, file), Some(timeline)) = (&job, &timeline) {
+                if let (Job::Export(id, file, updates), Some(timeline)) = (&job, &timeline) {
                     let save = timeline.export(id).map_err(|error| error.to_string());
                     let (file, outbox, waker) = (file.clone(), outbox.clone(), theirs.clone());
+                    let updates = updates.clone();
                     std::thread::spawn(move || {
-                        let _ = outbox.send(Did::Exported(export(save, &file)));
+                        let hold = updates.as_ref().map(Updates::hold);
+                        let done = if matches!(hold, Some(None)) {
+                            Err(strings::not_exported(strings::EXPORT_AFTER_UPDATE))
+                        } else {
+                            export(save, &file)
+                        };
+                        let _ = outbox.send(Did::Exported(done));
                         waker();
                     });
                     continue;

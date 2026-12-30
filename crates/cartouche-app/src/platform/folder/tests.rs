@@ -14,6 +14,8 @@ use tempfile::TempDir;
 use super::super::desktop::OwnFolder;
 #[cfg(any(target_os = "linux", windows))]
 use super::super::desktop::start;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use super::super::desktop::{start_again, wired};
 use super::*;
 use crate::update::{Installer, Place, Step, Updates, Version};
 
@@ -386,6 +388,95 @@ fn a_version_put_there_since_by_install_sh_is_not_replaced() {
     assert_eq!(computer.leftovers(), Vec::<OsString>::new());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_left_open_keeps_its_emulators_when_another_installs_a_version() {
+    let computer = Computer::new(How::Exchange, "0.1.0");
+    let (open, other) = (computer.folder().unwrap(), computer.folder().unwrap());
+    assert_eq!(open.emulators(), None);
+    other.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    assert_eq!(open.emulators(), None, "nothing has moved yet");
+    other.swap().unwrap();
+    let mine = open.emulators().expect("they moved").join(&cores()[0]);
+    assert_eq!(fs::read_to_string(mine).unwrap(), "core 0.1.0");
+    let new = computer.folder().unwrap();
+    assert_eq!(new.emulators(), None, "the new one has its own in place");
+}
+
+/// Windows: the player deletes `cartouche.old.exe` before the app does.
+#[test]
+fn a_finished_swap_whose_old_program_was_deleted_is_not_undone() {
+    let computer = Computer::new(How::EachEntry, "0.1.0");
+    let folder = computer.folder().unwrap();
+    folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    folder.swap().unwrap();
+    fs::remove_file(computer.path().join(old_program_name())).unwrap();
+    assert_eq!(computer.starts(), "0.2.0");
+    let new = computer.folder().expect("it is still ours");
+    assert!(new.forget_the_version_before());
+    assert_eq!(computer.leftovers(), Vec::<OsString>::new());
+    assert_eq!(computer.starts(), "0.2.0");
+}
+
+/// The same, while the version after is already unpacked beside.
+#[test]
+fn the_version_before_is_gone_once_the_next_is_unpacked() {
+    let computer = Computer::new(How::EachEntry, "0.1.0");
+    let folder = computer.folder().unwrap();
+    folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    folder.swap().unwrap();
+    let new = computer.folder().unwrap();
+    new.prepare(&computer.archive(&files("0.3.0"))).unwrap();
+    let _ = fs::remove_file(computer.path().join(old_program_name()));
+    assert_eq!(computer.starts(), "0.2.0");
+}
+
+#[cfg(unix)]
+fn allow(folder: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The swap fails once the new emulators are in place, and so does undoing it.
+#[cfg(unix)]
+#[test]
+fn a_swap_that_could_not_be_undone_is_undone_at_the_next_start() {
+    let computer = Computer::new(How::EachEntry, "0.1.0");
+    let old = computer.path().join(OLD);
+    let mut folder = computer.folder().unwrap();
+    folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    let count = AtomicUsize::new(0);
+    let held = old.clone();
+    folder.after = Box::new(move || {
+        if count.fetch_add(1, Ordering::Relaxed) < 3 {
+            return Ok(());
+        }
+        allow(&held, 0o555);
+        Err(io::Error::other("refused"))
+    });
+    folder.swap().unwrap_err();
+    allow(&old, 0o755);
+    assert_eq!(computer.starts(), "0.1.0");
+    assert_eq!(computer.leftovers(), Vec::<OsString>::new());
+}
+
+/// The new program was deleted: the version before takes its place back, in two times.
+#[cfg(unix)]
+#[test]
+fn a_version_put_back_halfway_is_put_back_at_the_next_start() {
+    let computer = Computer::new(How::EachEntry, "0.1.0");
+    let folder = computer.folder().unwrap();
+    folder.prepare(&computer.archive(&files("0.2.0"))).unwrap();
+    folder.swap().unwrap();
+    fs::remove_file(computer.program()).unwrap();
+    let old = computer.path().join(OLD);
+    allow(&old, 0o555);
+    settle(&computer.path().join(old_program_name()));
+    allow(&old, 0o755);
+    assert_eq!(computer.starts(), "0.1.0");
+    assert_eq!(computer.leftovers(), Vec::<OsString>::new());
+}
+
 #[test]
 fn a_game_does_not_wait_for_the_unpacking() {
     let computer = Computer::new(How::EachEntry, "0.1.0");
@@ -689,6 +780,67 @@ fn a_program_that_runs_puts_another_in_its_place() {
         computer.folder().unwrap().forget_the_version_before()
     });
     assert_eq!(computer.leftovers(), Vec::<OsString>::new());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const WIRED: &str = "CARTOUCHE_TEST_WIRED_PROGRAM";
+
+/// Not a test by itself: the app of the test below, in a process of its own as what it sets is the
+/// process's. No window is opened: the test says when the first image is shown, and does what Rune
+/// does last.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn as_the_app_that_starts_again() {
+    let Some(program) = std::env::var_os(WIRED).map(PathBuf::from) else {
+        return;
+    };
+    let home = TempDir::new().unwrap();
+    let updates = wired(version("0.1.0"), &program, home.path(), home.path()).unwrap();
+    assert_eq!(updates.way(), crate::update::Way::Itself);
+    let lib = program.parent().unwrap().parent().unwrap();
+    let before = lib.join(format!("{OLD}.1"));
+    // Longer than the time between two looks at the first image.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(before.exists(), "removed before the first image");
+    rune::marks::mark("frame.first.presented");
+    until("removal", || !before.exists());
+
+    start_again();
+    assert!(!updates.restart(), "nothing was installed");
+    updates.set_step(Step::Ready(version("0.2.0")));
+    assert!(updates.restart());
+    start_again();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn the_app_forgets_the_version_before_after_its_first_image_and_starts_the_new_one_at_its_end() {
+    let computer = Computer::new(How::Exchange, "0.1.0");
+    let trace = computer.root().join("trace");
+    let script = format!(
+        "#!/bin/sh\necho \"$RUNE_RELAUNCH_AFTER\" >>'{}'\n",
+        trace.display()
+    );
+    fs::write(computer.program(), script).unwrap();
+    allow(&computer.program(), 0o755);
+    let before = computer.path().with_file_name(format!("{OLD}.1"));
+    fs::create_dir(before).unwrap();
+    let app = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "platform::folder::tests::as_the_app_that_starts_again",
+        ])
+        .env(WIRED, computer.program())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let id = app.id();
+    let ran = app.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&ran.stdout);
+    assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    let started = || fs::read_to_string(&trace).unwrap_or_default();
+    until("start", || started().ends_with('\n'));
+    assert_eq!(started(), format!("{id}\n"), "once, after this app");
 }
 
 /// The link of Linux still leads to the version in place, which is what is started.

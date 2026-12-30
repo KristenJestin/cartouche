@@ -18,6 +18,8 @@ pub struct Server {
     pub asked: Arc<Mutex<Vec<String>>>,
     /// Held by a test, no answer leaves.
     pub gate: Arc<Mutex<()>>,
+    /// The time between two pieces of an answer: none by default.
+    pub pause: Arc<Mutex<Duration>>,
 }
 
 impl Server {
@@ -28,6 +30,7 @@ impl Server {
             pages: Arc::default(),
             asked: Arc::default(),
             gate: Arc::default(),
+            pause: Arc::default(),
         };
         let shared = server.clone();
         thread::spawn(move || {
@@ -53,7 +56,15 @@ impl Server {
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(&body);
+                let pause = *shared.pause.lock().unwrap();
+                if pause.is_zero() {
+                    let _ = stream.write_all(&body);
+                    continue;
+                }
+                for piece in body.chunks(4) {
+                    let _ = stream.write_all(piece);
+                    thread::sleep(pause);
+                }
             }
         });
         server

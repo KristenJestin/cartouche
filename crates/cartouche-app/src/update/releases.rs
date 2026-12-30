@@ -66,6 +66,10 @@ pub fn newest(
         .max_by_key(|release| release.version))
 }
 
+/// A server that says nothing for that long has stalled. The whole download has no limit: a slow
+/// connection takes the time it needs.
+pub const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
 /// Follows no address that is not encrypted, unless the list itself is a test's.
 pub fn agent(list: &str) -> Agent {
     #[expect(
@@ -80,6 +84,7 @@ pub fn agent(list: &str) -> Agent {
         .user_agent("Cartouche")
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(SILENCE))
         .build()
         .into()
 }

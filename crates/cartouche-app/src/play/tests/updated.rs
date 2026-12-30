@@ -2,10 +2,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, Sender};
 
+use cartouche_core::Cause;
+use rune::FileHandle;
 use sha2::{Digest, Sha256};
 
+use super::saves::with_many;
 use super::*;
+use crate::saves::SAVES;
+use crate::saves::view::{export_key, go_key};
 use crate::update::{Installer, Place, Step, Updates};
 
 const APK: &[u8] = b"a whole new version, made up";
@@ -96,4 +102,144 @@ fn the_save_of_a_game_is_written_before_the_app_is_replaced() {
     phone.frame();
     assert!(phone.play().is_none(), "a game starts and will be cut");
     assert!(phone.shows("notice"), "it does not say why");
+}
+
+/// A file of another app: emptied as its writing begins, and not written before the test says so.
+/// Without a word from the test, it cannot be.
+struct Elsewhere {
+    begun: Arc<AtomicBool>,
+    answer: Mutex<Receiver<()>>,
+}
+
+impl rune::FileHandleProvider for Elsewhere {
+    fn reader(&self) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        unreachable!("it is only written")
+    }
+
+    fn writer(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+        self.begun.store(true, Ordering::Relaxed);
+        let answer = self.answer.lock().unwrap().recv();
+        answer.map_err(std::io::Error::other)?;
+        Ok(Box::new(std::io::sink()))
+    }
+}
+
+/// The saves of a game that does not run are open, and an update is offered.
+struct Exporting {
+    phone: Phone,
+    updates: Updates,
+    prepared: Arc<AtomicBool>,
+    begun: Arc<AtomicBool>,
+}
+
+impl Exporting {
+    fn new() -> Exporting {
+        let mut phone = with_many(0, PORTRAIT);
+        let prepared = Arc::<AtomicBool>::default();
+        let system = System {
+            saves: phone.folder.path().join("data/saves"),
+            found: Arc::default(),
+            prepared: prepared.clone(),
+        };
+        let updates = offered(&phone, system);
+        let ours = updates.clone();
+        phone.update(move |state, _| state.updates = Some(ours));
+        phone.open_saves(SAVES);
+        Exporting {
+            phone,
+            updates,
+            prepared,
+            begun: Arc::default(),
+        }
+    }
+
+    /// Up to the system's file picker.
+    fn asks(&mut self) {
+        let save = self.phone.entry(Cause::Saved);
+        self.phone.choose(&save);
+        self.phone.press(&export_key(&save.id));
+    }
+
+    fn picks(&mut self) -> Sender<()> {
+        let (answer, waits) = mpsc::channel();
+        let file = Elsewhere {
+            begun: self.begun.clone(),
+            answer: Mutex::new(waits),
+        };
+        let file = FileHandle::from_provider("elsewhere.sav", file);
+        self.phone.pick(Some(file));
+        answer
+    }
+
+    fn installs(&mut self) {
+        let prepared = self.prepared.clone();
+        self.phone
+            .until("the installation", |_| prepared.load(Ordering::Relaxed));
+    }
+}
+
+#[test]
+fn an_export_being_written_holds_the_installation_back_until_it_ends_or_fails() {
+    for (fails, closes) in [(false, false), (true, false), (false, true)] {
+        let mut it = Exporting::new();
+        it.asks();
+        let answer = it.picks();
+        let begun = it.begun.clone();
+        it.phone
+            .until("the writing", |_| begun.load(Ordering::Relaxed));
+        if closes {
+            it.phone.back();
+            assert!(it.phone.screen.state.saves.is_none());
+        }
+        it.updates.install();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!it.prepared.load(Ordering::Relaxed), "during the export");
+        if fails {
+            drop(answer);
+            it.phone.until_said("the file may be incomplete");
+        } else {
+            answer.send(()).unwrap();
+        }
+        it.installs();
+    }
+}
+
+#[test]
+fn an_export_the_player_gives_up_does_not_hold_the_installation_back() {
+    let mut it = Exporting::new();
+    it.asks();
+    it.phone.pick(None);
+    it.updates.install();
+    it.installs();
+}
+
+#[test]
+fn an_export_asked_while_the_system_installs_does_not_touch_the_file() {
+    let mut it = Exporting::new();
+    it.asks();
+    it.updates.install();
+    it.installs();
+    let answer = it.picks();
+    drop(answer);
+    it.phone.until_said("The save was not exported.");
+    assert!(!it.begun.load(Ordering::Relaxed), "the file is emptied");
+}
+
+#[test]
+fn going_back_from_the_list_while_the_system_installs_leaves_the_list_usable() {
+    let mut it = Exporting::new();
+    it.updates.install();
+    it.installs();
+    let save = it.phone.entry(Cause::Saved);
+    it.phone.go_back_to(&save);
+    it.phone.settle();
+    assert!(it.phone.play().is_none(), "a game starts and will be cut");
+    let notice = it.phone.screen.state.notice.clone();
+    assert_eq!(notice, Some(strings::UPDATE_FIRST.into()));
+    assert!(it.phone.shows(&go_key(&save.id)), "the list is gone");
+
+    // The player refused the update: the same button goes there.
+    it.updates.not_installed(false);
+    it.phone.press(&go_key(&save.id));
+    it.phone.runs();
 }

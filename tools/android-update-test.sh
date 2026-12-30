@@ -5,6 +5,8 @@
 # Android 12 on, with it once before; a notification opens it, and the files of the app are still there.
 #   tools/android-update-test.sh <old APK> <new APK> <emulator (AVD)>
 # NOTIFICATIONS=no refuses them (Android 13 and later): all the rest must be the same.
+# REOPEN=yes ends otherwise: the app is killed once Android installs the new version, and opened again
+# at once. It must say that the installation goes on, which the last line tells.
 # The APKs come from tools/android-build.sh with two CARTOUCHE_VERSION, signed with the same key:
 # those of target/apk, which run on an x86_64 emulator, not those of target/apk/phone.
 # The emulator needs an image where `adb root` works ("google_apis", not "google_play"); it is
@@ -80,11 +82,24 @@ sessions() {
 }
 no_session() { [ "$(sessions)" = 0 ]; }
 one_session() { [ "$(sessions)" = 1 ]; }
-# The windows of Android's that the app opened so far.
-windows() { adb logcat -d -s ActivityTaskManager | grep -c "START.*CONFIRM_INSTALL.*from uid $uid" || true; }
+# The windows of Android's that the app opened so far. Android 9 has other names for both.
+windows() {
+  adb logcat -d -s ActivityTaskManager ActivityManager |
+    grep -cE "START.*CONFIRM_(INSTALL|PERMISSIONS).*from uid $uid" || true
+}
 notified() { adb shell dumpsys notification --noredact | grep -q "NotificationRecord.*pkg=$app"; }
 in_front() { adb shell dumpsys activity activities | grep -E "ResumedActivity" | grep -q "$app"; }
 offered() { shows Install; }
+ended() { updated || offered; }
+# Waits on the emulator itself for the installation to begin: it lasts a second or two.
+reopen() {
+  adb shell "for each in \$(seq 2000); do
+    if dumpsys package installs | sed -n '/^ *Active install sessions/,/^ *Historical/p' |
+      grep -qE 'mProgress=(0[.](8[5-9]|9)|1)'; then
+      am force-stop $app; am start -n $app/.CartoucheActivity; echo reopened; exit
+    fi
+  done" >"$out/reopen.log" 2>&1
+}
 
 version=$(badge "$new" versionName)
 cp "$new" "$out/www/new.apk"
@@ -154,6 +169,12 @@ until_true "the update the player left is not offered again" offered
 
 # From here on Android knows the app: the ordinary update.
 before=$(windows)
+if [ "${REOPEN:-no}" = yes ]; then
+  # What was said before is not about this installation.
+  adb logcat -c
+  reopen &
+  reopening=$!
+fi
 until_true "the app does not install again" tap Install
 if [ "$sdk" -lt 31 ]; then
   until_true "Android does not ask to confirm" tap Cancel
@@ -162,6 +183,21 @@ if [ "$sdk" -lt 31 ]; then
   before=$(windows)
   until_true "the update refused is not offered again" tap Install
   until_true "Android does not ask to confirm" tap "Update|Install"
+fi
+if [ "${REOPEN:-no}" = yes ]; then
+  wait "$reopening" || true
+  grep -q reopened "$out/reopen.log" || die "Android was never seen installing"
+  until_true "the installation neither ends nor is offered again" ended
+  [ "$(adb shell cat $files/saves/made-up.save)" = 'a position, made up' ] || die "the save is gone"
+  start
+  until_true "the app does not open after the installation" in_front
+  adb logcat -d >"$out/logcat.txt"
+  if grep -q "an installation of an earlier launch goes on" "$out/logcat.txt"; then
+    echo "Android API $sdk: the app opened again knew of the installation ($out)"
+  else
+    echo "Android API $sdk: NOT SEEN, the installation ended before the app was open: try again ($out)"
+  fi
+  exit
 fi
 until_true "the new version is not installed" updated
 if [ "$sdk" -lt 31 ]; then expected=1; else expected=0; fi

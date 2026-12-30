@@ -151,6 +151,15 @@ object Updates {
         }
     }
 
+    /**
+     * Called by the library at launch, after `clear`, then until it is false: whether Android goes on
+     * with what an earlier launch gave it. It does not let go of a session once it installs it. One
+     * that was never handed over, or whose screen has no answer yet, is below that progress, and one
+     * just abandoned may be listed a moment more.
+     */
+    @JvmStatic
+    fun isInstalling() = context.packageManager.packageInstaller.mySessions.any { it.progress > ACCEPTED }
+
     /** Released once the player answered about the notifications. */
     @Volatile private var answer: CountDownLatch? = null
 

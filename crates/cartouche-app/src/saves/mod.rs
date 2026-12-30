@@ -498,7 +498,8 @@ impl State {
         tx.pick_save_file(
             options,
             move |s: &mut State, picked: FileHandleResult, tx| {
-                let export = |file| Job::Export(id, file);
+                let updates = s.updates.clone();
+                let export = |file| Job::Export(id, file, updates);
                 s.with_file(&asker, picked, Doing::Exporting, export, tx);
             },
         );

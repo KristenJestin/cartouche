@@ -2024,20 +2024,23 @@ fn the_state_kept_for_a_kill_gives_way_to_the_moment_kept_on_leaving() {
     assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
 }
 
-/// A disk with no room for anything, the note beside the save included, until the state kept for a
-/// kill gives way.
-struct FullUntilItGivesWay {
+/// A disk with no room for the note beside the save until something else is written, nor for
+/// anything, if it `is_full`, until the state kept for a kill gives way.
+struct NoRoomForTheNote {
+    is_full: bool,
     state: PathBuf,
     /// A folder in the way of the note, which the game's own disk writes.
     no_note: PathBuf,
 }
 
-impl Disk for FullUntilItGivesWay {
+impl Disk for NoRoomForTheNote {
     fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         if self.state.exists() {
-            // The state gives way right after this, and the note then fits too.
+            // Refused, the state gives way right after this. The note then fits too.
             let _ = std::fs::remove_dir(&self.no_note);
-            return Err(io::ErrorKind::StorageFull.into());
+            if self.is_full {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
         }
         RealDisk.write(path, bytes)
     }
@@ -2049,8 +2052,8 @@ impl Disk for FullUntilItGivesWay {
     }
 }
 
-#[test]
-fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_start() {
+/// The note is refused once, then the program is killed before the save is finished.
+fn is_finished_without_a_first_note(is_full: bool) {
     let _one = one_at_a_time();
     let folder = tempfile::tempdir().unwrap();
     let device = Device::new(folder.path());
@@ -2058,7 +2061,8 @@ fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_s
     let state = device.saves().join("game.sav.unsettled-state");
     let no_note = device.saves().join("game.sav.unsettled-in.part");
     std::fs::create_dir_all(&no_note).unwrap();
-    let disk = Box::new(FullUntilItGivesWay {
+    let disk = Box::new(NoRoomForTheNote {
+        is_full,
         state: state.clone(),
         no_note: no_note.clone(),
     });
@@ -2066,7 +2070,7 @@ fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_s
     let session = device.start(&timeline, None).unwrap();
     until("the state is kept", || state.exists());
     session.leave().unwrap();
-    assert!(!no_note.exists(), "the disk refused the moment once");
+    assert!(!no_note.exists(), "the moment was written after the note");
     let made = device.game_save();
     // As if the program had been killed before the save was finished.
     std::fs::write(device.saves().join("game.sav"), save(1)).unwrap();
@@ -2075,4 +2079,14 @@ fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_s
     let session = device.start(&timeline, Some(&left)).unwrap();
     until("the save is finished", || device.game_save() == made);
     session.leave().unwrap();
+}
+
+#[test]
+fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_start() {
+    is_finished_without_a_first_note(true);
+}
+
+#[test]
+fn a_save_whose_note_alone_was_refused_once_is_finished_at_the_next_start() {
+    is_finished_without_a_first_note(false);
 }

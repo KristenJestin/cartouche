@@ -271,7 +271,9 @@ impl<O: Output> Engine<O> {
         if !self.keeper.is_worth_running_on() {
             return Ok(false);
         }
-        let left = self.core.state()?;
+        // This also writes the note beside the save again: the disk may have refused it with the state
+        // the player was given, which is of this very moment.
+        let left = self.state()?;
         self.keeper.runs_on();
         let mut ran = Duration::ZERO;
         let mut done = Ok(());

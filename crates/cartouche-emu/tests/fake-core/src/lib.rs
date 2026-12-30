@@ -16,7 +16,7 @@
 //! - `state=without-save`: a state leaves the save memory alone, as mGBA's does until the game
 //!   writes, when `Core::load_state` finds no save in it;
 //! - `chip=hidden`: the states of a `.nds` do not show the save chip, as those of melonDS do;
-//! - `load=refuse`: no state loads; `state=refuse`: none is made;
+//! - `load=refuse`: no state loads; `load=slow`: one takes a while; `state=refuse`: none is made;
 //! - `pitch=N`: how many bytes the picture says its rows are apart;
 //! - `ask=a,b`: options to ask the frontend for;
 //! - `refuse`: the game is not accepted; `refuse=N`: from the Nth time it is loaded, by `log.txt`.
@@ -54,6 +54,7 @@ struct Fake {
     /// Whether states look like melonDS's: see [`Fake::layout`].
     is_nds: bool,
     refuses_states: bool,
+    loads_slowly: bool,
     makes_states: bool,
     ds: bool,
     wide: bool,
@@ -179,6 +180,7 @@ pub extern "C" fn retro_set_environment(environment: Environment) {
         chip_is_hidden: false,
         is_nds: false,
         refuses_states: false,
+        loads_slowly: false,
         makes_states: true,
         ds: false,
         wide: false,
@@ -249,6 +251,7 @@ pub unsafe extern "C" fn retro_load_game(info: *const GameInfo) -> bool {
                     }
                 }
                 ("chip", _) => fake.chip_is_hidden = true,
+                ("load", "slow") => fake.loads_slowly = true,
                 ("load", _) => fake.refuses_states = true,
                 ("screen", screen) => fake.ds = screen == "ds",
                 ("format", format) => {
@@ -434,6 +437,9 @@ pub unsafe extern "C" fn retro_serialize(data: *mut u8, size: usize) -> bool {
 pub unsafe extern "C" fn retro_unserialize(data: *const u8, size: usize) -> bool {
     with(|fake| {
         let data = unsafe { std::slice::from_raw_parts(data, size) };
+        if fake.loads_slowly {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
         fake.know_the_size();
         let (frame, save, length) = fake.layout();
         if fake.refuses_states || size != length {

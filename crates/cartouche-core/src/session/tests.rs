@@ -106,6 +106,17 @@ impl Device {
     fn log(&self) -> String {
         std::fs::read_to_string(self.folder.join("emulators/files/log.txt")).unwrap()
     }
+
+    /// What the game did first since it was last started: went back to a moment, or was late for a
+    /// frame. The log goes on while the game plays, so its end says nothing of the start.
+    fn first_move(&self) -> Option<String> {
+        let log = self.log();
+        let (_, started) = log.rsplit_once("load ").unwrap();
+        let mut moves = started
+            .lines()
+            .filter(|l| l.starts_with("back to ") || l.starts_with("frame "));
+        moves.next().map(str::to_owned)
+    }
 }
 
 fn save(n: u8) -> Vec<u8> {
@@ -368,13 +379,49 @@ fn a_game_starts_from_the_entry_it_is_given() {
     let place = entries(&timeline)[0].id.clone();
     let frame = moment(&timeline, &place).0;
     let session = device.start(&timeline, Some(&place)).unwrap();
-    assert!(device.log().ends_with(&format!("back to frame {frame}\n")));
+    assert_eq!(device.first_move(), Some(format!("back to frame {frame}")));
     session.leave().unwrap();
     // The save that was replaced is still in the list.
     let mut saves = entries(&timeline)
         .into_iter()
         .filter(|e| e.kind == Kind::Save);
     assert!(saves.any(|e| timeline.export(&e.id).unwrap() == save(2)));
+}
+
+/// An output that takes longer than a frame: the game is always late.
+struct Late;
+
+impl Output for Late {
+    fn frame(&mut self, _: Vec<Picture>) {}
+    fn sound(&mut self, _: &[i16], _: f64) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fn saved(&mut self, _: &[u8]) {}
+    fn kept(&mut self, _: &Path) {}
+    fn save_failed(&mut self, _: &io::Error) {}
+}
+
+#[test]
+fn a_start_returns_once_the_game_is_back_at_its_moment_however_slow_that_is() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nscreen=ds\nload=slow");
+    let timeline = device.open();
+    let session = device.start(&timeline, None).unwrap();
+    device.play();
+    let place = session.snapshot().unwrap();
+    session.leave().unwrap();
+    let back = format!("back to frame {}", moment(&timeline, &place).0);
+    let session = Session::start(&timeline, device.place(), Some(&place), Late, |_| {}).unwrap();
+    assert_eq!(device.first_move(), Some(back.clone()));
+    // The game plays on from there, and says more when it is late.
+    until("the game is late", || {
+        let log = device.log();
+        log.rsplit_once("back to").unwrap().1.contains("not drawn")
+    });
+    assert_eq!(device.first_move(), Some(back));
+    session.leave().unwrap();
 }
 
 /// A disk that writes nothing until it may, or that has no space.

@@ -11,7 +11,7 @@ use rune::{AudioOutput, AudioOutputSpec, AudioOutputState, AudioRenderInfo, Samp
 use super::folder::{self, Folder};
 use crate::play::sound::{Pipe, Speaker, Speakers};
 use crate::strings;
-use crate::update::{Installer, Place, RELEASES, Updates, Way};
+use crate::update::{Installer, Place, RELEASES, Updates, Version, Way};
 
 /// A computer is played with its keyboard.
 pub(crate) const HAS_TOUCH: bool = false;
@@ -53,8 +53,19 @@ const ARCHIVE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x8
 /// or that has none for its system. Nothing the player can set moves the address of the releases.
 pub(crate) fn updates(data: &Path, cache: &Path) -> Option<Updates> {
     let installed = option_env!("CARTOUCHE_VERSION")?.parse().ok()?;
+    wired(installed, &program().path, data, cache)
+}
+
+/// The updates of this program, and what it does of them at its start and at its end. Apart from
+/// `updates`, as a test is not a published version.
+pub(super) fn wired(
+    installed: Version,
+    program: &Path,
+    data: &Path,
+    cache: &Path,
+) -> Option<Updates> {
     let suffix = ARCHIVE?;
-    let folder = Folder::of(&program().path).map(Arc::new);
+    let folder = Folder::of(program).map(Arc::new);
     if let Some(folder) = folder.clone() {
         thread::spawn(move || forget_the_version_before(&folder));
     }
@@ -132,7 +143,7 @@ static START_AGAIN: OnceLock<PathBuf> = OnceLock::new();
 
 /// The last thing this program does, once its saves are written. Not Rune's own `relaunch`: on
 /// Linux it would start this same program again, where the update moved it.
-fn start_again() {
+pub(super) fn start_again() {
     if let Some(program) = START_AGAIN.get()
         && let Err(error) = start(program)
     {

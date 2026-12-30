@@ -151,7 +151,23 @@ impl Folder {
     /// The emulators of the version that runs, once it is no longer in its place.
     pub fn emulators(&self) -> Option<PathBuf> {
         let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(moved.as_ref()?.join(CORES))
+        #[cfg(target_os = "linux")]
+        let moved = moved.clone().or_else(|| self.moved_by_another_copy());
+        #[cfg(not(target_os = "linux"))]
+        let moved = moved.clone();
+        Some(moved?.join(CORES))
+    }
+
+    /// Where the folder of the version that runs is, once another copy of the app, or `install.sh`,
+    /// has put another in its place.
+    #[cfg(target_os = "linux")]
+    fn moved_by_another_copy(&self) -> Option<PathBuf> {
+        if self.identity.is_none() || identity(&self.path) == self.identity {
+            return None;
+        }
+        let lib = self.path.parent()?;
+        let mut beside = names_in(lib).ok()?.into_iter().map(|name| lib.join(name));
+        beside.find(|path| identity(path) == self.identity)
     }
 
     /// Unpacks the archive beside the program, and checks that nothing is missing.
@@ -168,9 +184,7 @@ impl Folder {
                 self.path.with_file_name(format!("{NEW}.{number:06}"))
             }
             How::EachEntry => {
-                if is_half_swapped(&self.path) {
-                    put_back(&self.path)?;
-                }
+                self.make_way()?;
                 self.path.join(NEW)
             }
         };
@@ -203,7 +217,10 @@ impl Folder {
                 Ok(())
             }
             Err(error) => {
-                let _ = remove(&new);
+                // It says that the swap is still to undo, when that failed too.
+                if !is_half_swapped(&self.path) {
+                    let _ = remove(&new);
+                }
                 Err(error)
             }
         }
@@ -228,10 +245,17 @@ impl Folder {
         Ok(if is_moved { old } else { new.to_owned() })
     }
 
-    fn swap_each(&self, new: &Path) -> io::Result<PathBuf> {
+    /// Nothing is left of the version before when a new one is unpacked: `is_half_swapped` would
+    /// take the two for a swap that did not reach its end.
+    fn make_way(&self) -> io::Result<()> {
         if !forget(&self.path)? {
             return Err(io::Error::other("the version before still runs"));
         }
+        Ok(())
+    }
+
+    fn swap_each(&self, new: &Path) -> io::Result<PathBuf> {
+        self.make_way()?;
         let old = self.path.join(OLD);
         let swapped = self.move_each(new, &old);
         if swapped.is_err() {
@@ -287,11 +311,12 @@ impl Folder {
                 is_done
             }
             How::EachEntry => {
+                let is_done = forget(&self.path).unwrap_or(false);
                 let new = self.path.join(NEW);
-                if is_stale(&new) {
+                if is_stale(&new) && !is_half_swapped(&self.path) {
                     let _ = remove(&new);
                 }
-                forget(&self.path).unwrap_or(false)
+                is_done
             }
         }
     }
@@ -325,15 +350,26 @@ pub(crate) fn settle(program: &Path) -> Program {
     }
 }
 
-/// Whether a swap did not reach its end (Windows): the program is the last to move, and the last
-/// removed.
+/// Whether a swap did not reach its end (Windows). The program is the last to move and the last
+/// removed: that of the version before is not there yet, and the new one still waits. Without the
+/// second, the player may have deleted the first by hand, and the version in place is the new one,
+/// unless it is not whole.
 fn is_half_swapped(folder: &Path) -> bool {
-    folder.join(OLD).is_dir() && !folder.join(old_program_name()).exists()
+    let waits = folder.join(NEW).join(program_name());
+    folder.join(OLD).is_dir()
+        && !folder.join(old_program_name()).exists()
+        && (waits.exists() || check(folder).is_err())
 }
 
 /// Undoes a swap that did not reach its end. It may itself be stopped anywhere, and done again.
 fn put_back(folder: &Path) -> io::Result<()> {
     let (place, old_program) = (folder.join(program_name()), folder.join(old_program_name()));
+    // Stopped from here on, it is to be done again: this is what says so, whatever became of the
+    // new program.
+    let waits = folder.join(NEW).join(program_name());
+    if !waits.exists() {
+        let _ = fs::create_dir_all(&waits);
+    }
     // First: from here on a program is in place.
     if !place.exists() && old_program.exists() {
         rename(&old_program, &place)?;
@@ -359,7 +395,7 @@ fn forget(folder: &Path) -> io::Result<bool> {
         put_back(folder)?;
         return Ok(true);
     }
-    // In this order: its emulators without its program are a swap that did not reach its end.
+    // In this order: its emulators without its program may be taken for a swap to undo.
     remove(&folder.join(OLD))?;
     remove(&old_program)?;
     Ok(true)

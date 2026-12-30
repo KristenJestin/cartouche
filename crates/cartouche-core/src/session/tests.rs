@@ -1872,26 +1872,51 @@ fn a_part_of_a_save_finished_before_a_reset_or_going_back_is_not_kept_nor_played
 }
 
 #[test]
-fn a_finished_save_the_disk_refuses_before_a_reset_or_going_back_stays_unfinished() {
+fn a_finished_save_the_disk_refuses_before_a_reset_or_going_back_is_said_and_the_game_stays() {
     let _one = one_at_a_time();
     for going in GOINGS {
-        let game = Saving::new("write=held");
-        // A folder in the way of the finished save, and of nothing else.
-        let in_the_way = game.device.saves().join("game.sav.part");
-        std::fs::create_dir(&in_the_way).unwrap();
-        let done = game.go(going);
-        let since = game.since();
-        let (_, memory) = moment(&game.timeline, &since[0].id);
-        // To go back to a save, the disk is asked for the same file.
-        assert_eq!(done.is_err(), going == Going::ToSave, "{going:?}");
-        assert_eq!(
-            game.causes(),
-            [kept_before(going), Cause::Unfinished],
-            "{going:?}"
-        );
-        assert_eq!(game.timeline.export(&since[1].id).unwrap(), memory);
-        assert_eq!(game.device.game_save(), save(2), "{going:?}");
-        game.device.play();
+        for is_asked_again in [false, true] {
+            let game = Saving::new("write=held");
+            let made = game.memory();
+            // A folder in the way of the finished save, and of nothing else.
+            let in_the_way = game.device.saves().join("game.sav.part");
+            std::fs::create_dir(&in_the_way).unwrap();
+            assert!(matches!(game.go(going), Err(Error::Disk(_))), "{going:?}");
+            // The moment is kept, and nothing is said to be saved.
+            assert_eq!(game.causes(), [kept_before(going)], "{going:?}");
+            let (frame, memory) = moment(&game.timeline, &game.since()[0].id);
+            assert_eq!(memory, made);
+            assert_eq!(game.device.game_save(), save(2), "{going:?}");
+            // The game goes on from there, with its save.
+            game.device.play();
+            let state = game.session.with_player(Player::state).unwrap().data;
+            let now = u32::from_le_bytes(state[FRAME].try_into().unwrap());
+            assert!(now > frame, "{going:?}");
+            assert_eq!(state[MEMORY], made, "{going:?}");
+            if is_asked_again {
+                std::fs::remove_dir(&in_the_way).unwrap();
+                game.go(going).unwrap();
+                let since = game.since();
+                let kept = kept_before(going);
+                assert_eq!(game.causes(), [kept, kept, Cause::Saved], "{going:?}");
+                assert_eq!(game.timeline.export(&since[2].id).unwrap(), made);
+                continue;
+            }
+            // Left while the disk still refuses, it is said again and nothing is lost.
+            let Saving {
+                device,
+                session,
+                timeline,
+                ..
+            } = game;
+            assert!(matches!(session.leave(), Err(Error::Disk(_))), "{going:?}");
+            assert_eq!(left(&timeline).1, made);
+            assert_eq!(device.game_save(), save(2), "{going:?}");
+            let list = entries(&timeline);
+            let last = list.iter().find(|e| e.kind == Kind::Save).unwrap();
+            assert_eq!(last.cause, Cause::Unfinished);
+            assert_eq!(timeline.export(&last.id).unwrap(), made);
+        }
     }
 }
 
@@ -1997,4 +2022,57 @@ fn the_state_kept_for_a_kill_gives_way_to_the_moment_kept_on_leaving() {
     until("the state is kept", || state.exists());
     session.leave().unwrap();
     assert_eq!(causes(&timeline), [Cause::Saved, Cause::Leaving]);
+}
+
+/// A disk with no room for anything, the note beside the save included, until the state kept for a
+/// kill gives way.
+struct FullUntilItGivesWay {
+    state: PathBuf,
+    /// A folder in the way of the note, which the game's own disk writes.
+    no_note: PathBuf,
+}
+
+impl Disk for FullUntilItGivesWay {
+    fn write(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if self.state.exists() {
+            // The state gives way right after this, and the note then fits too.
+            let _ = std::fs::remove_dir(&self.no_note);
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        RealDisk.write(path, bytes)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        RealDisk.rename(from, to)
+    }
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        RealDisk.remove(path)
+    }
+}
+
+#[test]
+fn a_save_whose_note_only_fits_once_the_state_gave_way_is_finished_at_the_next_start() {
+    let _one = one_at_a_time();
+    let folder = tempfile::tempdir().unwrap();
+    let device = Device::new(folder.path());
+    device.game("save=512\nwrite=2-3\nscreen=ds");
+    let state = device.saves().join("game.sav.unsettled-state");
+    let no_note = device.saves().join("game.sav.unsettled-in.part");
+    std::fs::create_dir_all(&no_note).unwrap();
+    let disk = Box::new(FullUntilItGivesWay {
+        state: state.clone(),
+        no_note: no_note.clone(),
+    });
+    let timeline = Timeline::open_on(&device.saves(), System::Ds, disk).unwrap();
+    let session = device.start(&timeline, None).unwrap();
+    until("the state is kept", || state.exists());
+    session.leave().unwrap();
+    assert!(!no_note.exists(), "the disk refused the moment once");
+    let made = device.game_save();
+    // As if the program had been killed before the save was finished.
+    std::fs::write(device.saves().join("game.sav"), save(1)).unwrap();
+    std::fs::write(device.saves().join("game.sav.unsettled"), &made).unwrap();
+    let left = timeline.newest_left().unwrap();
+    let session = device.start(&timeline, Some(&left)).unwrap();
+    until("the save is finished", || device.game_save() == made);
+    session.leave().unwrap();
 }

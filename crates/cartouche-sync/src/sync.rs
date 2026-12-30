@@ -452,11 +452,15 @@ impl Sync {
     }
 
     /// Whether it is still to be sent: what this device made, or what goes back to the server that
-    /// had it. `there` is what [`there_now`] says.
+    /// had it, as long as nothing newer came there. `there` is what [`there_now`] says.
     fn waits(&self, entry: &Entry, state: &State, there: &HashSet<&str>) -> bool {
         let id = save_id(&entry.id);
-        let goes_back =
-            || entry.from.is_some() && state.again.contains(&id) && !there.contains(&*entry.sha256);
+        let goes_back = || {
+            entry.from.is_some()
+                && state.again.contains(&id)
+                && !there.contains(&*entry.sha256)
+                && !has_newer(state, entry)
+        };
         !state.sent.contains(&id) && (self.leaves(entry) || goes_back())
     }
 }
@@ -612,12 +616,17 @@ impl Run<'_> {
             }
             // The same on every device, and each time.
             let id = id_of(&entry.id.to_string(), entry.time);
-            timeline.receive(Received {
+            let whole = Received {
                 id: id.clone(),
                 from,
                 time: entry.time,
                 save,
-            })?;
+            };
+            // Without space for it, the next run tries again: the others, and what is to be sent, do
+            // not wait for it.
+            if timeline.receive(whole).is_err() {
+                continue;
+            }
             done.received += usize::from(find(&id).is_none());
             self.change(|state| {
                 if let Some(there) = state.there.get_mut(&key) {
@@ -630,27 +639,36 @@ impl Run<'_> {
     }
 
     /// The server lost the save the game starts from: it leaves again, once. The older ones do not:
-    /// the player may have removed them.
+    /// the player may have removed them. Nor does one that came from there, once a newer one is
+    /// there: every device that has it would bring it back.
     fn send_back(&mut self) -> Result<(), Error> {
         let current = self.sync.timeline.current_save()?;
         let entries = self.sync.entries();
         let find = |id: &EntryId| entries.iter().find(|entry| entry.id == *id);
-        let Some(current) = current.as_ref().and_then(find) else {
-            return Ok(());
-        };
-        let same = || {
-            let entries = entries.iter().rev();
-            entries.filter(|entry| entry.sha256 == current.sha256)
-        };
-        let ours = same().find(|entry| self.sync.leaves(entry));
-        let is_answered = self.sync.is_answered();
+        let current = current.as_ref().and_then(find);
+        let sync = self.sync;
         self.change(|state| {
+            // Those that came from there and have not left yet are chosen again each time: the player
+            // may have gone on since.
+            for entry in entries.iter().filter(|entry| entry.from.is_some()) {
+                let id = save_id(&entry.id);
+                if !state.sent.contains(&id) {
+                    state.again.remove(&id);
+                }
+            }
+            let Some(current) = current else {
+                return;
+            };
+            let same = || {
+                let entries = entries.iter().rev();
+                entries.filter(|entry| entry.sha256 == current.sha256)
+            };
             // One that is still to be read may be an older copy of it.
             let is_all_read = can_be_read(state).all(|there| holder(there).is_some());
             if !is_all_read || there_now(state, &entries).contains(&*current.sha256) {
                 return;
             }
-            if let Some(entry) = ours {
+            if let Some(entry) = same().find(|entry| sync.leaves(entry)) {
                 let id = save_id(&entry.id);
                 if state.sent.contains(&id) && state.again.insert(id) {
                     state.sent.remove(&id);
@@ -658,7 +676,10 @@ impl Run<'_> {
                 return;
             }
             let mut ids = same().map(|entry| save_id(&entry.id));
-            if !is_answered || ids.clone().any(|id| state.again.contains(&id)) {
+            if !sync.is_answered()
+                || has_newer(state, current)
+                || ids.clone().any(|id| state.again.contains(&id))
+            {
                 return;
             }
             // Never one of another server, or of another player there.
@@ -917,6 +938,11 @@ fn can_be_read(state: &State) -> impl Iterator<Item = &There> {
     };
     let listed = state.there.values().filter(|there| there.listed);
     listed.filter(can_be)
+}
+
+/// Whether the server has a save that is later than this entry, and that can be read.
+fn has_newer(state: &State, entry: &Entry) -> bool {
+    can_be_read(state).any(|there| there.made > seconds(entry.time))
 }
 
 /// The entry that holds a save of the server.

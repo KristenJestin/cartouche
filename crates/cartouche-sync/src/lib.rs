@@ -40,8 +40,10 @@
 //! everything is looked at again, and the ids find what is already here or there.
 //!
 //! **What the server no longer has** is not sent again: the player may have removed it. Except the
-//! save the game starts from, once, whether it was made here or came from that same server. All that
-//! is there is read first: an older copy of the same bytes is enough. [`Status::only_here`] counts
+//! save the game starts from, once, whether it was made here or came from that same server; in that
+//! last case only when the server has nothing newer, or every device that has it would bring back a
+//! save removed on purpose. All that is there is read first: an older copy of the same bytes is
+//! enough. [`Status::only_here`] counts
 //! all that will not leave.
 //!
 //! **What comes** is the newest first, to be offered at once, then the others from the oldest.

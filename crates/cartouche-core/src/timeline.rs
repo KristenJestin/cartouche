@@ -368,6 +368,12 @@ const GBA_CLOCK: usize = 16;
 const DSV_MARK: &[u8] = b"|-DESMUME SAVE-|";
 const DSV_FOOTER: usize = 122;
 
+/// The save in a `.dsv`. `None` when it is not one.
+pub fn save_in_dsv(file: &[u8]) -> Option<&[u8]> {
+    let save = file.len().checked_sub(DSV_FOOTER)?;
+    file.ends_with(DSV_MARK).then_some(&file[..save])
+}
+
 impl Timeline {
     /// Opens the timeline kept in `folder`, which is made if needed. One folder for one game.
     ///
@@ -540,11 +546,9 @@ impl Timeline {
             };
             (rest.is_empty() || is_padding(0xFF) || is_padding(0)).then_some(save)
         };
-        let without = |len: usize| Some(&file[..file.len().checked_sub(len)?]);
         let footer = match self.0.system {
-            System::Gba => without(GBA_CLOCK),
-            System::Ds if file.ends_with(DSV_MARK) => without(DSV_FOOTER),
-            System::Ds => None,
+            System::Gba => file.len().checked_sub(GBA_CLOCK).map(|len| &file[..len]),
+            System::Ds => save_in_dsv(file),
         };
         if let Some(save) = fits(file).or_else(|| fits(footer?)) {
             return Ok(save);

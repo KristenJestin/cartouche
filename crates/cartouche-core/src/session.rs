@@ -475,7 +475,7 @@ impl Session {
 
     /// Takes the player elsewhere with `go`, which is given the present moment. That moment is kept
     /// first, then a save made just before is finished, as when leaving: it may take a second. If the
-    /// moment cannot be kept, nothing happens.
+    /// disk refuses either, the game stays where it is: it still has the save, and tries again.
     fn go_elsewhere(
         &self,
         present: &mut Present,
@@ -495,9 +495,12 @@ impl Session {
                 Ok(false) => {}
                 // The save is newer in the list than where the player was left. Should they stay
                 // after all, leaving says it again.
-                _ => present.left_at = None,
+                finished => {
+                    present.left_at = None;
+                    finished?;
+                }
             }
-            // A save that is still not whole, or that the disk refused, is put aside as such.
+            // A save that is still not whole is put aside as such.
             present.line = new_line();
             go(state)?;
             present.left_at = None;
@@ -526,7 +529,8 @@ impl Session {
     }
 
     /// Restarts the console, once the present moment is kept and a save made just before is
-    /// finished, which may take a second. If the moment cannot be kept, nothing happens.
+    /// finished, which may take a second. If the disk refuses either, the game goes on from where it
+    /// was, and the error says why.
     pub fn reset(&self) -> Result<(), Error> {
         let mut turn = self.turn()?;
         self.go_elsewhere(&mut turn, Cause::BeforeReset, |present| {
@@ -648,7 +652,7 @@ impl Session {
     fn keep(&self, present: &mut Present, cause: Cause) -> Result<State, Error> {
         // Before the state: should the game move in between, the moment is kept again next time.
         let moves = self.live.moves.load(Ordering::Acquire);
-        let state = self.with_player(Player::state)?;
+        let mut state = self.with_player(Player::state)?;
         let is_leaving = cause == Cause::Leaving;
         let is_there = if is_leaving {
             present.left_at == Some(moves)
@@ -656,12 +660,16 @@ impl Session {
             present.kept_at == moves
         };
         if !is_there {
-            let write = || self.write_snapshot(cause, &state, &present.line);
-            // As for a save: the state kept for a kill may take just the space that is missing.
-            write().or_else(|e| match self.with_player(Player::give_way) {
-                Ok(true) => write(),
-                _ => Err(e),
-            })?;
+            if let Err(e) = self.write_snapshot(cause, &state, &present.line) {
+                // As for a save: the state kept for a kill may take just the space that is missing.
+                if !matches!(self.with_player(Player::give_way), Ok(true)) {
+                    return Err(e);
+                }
+                // Taken again: that also writes the note beside the save, which may not have fitted
+                // either, and without which a start from here does not finish the save.
+                state = self.with_player(Player::state)?;
+                self.write_snapshot(cause, &state, &present.line)?;
+            }
             present.kept_at = moves;
             if is_leaving {
                 present.left_at = Some(moves);

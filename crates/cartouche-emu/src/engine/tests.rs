@@ -1092,6 +1092,102 @@ fn a_save_cut_by_a_kill_after_a_pause_in_the_silence_is_finished_too() {
     assert_eq!(device.unsettled(), None);
 }
 
+/// A game cut in the first silence of [`FOUR_PARTS`], whose finished save the disk refused: only the
+/// copy beside is whole. `in_the_way` is what the disk refuses.
+fn refused_in_a_silence(device: &mut Device, in_the_way: &Path) -> (Setup, Running) {
+    device.has_save(&parts(0));
+    let setup = device.game("a.nds", FOUR_PARTS);
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, SILENCES[0]);
+    game.engine.flush(device.now).unwrap();
+    std::fs::create_dir(in_the_way).unwrap();
+    let refused = game.engine.finish_save(device.now, LONG);
+    assert!(matches!(refused, Err(Error::Save(_))));
+    assert_eq!(game.engine.core.save_memory().unwrap(), parts(1));
+    assert_eq!(device.unsettled(), Some(parts(4)));
+    (setup, game)
+}
+
+#[test]
+fn a_cut_save_the_disk_refused_to_finish_is_whole_after_a_kill() {
+    // At once, while the game writes the second part, before and after that one is copied, in the
+    // next silence, and once all is written.
+    for frames in [0, 5, 40, 167, 317, 567] {
+        let mut device = Device::new();
+        let in_the_way = device.path("saves/game.sav.part");
+        let (setup, mut game) = refused_in_a_silence(&mut device, &in_the_way);
+        device.play(&mut game, frames);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        device.kill(game);
+        assert_eq!(device.save(), Some(parts(0)));
+        let mut game = device.start(setup);
+        let memory = game.engine.core.save_memory().unwrap();
+        assert_eq!(memory, parts(4), "killed after {frames} frames");
+    }
+}
+
+#[test]
+fn a_finished_save_the_disk_refused_is_not_replaced_by_the_part_the_game_still_has() {
+    let mut device = Device::new();
+    let in_the_way = device.path("saves/game.sav.part");
+    let (_, mut game) = refused_in_a_silence(&mut device, &in_the_way);
+    game.engine.flush(device.now).unwrap();
+    assert_eq!(device.unsettled(), Some(parts(4)));
+    drop(game);
+    assert_eq!(device.unsettled(), Some(parts(4)));
+}
+
+#[test]
+fn a_finished_save_the_disk_refused_is_put_aside_before_a_part_replaces_it() {
+    // By a pause, or by the copy made in each silence.
+    for is_paused in [false, true] {
+        let mut device = Device::new();
+        let in_the_way = device.path("saves/game.sav.part");
+        let (_, mut game) = refused_in_a_silence(&mut device, &in_the_way);
+        // Nor can anything be put aside: the only whole one stays where it is.
+        let not_aside = device.path("saves/game.sav.kept-1.part");
+        std::fs::create_dir(&not_aside).unwrap();
+        let copy = |device: &mut Device, game: &mut Running| {
+            if is_paused {
+                device.play(game, 20);
+                game.engine.flush(device.now).is_ok()
+            } else {
+                device.events.clear();
+                device.play(game, 167);
+                let failed = |e: &Event| matches!(e, Event::SaveFailed);
+                !device.events.iter().any(failed)
+            }
+        };
+        assert!(!copy(&mut device, &mut game), "it is said");
+        assert_eq!(device.unsettled(), Some(parts(4)));
+        std::fs::remove_dir(&not_aside).unwrap();
+        assert!(copy(&mut device, &mut game));
+        assert_ne!(device.unsettled(), Some(parts(4)));
+        assert_eq!(device.kept(), [parts(4)]);
+        // Written at last, it is no longer the only one.
+        std::fs::remove_dir(&in_the_way).unwrap();
+        device.play(&mut game, 1200);
+        assert_eq!(device.save(), Some(parts(4)));
+        assert_eq!(device.unsettled(), None);
+        assert_eq!(device.kept(), [parts(4)]);
+    }
+}
+
+#[test]
+fn the_state_that_gave_way_is_kept_again_in_the_next_silence() {
+    let mut device = Device::new();
+    device.has_save(&parts(0));
+    let setup = device.game("a.nds", FOUR_PARTS);
+    let mut game = device.start(setup.clone());
+    device.play(&mut game, SILENCES[0]);
+    assert!(game.engine.give_way());
+    device.play(&mut game, SILENCES[1] - SILENCES[0]);
+    device.kill(game);
+    assert_eq!(device.unsettled(), Some(parts(2)));
+    let mut game = device.start(setup);
+    assert_eq!(game.engine.core.save_memory().unwrap(), parts(4));
+}
+
 #[test]
 fn a_recovered_save_is_on_the_disk_before_the_game_is_loaded_again() {
     let mut device = Device::new();

@@ -11,6 +11,9 @@
 //! - `<save>.kept-1`, `.kept-2`... are saves put aside for good, because the game went on from
 //!   another one: nothing here ever writes over them or removes them.
 //!
+//! When the disk refuses `<save>`, the finished save may be whole in `<save>.unsettled` alone. It is
+//! then put aside before anything that may be a part takes its place.
+//!
 //! Why the game gets the unsettled save, which may be half of one, and not the finished one: a save
 //! made just before leaving is whole and looks the same, and giving the older one would lose it
 //! without a word. Should it be a half, the game says so, or starts anew; the finished save was put
@@ -147,6 +150,8 @@ fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
 struct Files<D> {
     path: PathBuf,
     disk: D,
+    /// The unsettled file holds a finished save that `<save>` does not: the only whole copy.
+    is_only_whole: bool,
 }
 
 impl<D: Disk> Files<D> {
@@ -169,10 +174,27 @@ impl<D: Disk> Files<D> {
         self.disk.write_atomic(&path, bytes)
     }
 
+    /// Copies what may be only a part of a save. The only whole one is put aside first: if it cannot
+    /// be, it stays where it is.
+    fn copy(&mut self, memory: &[u8]) -> io::Result<()> {
+        if self.is_only_whole
+            && let Some(whole) = read(&beside(&self.path, UNSETTLED))?
+        {
+            if whole == memory {
+                return Ok(());
+            }
+            self.keep(&whole)?;
+        }
+        self.write_unsettled(memory)?;
+        self.is_only_whole = false;
+        Ok(())
+    }
+
     fn forget_unsettled(&mut self) -> io::Result<()> {
         if self.has_unsettled() {
             self.disk.remove(&beside(&self.path, UNSETTLED))?;
         }
+        self.is_only_whole = false;
         Ok(())
     }
 
@@ -198,7 +220,11 @@ impl<D: Disk> Files<D> {
     fn write_finished(&mut self, bytes: &[u8], keep: bool) -> io::Result<Option<PathBuf>> {
         // `load` prefers the unsettled file: it must not be older than the finished one.
         if self.has_unsettled() {
-            self.write_unsettled(bytes)?;
+            let there = read(&beside(&self.path, UNSETTLED));
+            if !there.is_ok_and(|there| there.as_deref() == Some(bytes)) {
+                self.write_unsettled(bytes)?;
+            }
+            self.is_only_whole = true;
         }
         let old = read(&self.path)?;
         let mut kept = None;
@@ -349,9 +375,9 @@ struct Pending {
     silence: Silence,
     /// When the memory was last copied to the disk, or first changed.
     copied_at: Instant,
-    /// Whether the unsettled file holds the memory as it is.
+    /// Whether the unsettled file holds the memory as it is, or the whole save it led to.
     copied: bool,
-    /// Whether a state of the game was asked for since the first change.
+    /// Whether a state of the game was asked for since the first change, and did not give way.
     has_state: bool,
 }
 
@@ -395,6 +421,7 @@ impl Cut {
         let mut files = Files {
             path: path.to_owned(),
             disk: RealDisk,
+            is_only_whole: false,
         };
         let mut help = Help::new(path);
         help.give_way(|| files.write_finished(whole, true))
@@ -521,7 +548,11 @@ impl<D: Disk> Keeper<D> {
             std::fs::create_dir_all(folder)?;
         }
         let help = Help::new(&path);
-        let mut files = Files { path, disk };
+        let mut files = Files {
+            path,
+            disk,
+            is_only_whole: false,
+        };
         let loaded = files.load()?;
         let settled = loaded.as_ref().is_none_or(|(_, settled)| *settled);
         let mut seen = Vec::new();
@@ -604,7 +635,13 @@ impl<D: Disk> Keeper<D> {
             }
             let (files, strayed) = (&mut self.files, self.strayed);
             let write = || files.write_finished(memory, strayed);
-            let kept = self.help.give_way(write)?;
+            let kept = match self.help.give_way(write) {
+                Ok(kept) => kept,
+                Err(e) => {
+                    self.forget_state();
+                    return Err(e);
+                }
+            };
             self.finished = memory.to_vec();
             self.pending = None;
             self.strayed = false;
@@ -621,14 +658,14 @@ impl<D: Disk> Keeper<D> {
             // A pause may have copied it already.
             if !pending.copied {
                 let files = &mut self.files;
-                self.help.give_way(|| files.write_unsettled(memory))?;
+                self.help.give_way(|| files.copy(memory))?;
                 pending.copied = true;
             }
             self.wants_state = !std::mem::replace(&mut pending.has_state, true);
         }
         if self.system == System::Gba && now - pending.copied_at >= RESTLESS {
             pending.copied_at = now;
-            self.files.write_unsettled(memory)?;
+            self.files.copy(memory)?;
             pending.copied = true;
         }
         Ok(None)
@@ -642,7 +679,7 @@ impl<D: Disk> Keeper<D> {
             && (changed(memory, &self.finished) || self.files.has_unsettled())
         {
             let files = &mut self.files;
-            self.help.give_way(|| files.write_unsettled(memory))?;
+            self.help.give_way(|| files.copy(memory))?;
             pending.copied = true;
         }
         Ok(())
@@ -708,9 +745,13 @@ impl<D: Disk> Keeper<D> {
     }
 
     /// The save it was in the middle of is whole, or nobody goes on with it. Or its space is wanted
-    /// for more than a help. Says whether there was a state.
+    /// for more than a help: a save still pending then gets another in its next silence. Says
+    /// whether there was a state.
     pub fn forget_state(&mut self) -> bool {
         self.wants_state = false;
+        if let Some(pending) = &mut self.pending {
+            pending.has_state = false;
+        }
         self.help.forget()
     }
 
@@ -765,6 +806,9 @@ impl<D: Disk> Keeper<D> {
         self.seen = memory.to_vec();
         if let Some(pending) = &mut self.pending {
             pending.silence = Silence::default();
+            // What was copied before it ran on, or the whole save if `<save>` was refused: this may
+            // be only a part of it, and must not replace it.
+            pending.copied = true;
         }
     }
 
@@ -846,11 +890,13 @@ mod tests {
             let mut files = Files {
                 path: path.clone(),
                 disk: Dying { left },
+                is_only_whole: false,
             };
             let done = write(&mut files).is_ok();
             let files = Files {
                 path,
                 disk: RealDisk,
+                is_only_whole: false,
             };
             check(&files, left);
             if done {
@@ -893,6 +939,7 @@ mod tests {
                     let mut files = Files {
                         path: files.path.clone(),
                         disk: RealDisk,
+                        is_only_whole: false,
                     };
                     assert!(files.has_unsettled());
                     files.write_finished(NEW, false).unwrap();
@@ -924,6 +971,7 @@ mod tests {
         let mut files = Files {
             path: folder.path().join("a.sav"),
             disk: RealDisk,
+            is_only_whole: false,
         };
         assert!(files.load().unwrap().is_none());
         files.write_finished(OLD, false).unwrap();
